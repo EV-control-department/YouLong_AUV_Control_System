@@ -120,7 +120,7 @@ def _find_repo_root(start):
 _REPO_ROOT = _find_repo_root(os.path.dirname(os.path.abspath(__file__)))
 DATASET_DIR = (os.path.join(_REPO_ROOT, 'datasets') if _REPO_ROOT
                else '~/.ros/auv_dataset')
-DEFAULT_MODEL_FILENAME = 'WUURC2026FINAL0052.pt'
+DEFAULT_MODEL_FILENAME = 'WUURC2026_sim_719.pt'
 
 import ultralytics.utils.loss
 

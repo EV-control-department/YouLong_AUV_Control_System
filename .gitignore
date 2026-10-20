@@ -74,3 +74,6 @@ REASONIX.md
 # reference material for the T6 port (docs/roadmap.md), not part of this
 # repository.  Promote it to a proper submodule if/when the port starts.
 /AQUA-SLAM/
+
+# DeepSeek Harness local plugins (session tooling, not repo code)
+.dsh-plugins/

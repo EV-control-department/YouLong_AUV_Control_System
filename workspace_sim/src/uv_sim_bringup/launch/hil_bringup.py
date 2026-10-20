@@ -46,7 +46,7 @@ def generate_launch_description():
         arg('enable_mcu', 'true',
             'Enable the simulation hardware side for HIL (5 nodes: sensor relays '
             '+ nav_sim injection + thrust relay + camera relay)'),
-        arg('enable_motion', 'false',
+        arg('enable_motion', 'true',
             'Enable basic_motion (the motion action server)'),
         arg('enable_ai', 'false', 'Enable AI perception nodes'),
         arg('enable_nav', 'false', 'Enable navigation node'),
