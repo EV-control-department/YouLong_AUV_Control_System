@@ -1,0 +1,18 @@
+# 游龙（uv_agent）安全上限（MVP）
+# 这些值由 skill_server 强制，LLM 无法绕过；真机现场按水池调整。
+actuation_enabled_default: false
+max_goal_timeout_s: 180.0
+max_step_m: 3.0            # 单次导航最大位移（2026-10-20 收紧到 3 m：
+                           # 给 LLM 更小的决策步长，减少大跳/过冲；宁可多走几步）
+max_nudge_step_m: 0.5      # nudge_body 单次位移
+max_nudge_yaw_deg: 30.0
+max_depth_m: 5.0           # 相对 START 的最大深度
+max_abs_depth_m: 0.0       # 绝对深度硬限（0=关闭）
+                           # 用 origin_z+odom_z 计算；仅在 map z 就是水深时启用
+                           # （仿真 canyon 原点即 6.2 m 深，所以 SIL 默认关闭）
+fence_radius_m: 15.0       # odom 平面围栏半径
+max_mission_steps: 40
+mission_timeout_s: 300.0
+pose_max_age_s: 0.5
+objects_max_age_s: 2.0
+image_max_age_s: 1.0

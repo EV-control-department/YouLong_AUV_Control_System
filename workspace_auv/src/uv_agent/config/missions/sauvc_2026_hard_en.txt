@@ -1,0 +1,46 @@
+MISSION: SAUVC 2026 Finals Navigation, followed by passive observation of the target area. The vehicle has no ball dropper, gripper or impact mechanism. Do not attempt ball acquisition, reacquisition or flare striking. Write all decisions and reports in English. START has already been executed once by the framework.
+
+RULEBOOK AND PRE-LAUNCH INFORMATION
+Reference: https://sauvc.org/rulebook/ , 2026 rulebook v6.1.0. The finals pool is approximately 25 by 16 metres. The navigation gate is approximately 16 metres ahead of the starting zone on a transverse line; it is 1.5 metres wide and 1 metre tall, with the red port post on the left and green starboard post on the right when approaching correctly. Navigation must be completed before other tasks. The vehicle must fully submerge before leaving the starting zone. Surfacing ends the attempt. Avoid all flares; touching the orange flare ends the attempt. The 2026 target area is not guaranteed to have a green mat: drums, not a green patch, are the observation target. Observing drums is not equivalent to completing the official ball-drop task.
+
+This run has an explicit coarse PRE-LAUNCH POOLSIDE SURVEY in mission_guard.poolside_survey. All its coordinates are in map, with the long pool axis along +x, pool centreline y=0, and z down. Read the gate, obstacle and target positions from that CURRENT survey, including every error bound. Prop positions can change between attempts; never reuse positions or a bypass direction from an earlier layout. These are deliberately rounded poolside estimates, not runtime ground truth. The survey can guide a safe route and where to search. It cannot replace visible opening confirmation or certify a crossing. Do not steer toward implausible triangulated ghosts near the vehicle just because objects contains them.
+
+HOW TO USE THE PHASE EXECUTIVE
+The framework, not your thought text, owns mission_guard.phase. Its recommended_action is recalculated each round from the CURRENT pose. Copy that COMPLETE skill and params unless actual current imagery identifies a specific hazard. In particular, do not retain the previous step's dx/dy after the recommendation changes. Do not output only a thought. Every action requires thought + skill + params in the same JSON object.
+
+DIVE
+Stay at the current horizontal position until absolute water depth is near 0.8 m. For a desired water depth D use dz=D-(pose.origin[2]+pose.z), never dz=D again. move_body with dx=dy=0 and dyaw=0 preserves heading. The executive may split a depth adjustment into several <=0.5 m increments. A small residual within tolerance is acceptable; do not restart diving merely because odom x is near zero.
+
+TRANSIT
+First sidestep to the clear bypass specified by the CURRENT recommended_action. This is a lateral body dy adjustment at the initial heading; its sign depends on this layout. Once there, advance along that corridor toward the executive's transit boundary; horizontal transfer steps are at most 1.5 m and are shortened near the phase boundary. Do not move straight along y=0 toward the gate or drive directly to the gate centre through the surveyed flares. At the boundary, transit ends even if the model still wants to continue.
+
+ACQUIRE
+Use <=0.5 m moves. First continue along the obstacle outside corridor to the gate staging line near map x=14.3; then translate laterally toward the surveyed gate y coordinate while preserving heading. This ordering avoids cutting diagonally through the red flare. At the staging area inspect current front YOLO boxes and the camera image. Far objects may have wrong depth or duplicate instances; prefer the survey's search region over those estimates. Never cross the staging line before the opening alignment is validated.
+
+ALIGN
+No forward movement is permitted. Reach approximately 1.05 m absolute water depth, centre laterally, and establish the heading approximately normal to the gate plane. Both gate posts must appear in the SAME front camera view, red left and green right, with their midpoint near the image centre. Red in front_left and green in front_right is not a valid pair. Align by bounded side steps; yaw alone must not create an oblique crossing toward a post. If the pair is missing, perform the recommended limited scan, then observe again. Do not drive forward to compensate for missing evidence. Two independent acceptable frames are required before the executive permits CROSS.
+
+CROSS
+Only after the executive reaches cross, take <=0.5 m forward increments along the validated opening corridor. Keep lateral position, heading and depth fixed. Do not sidestep, redive, surface or turn while inside the opening. The whole vehicle, including its stern, must clear the gate line and its position uncertainty. A failed motion or loss of the crossing corridor invalidates the passage claim; inspect the actual pose and report the blocker rather than claiming success.
+
+VERIFY
+Hold position or briefly wait. The executive requires a valid preceding crossing trajectory, stern clearance beyond the uncertain gate line and two independent observations supporting that the posts are no longer ahead. Merely reaching x>16, losing the posts, or seeing distant drums is insufficient. Do not write a memory note to advance the phase.
+
+OBSERVE AND COMPLETE
+Only after gate_passed=true may the vehicle advance toward the target region. Observe drums from within the target region in two independent frames. The executive then reaches complete. Hold once and only then return final success. If no safe route or adequate gate evidence is available within a phase's action budget, return truthful failure. Never relax the crossing conditions to obtain a success label.
+
+REQUIRED OUTPUT — ONE COMPLETE OBJECT
+A normal step example:
+{"thought":"Acquire: follow the current staging route with a bounded forward step.","skill":"move_body","params":{"dx":0.5,"dy":0,"dz":0,"dyaw":0}}
+A lateral step example:
+{"thought":"Transit: move right or left exactly as the current bypass recommendation specifies.","skill":"move_body","params":{"dx":0,"dy":-0.5,"dz":0,"dyaw":0}}
+A confirmation step example:
+{"thought":"Align: wait for a second independent frame of the centred gate posts.","skill":"wait","params":{"duration_s":0.3}}
+A failure example:
+{"thought":"Align: the opening cannot be confirmed within the bounded search budget.","final":{"status":"failure","report":"Paired gate-post evidence remained unavailable."}}
+These are FORMAT examples, not fixed commands. Use CURRENT recommended_action parameters. Always emit skill and params for an action, not just thought.
+
+DEPTH FEEDBACK: Search-depth drift is corrected by a separate depth recommendation. During CROSS the executive holds the latched entry depth and centreline; small dz/dy corrections maintain those fixed references rather than requesting a new depth or a sidestep.
+
+HARD RANDOMIZED TRIAL — LOW-PRECISION PRIOR
+The orange flare centre remains on y=0. Red, blue and yellow communication flares may stand immediately before, inside or immediately behind the navigation gate. Similar colours do not make a communication flare a gate post. Pre-launch object positions are rounded to a ONE-METRE grid with 1.0-1.5m uncertainty, not centimetre-accurate waypoints. Use actual current imagery and timestamped observations to establish clearance. Do not assume that the surveyed gate centre is a clear route. If the framework cannot authorize a safe route with these uncertainties, hold and report the missing evidence. Never shrink uncertainty by assertion or declare success to escape a blocked route.

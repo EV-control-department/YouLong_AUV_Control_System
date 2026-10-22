@@ -1,0 +1,43 @@
+# 游龙（Agent）运行数据：默认全部忽略，只放行目录说明、模板与 memory 小文件。
+#
+# 规则：运行产物（episodes/logs/tmp）不入库；memory/reports 的小体量文本入库，
+# 方便复盘与版本对比。现场设备相关、可能含环境信息的大文件仍被忽略。
+
+# 1) 先忽略本目录下所有文件
+*
+
+# 2) 放行结构占位
+!.gitignore
+!README.md
+!episodes/
+!episodes/.gitkeep
+!memory/
+!memory/.gitkeep
+!memory/skills/
+!memory/skills/.gitkeep
+!reports/
+!reports/.gitkeep
+!logs/
+!logs/.gitkeep
+!tmp/
+!tmp/.gitkeep
+
+# 3) 放行 memory 里可复盘的小文件（schema_version=1）
+!memory/*.json
+!memory/*.jsonl
+!memory/notes.md
+!memory/skills/*.json
+!memory/skills/index.json
+
+# 4) 放行报告（Markdown/JSON）与模板
+!reports/*.md
+!reports/*.json
+
+# 5) 运行数据目录永远不入库（显式再写一遍，防止上面的 ! 规则误放行）
+episodes/*/
+logs/*
+tmp/*
+
+# 6) 但目录占位文件要入库（上面的 logs/* / tmp/* 会匹配到 .gitkeep，必须放在最后）
+!logs/.gitkeep
+!tmp/.gitkeep

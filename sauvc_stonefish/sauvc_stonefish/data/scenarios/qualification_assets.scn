@@ -1,0 +1,282 @@
+<?xml version='1.0' encoding='utf-8'?>
+<scenario>
+  <looks>
+    <look name="sauvc_palette" rgb="1 1 1" roughness="0.38" metalness="0" texture="textures/palette.png" />
+    <look name="sauvc_pool_floor" rgb="1 1 1" roughness="0.3" metalness="0" texture="textures/pool_floor.png" />
+    <look name="sauvc_pool_tile" rgb="1 1 1" roughness="0.3" metalness="0" texture="textures/pool_tile.png" />
+    <look name="sauvc_white" rgb="0.91 0.94 0.94" roughness=".32" />
+  </looks>
+  <static name="pool_floor_0" type="model">
+    <physical>
+      <mesh filename="meshes/pool_floor_0_collision.obj" scale="1" convex="true" />
+      <origin xyz="0 0 0" rpy="0 0 0" />
+    </physical>
+    <visual>
+      <mesh filename="meshes/pool_floor_0_visual.obj" scale="1" />
+      <origin xyz="0 0 0" rpy="0 0 0" />
+    </visual>
+    <material name="sauvc_Concrete" />
+    <look name="sauvc_pool_floor" />
+    <world_transform xyz="6.25 0 1.85" rpy="0 0 0" />
+  </static>
+  <static name="pool_floor_1" type="model">
+    <physical>
+      <mesh filename="meshes/pool_floor_1_collision.obj" scale="1" convex="true" />
+      <origin xyz="0 0 0" rpy="0 0 0" />
+    </physical>
+    <visual>
+      <mesh filename="meshes/pool_floor_1_visual.obj" scale="1" />
+      <origin xyz="0 0 0" rpy="0 0 0" />
+    </visual>
+    <material name="sauvc_Concrete" />
+    <look name="sauvc_pool_floor" />
+    <world_transform xyz="18.75 0 1.85" rpy="0 0 0" />
+  </static>
+  <static name="pool_wall_north" type="model">
+    <physical>
+      <mesh filename="meshes/pool_wall_north_collision.obj" scale="1" convex="true" />
+      <origin xyz="0 0 0" rpy="0 0 0" />
+    </physical>
+    <visual>
+      <mesh filename="meshes/pool_wall_north_visual.obj" scale="1" />
+      <origin xyz="0 0 0" rpy="0 0 0" />
+    </visual>
+    <material name="sauvc_Concrete" />
+    <look name="sauvc_pool_tile" />
+    <world_transform xyz="12.5 -8.12 0.71" rpy="0 0 0" />
+  </static>
+  <static name="pool_wall_south" type="model">
+    <physical>
+      <mesh filename="meshes/pool_wall_south_collision.obj" scale="1" convex="true" />
+      <origin xyz="0 0 0" rpy="0 0 0" />
+    </physical>
+    <visual>
+      <mesh filename="meshes/pool_wall_south_visual.obj" scale="1" />
+      <origin xyz="0 0 0" rpy="0 0 0" />
+    </visual>
+    <material name="sauvc_Concrete" />
+    <look name="sauvc_pool_tile" />
+    <world_transform xyz="12.5 8.12 0.71" rpy="0 0 0" />
+  </static>
+  <static name="pool_wall_start" type="model">
+    <physical>
+      <mesh filename="meshes/pool_wall_start_collision.obj" scale="1" convex="true" />
+      <origin xyz="0 0 0" rpy="0 0 0" />
+    </physical>
+    <visual>
+      <mesh filename="meshes/pool_wall_start_visual.obj" scale="1" />
+      <origin xyz="0 0 0" rpy="0 0 0" />
+    </visual>
+    <material name="sauvc_Concrete" />
+    <look name="sauvc_pool_tile" />
+    <world_transform xyz="-0.12 0 0.71" rpy="0 0 0" />
+  </static>
+  <static name="pool_wall_target" type="model">
+    <physical>
+      <mesh filename="meshes/pool_wall_target_collision.obj" scale="1" convex="true" />
+      <origin xyz="0 0 0" rpy="0 0 0" />
+    </physical>
+    <visual>
+      <mesh filename="meshes/pool_wall_target_visual.obj" scale="1" />
+      <origin xyz="0 0 0" rpy="0 0 0" />
+    </visual>
+    <material name="sauvc_Concrete" />
+    <look name="sauvc_pool_tile" />
+    <world_transform xyz="25.12 0 0.71" rpy="0 0 0" />
+  </static>
+  <static name="deck_south" type="model">
+    <physical>
+      <mesh filename="meshes/deck_south_collision.obj" scale="1" convex="true" />
+      <origin xyz="0 0 0" rpy="0 0 0" />
+    </physical>
+    <visual>
+      <mesh filename="meshes/deck_south_visual.obj" scale="1" />
+      <origin xyz="0 0 0" rpy="0 0 0" />
+    </visual>
+    <material name="sauvc_Concrete" />
+    <look name="sauvc_palette" />
+    <world_transform xyz="12.5 9.2 -0.03" rpy="0 0 0" />
+  </static>
+  <static name="deck_north" type="model">
+    <physical>
+      <mesh filename="meshes/deck_north_collision.obj" scale="1" convex="true" />
+      <origin xyz="0 0 0" rpy="0 0 0" />
+    </physical>
+    <visual>
+      <mesh filename="meshes/deck_north_visual.obj" scale="1" />
+      <origin xyz="0 0 0" rpy="0 0 0" />
+    </visual>
+    <material name="sauvc_Concrete" />
+    <look name="sauvc_palette" />
+    <world_transform xyz="12.5 -9.2 -0.03" rpy="0 0 0" />
+  </static>
+  <static name="deck_start" type="model">
+    <physical>
+      <mesh filename="meshes/deck_start_collision.obj" scale="1" convex="true" />
+      <origin xyz="0 0 0" rpy="0 0 0" />
+    </physical>
+    <visual>
+      <mesh filename="meshes/deck_start_visual.obj" scale="1" />
+      <origin xyz="0 0 0" rpy="0 0 0" />
+    </visual>
+    <material name="sauvc_Concrete" />
+    <look name="sauvc_palette" />
+    <world_transform xyz="-1.2 0 -0.03" rpy="0 0 0" />
+  </static>
+  <static name="deck_target" type="model">
+    <physical>
+      <mesh filename="meshes/deck_target_collision.obj" scale="1" convex="true" />
+      <origin xyz="0 0 0" rpy="0 0 0" />
+    </physical>
+    <visual>
+      <mesh filename="meshes/deck_target_visual.obj" scale="1" />
+      <origin xyz="0 0 0" rpy="0 0 0" />
+    </visual>
+    <material name="sauvc_Concrete" />
+    <look name="sauvc_palette" />
+    <world_transform xyz="26.2 0 -0.03" rpy="0 0 0" />
+  </static>
+  <static name="coping_north" type="model">
+    <physical>
+      <mesh filename="meshes/coping_north_collision.obj" scale="1" convex="true" />
+      <origin xyz="0 0 0" rpy="0 0 0" />
+    </physical>
+    <visual>
+      <mesh filename="meshes/coping_north_visual.obj" scale="1" />
+      <origin xyz="0 0 0" rpy="0 0 0" />
+    </visual>
+    <material name="sauvc_Concrete" />
+    <look name="sauvc_palette" />
+    <world_transform xyz="12.5 -8.06 -0.17" rpy="0 0 0" />
+  </static>
+  <static name="coping_south" type="model">
+    <physical>
+      <mesh filename="meshes/coping_south_collision.obj" scale="1" convex="true" />
+      <origin xyz="0 0 0" rpy="0 0 0" />
+    </physical>
+    <visual>
+      <mesh filename="meshes/coping_south_visual.obj" scale="1" />
+      <origin xyz="0 0 0" rpy="0 0 0" />
+    </visual>
+    <material name="sauvc_Concrete" />
+    <look name="sauvc_palette" />
+    <world_transform xyz="12.5 8.06 -0.17" rpy="0 0 0" />
+  </static>
+  <static name="coping_start" type="model">
+    <physical>
+      <mesh filename="meshes/coping_start_collision.obj" scale="1" convex="true" />
+      <origin xyz="0 0 0" rpy="0 0 0" />
+    </physical>
+    <visual>
+      <mesh filename="meshes/coping_start_visual.obj" scale="1" />
+      <origin xyz="0 0 0" rpy="0 0 0" />
+    </visual>
+    <material name="sauvc_Concrete" />
+    <look name="sauvc_palette" />
+    <world_transform xyz="-0.06 0 -0.17" rpy="0 0 0" />
+  </static>
+  <static name="coping_target" type="model">
+    <physical>
+      <mesh filename="meshes/coping_target_collision.obj" scale="1" convex="true" />
+      <origin xyz="0 0 0" rpy="0 0 0" />
+    </physical>
+    <visual>
+      <mesh filename="meshes/coping_target_visual.obj" scale="1" />
+      <origin xyz="0 0 0" rpy="0 0 0" />
+    </visual>
+    <material name="sauvc_Concrete" />
+    <look name="sauvc_palette" />
+    <world_transform xyz="25.06 0 -0.17" rpy="0 0 0" />
+  </static>
+  <static name="qualification_gate_0" type="model">
+    <physical>
+      <mesh filename="meshes/qualification_gate_0_collision.obj" scale="1" convex="false" />
+      <origin xyz="0 0 0" rpy="0 0 0" />
+    </physical>
+    <visual>
+      <mesh filename="meshes/qualification_gate_0_visual.obj" scale="1" />
+      <origin xyz="0 0 0" rpy="0 0 0" />
+    </visual>
+    <material name="sauvc_PVC" />
+    <look name="sauvc_palette" />
+    <world_transform xyz="10 4 0" rpy="0 0 0" />
+  </static>
+  <static name="qualification_start_0" type="model">
+    <physical>
+      <mesh filename="meshes/qualification_start_0_collision.obj" scale="1" convex="true" />
+      <origin xyz="0 0 0" rpy="0 0 0" />
+    </physical>
+    <visual>
+      <mesh filename="meshes/qualification_start_0_visual.obj" scale="1" />
+      <origin xyz="0 0 0" rpy="0 0 0" />
+    </visual>
+    <material name="sauvc_PVC" />
+    <look name="sauvc_palette" />
+    <world_transform xyz="0 4 0.12" rpy="0 0 0" />
+  </static>
+  <static name="qualification_gate_1" type="model">
+    <physical>
+      <mesh filename="meshes/qualification_gate_1_collision.obj" scale="1" convex="false" />
+      <origin xyz="0 0 0" rpy="0 0 0" />
+    </physical>
+    <visual>
+      <mesh filename="meshes/qualification_gate_1_visual.obj" scale="1" />
+      <origin xyz="0 0 0" rpy="0 0 0" />
+    </visual>
+    <material name="sauvc_PVC" />
+    <look name="sauvc_palette" />
+    <world_transform xyz="10 -4 0" rpy="0 0 0" />
+  </static>
+  <static name="qualification_start_1" type="model">
+    <physical>
+      <mesh filename="meshes/qualification_start_1_collision.obj" scale="1" convex="true" />
+      <origin xyz="0 0 0" rpy="0 0 0" />
+    </physical>
+    <visual>
+      <mesh filename="meshes/qualification_start_1_visual.obj" scale="1" />
+      <origin xyz="0 0 0" rpy="0 0 0" />
+    </visual>
+    <material name="sauvc_PVC" />
+    <look name="sauvc_palette" />
+    <world_transform xyz="0 -4 0.12" rpy="0 0 0" />
+  </static>
+  <static name="venue_context" type="model">
+    <physical>
+      <mesh filename="meshes/venue_context_collision.obj" scale="1" convex="false" />
+      <origin xyz="0 0 0" rpy="0 0 0" />
+    </physical>
+    <visual>
+      <mesh filename="meshes/venue_context_visual.obj" scale="1" />
+      <origin xyz="0 0 0" rpy="0 0 0" />
+    </visual>
+    <material name="sauvc_Concrete" />
+    <look name="sauvc_palette" />
+    <world_transform xyz="0 0 0" rpy="0 0 0" />
+  </static>
+  <static name="ladder_0" type="model">
+    <physical>
+      <mesh filename="meshes/ladder_0_collision.obj" scale="1" convex="false" />
+      <origin xyz="0 0 0" rpy="0 0 0" />
+    </physical>
+    <visual>
+      <mesh filename="meshes/ladder_0_visual.obj" scale="1" />
+      <origin xyz="0 0 0" rpy="0 0 0" />
+    </visual>
+    <material name="sauvc_Steel" />
+    <look name="sauvc_palette" />
+    <world_transform xyz="2.4 0 0" rpy="0 0 0" />
+  </static>
+  <static name="ladder_1" type="model">
+    <physical>
+      <mesh filename="meshes/ladder_1_collision.obj" scale="1" convex="false" />
+      <origin xyz="0 0 0" rpy="0 0 0" />
+    </physical>
+    <visual>
+      <mesh filename="meshes/ladder_1_visual.obj" scale="1" />
+      <origin xyz="0 0 0" rpy="0 0 0" />
+    </visual>
+    <material name="sauvc_Steel" />
+    <look name="sauvc_palette" />
+    <world_transform xyz="21.4 0 0" rpy="0 0 0" />
+  </static>
+</scenario>

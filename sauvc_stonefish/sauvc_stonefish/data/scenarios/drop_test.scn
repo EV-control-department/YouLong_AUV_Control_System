@@ -1,0 +1,12 @@
+<?xml version='1.0' encoding='utf-8'?>
+<scenario>
+  <include file="scenarios/finals_environment.scn" />
+  <dynamic name="drop_test_ball" type="sphere" physics="submerged" buoyant="true">
+    <dimensions radius="0.02" />
+    <origin xyz="0 0 0" rpy="0 0 0" />
+    <mass value="0.05" />
+    <material name="sauvc_GolfBall" />
+    <look name="sauvc_white" />
+    <world_transform xyz="24.1 -4.8 0.5288" rpy="0 0 0" />
+  </dynamic>
+</scenario>

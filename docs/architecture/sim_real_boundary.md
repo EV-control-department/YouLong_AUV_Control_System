@@ -17,6 +17,7 @@
 | 图像从哪来 | Stonefish 渲染 → `camera_relay` 拼接 | 同 SIL（相机直通） | 4 路 USB 摄像头（V4L2，MJPEG） |
 | `vision` 的 `sim_mode` | `true`（订阅 `/auv/*_cam/stitched`） | `true` | `false`（V4L2 采集） |
 | 位姿源 | `/basic_motion/pose_info` | 同 SIL | 同 SIL |
+| Agent 栈（`uv_agent`，可选） | 可启（`enable_llm_agent`，默认关）：mock/online 后端，SIL 验收 | 同 SIL（未验证） | 设计上同 SIL（MJPEG 图像），**未验证** ⏸ |
 | 启动入口 | `uv_sim_bringup/sim_bringup.py`（节点来自 `uv_sim/bridge_launch.py` 等） | `uv_sim_bringup/hil_bringup.py` | `uv_bringup/real_bringup.py` |
 | 依赖 GPU | 是（渲染）；纯物理用 `sim_bringup.py headless:=true`（**无相机图像**） | 是（相机转发需要渲染） | 否 |
 | 依赖真实硬件 | 否 | STM32 + 串口 | 全套 |
@@ -39,6 +40,9 @@
 | `/sim/sensor/{dvl,pressure}` | `dvl_sim` / `pressure_sim` | **不启动**（MCU 直接订阅 `/auv/dvl`） | — |
 | `/zit6/cmd/agxhbt`（心跳） | 无发布者（`hw_manager` 不启动） | `hw_manager` | `hw_manager` |
 | `/basic_motion/pose_info` | `basic_motion` | `basic_motion` | `basic_motion` |
+| `/basic_motion/heartbeat` | `basic_motion` | `basic_motion` | `basic_motion` |
+| `/agent/{heartbeat,status,actuation_enabled}` | `agent`（可选栈） | 同 SIL | 同 SIL（⏸ 未验证） |
+| `/skill/heartbeat`、`/supervisor/status` | `skill_server` / `agent_supervisor`（可选栈） | 同 SIL | 同 SIL（⏸ 未验证） |
 | `/zit6/sim/nav` | 无发布者（`publish_sim_nav:=false`） | `nav_sim` | — |
 | `/tf`、`/tf_static` | **无任何发布者**（B18） | 同 SIL | 同 SIL |
 
@@ -70,9 +74,12 @@ odometry 直接取**机体原点**速度，而实机 MCU 的同一话题来自�
 
 **纳入范围**（可验收）：
 
-- `uv_sim` 的 SIL 分支：7 个节点（4 路转发 + `nav_sim` + `mcu_sim` + `camera_relay`），
-  含 PID、混控、状态发布、参数服务、相机拼接
+- `uv_sim` 的 SIL 分支：8 个节点（4 路转发 + `nav_sim` + `mcu_sim` + `camera_relay` +
+  `laser_sim`），含 PID、混控、状态发布、参数服务、相机拼接、线激光适配
 - 全部上层节点：`basic_motion`、`vision`、`position`、`navigator`、`task_runner`
+- MVP 的 `uv_agent` 栈（`agent`/`skill_server`/`agent_supervisor`，**SIL 验收**：mock 与在线后端、
+  影子模式与使能模式；计划与接口见 `docs/agent/`），以及它的三层安全链（
+  `basic_motion` 心跳 → `hw_manager` → MCU 的 SIL 复现，见 `interfaces/service_action_contract.md` §13）
 - 仿真侧：Stonefish 场景、传感器契约（`docs/frames/extrinsics_reference.md`）
 - 接口契约、参数、坐标系
 
@@ -85,6 +92,8 @@ odometry 直接取**机体原点**速度，而实机 MCU 的同一话题来自�
   `hil_mode` 分支变成 5 节点的组合——两者都**只做静态核查**）
 - 实机外参的**实测**复测（`docs/frames/extrinsics_reference.md` §2 的"未验证"行列）
 - 串口带宽/降采样策略（T7 再议）
+- `uv_agent` 的**真机部署**（AGX Orin、llama.cpp 本地后端、MJPEG 实机链路）——接口已预留，
+  运行时**未验证** ⏸（见 `docs/agent/auv_agent_plan.md`）
 
 **跨阶段约束（不要违反）**：
 

@@ -3,7 +3,10 @@
 > 本文件是各节点 ROS 参数与 launch 参数的汇总入口。**参数真值以源码 `declare_parameter` 为准**，
 > 修改参数后若与本文件冲突，请同步本文件。
 >
-> 最后核对：**2026-09-16**（T3a：逐条对照 `declare_parameter` 与 `DeclareLaunchArgument` 源码）
+> 最后核对：**2026-09-16**（T3a：逐条对照 `declare_parameter` 与 `DeclareLaunchArgument` 源码）；
+> **2026-10-20** 回填 MVP：`uv_agent` 三节点、`basic_motion` 的 timeout 参数、
+> `hw_manager.motion_heartbeat_timeout`、`mcu_sim.heartbeat_timeout` 与 `agent_launch.py` /
+> 两个系统预设的 `enable_llm_agent` + `llm_*` launch 参数。
 
 ## 阅读须知：本文件的完整性状态
 
@@ -53,12 +56,16 @@ T3a 只做**不随 T4/T5 变化**的部分；涉及 launch 结构与 `sim_bridge
 | `task_runner` | `uv_task` | workspace_auv | `uv_task/task_runner.py` | JSON 任务执行器 |
 | `laser_map` | `uv_mapping` | workspace_auv | `uv_mapping/laser_map.py` | 线激光建图：记录期 QA（`monitor`）/ 实时地图（`live`，未验收）|
 | `map_replay` | `uv_mapping` | workspace_auv | `uv_mapping/replay.py` | **离线**回放：rosbag2 → 2.5D 海床网格 + metrics.json（不需要 ROS 图）|
+| `agent` | **`uv_agent`** | workspace_auv | `uv_agent/agent_node.py` | 相机-视觉大模型 agent（MVP）：观测 → LLM 决策 → `/skill/execute`；**不直接控船** |
+| `skill_server` | **`uv_agent`** | workspace_auv | `uv_agent/skill_server.py` | 技能层唯一 ROS 入口：`/skill/execute` action server + 运动安全校验，内部只调 `basic_motion`/`/task/execute` |
+| `agent_supervisor` | **`uv_agent`** | workspace_auv | `uv_agent/supervisor.py` | agent 进程看门狗（第二道防线）：`/agent/heartbeat` 超时 → `/basic_motion/{hold,estop}` + `/task/stop` |
 
 注意 `uv_sim` 只存在于 `workspace_sim/src/`，不在 `workspace_auv/src/` 中。
 
-> ✅ 已与各包 `setup.py` 的 `console_scripts` 核对：Python 入口 **15 个**（上面除两个仿真器外的 15 行：
-> `uv_sim` 7 个 + `workspace_auv` 8 个）。T5 之前是 7 个（`uv_sim` 只有单体 `sim_bridge`）；
-> 2026-10-13 加 `uv_mapping` 的 2 个。
+> ✅ 已与各包 `setup.py` 的 `console_scripts` 核对：Python 入口 **19 个**
+> （`uv_sim` 8 个 + `workspace_auv` 11 个 = 原有 8 个 + `uv_agent` 3 个）。
+> T5 之前是 7 个（`uv_sim` 只有单体 `sim_bridge`）；2026-10-13 加 `uv_mapping` 的 2 个；
+> 2026-10-20 MVP 加 `uv_agent` 的 3 个（`docs/agent/mvp_interfaces.md` §6）。
 > `uv_bringup` 与 `uv_sim_bringup` 自身没有 entry point，只有 launch 文件；
 > **谁启动谁**属 launch 层，入口清单见 `interfaces/launch_entries.md`。
 
@@ -197,9 +204,16 @@ T3a 只做**不随 T4/T5 变化**的部分；涉及 launch 结构与 `sim_bridge
 | 参数 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
 | `max_history` | int | `30` | 每条射线历史最大保留数量 |
-| `angle_match_threshold` | float | `50.0` | 多实例关联的角度匹配阈值（度），夹角小于此值视为同一实例 |
+| `angle_match_threshold` | float | `10.0` | 多实例关联的角度匹配阈值（度），夹角小于此值视为同一实例。**2026-10-21 从 50° 改小**：三只红鼓在 3–10 m 处张角 25–47°，50° 无法区分它们，而恰好落在射线上的鬼影（cos≈1）会把射线抢走；10° 在 >2.7 m 时低于鼓间距、又高于 bbox 抖动 |
+| `max_instances_json` | str | `{"4": 3}` | 每个类别的实例数上限（JSON `{class_id: cap}`）；超出后不再新建实例，匹配不上的射线直接丢弃。SAUVC 场景只有红鼓有 3 只，其余 1 只；修复前一次 run 累积了 610 个红鼓实例 |
+| `min_parallax_deg` | float | `20.0` | 射线对最小视差角；低于此值不接受为有效交会。0.1 m 立体基线在 16 m 处视差仅 0.36°，0.5° 仍会把远物估近；20° 要求近距离或明显横向基线，宁可没有估计也不发布错估计 |
+| `class_names_json` | str | `` | 可选 JSON `{class_id: name}` 映射；必须与加载的 YOLO 模型 `names` 顺序一致（SAUVC: `SAUVC_sim52.pt` 8 类） |
 
 编译期常量（非 ROS 参数）：`MIN_BASELINE=0.1m`、`MAX_DISTANCE=50m`、EMA 平滑系数 `alpha=0.3`。
+2026-10-21 的估计器修复（详见 `docs/agent/vision_audit/estimator_bugs.md`）：
+`_intersect_rays_3d` 现在也要求 `min_parallax_deg` 级别的最差条件数（cond ≤ 1e3）且所有射线的
+foot point 必须 `0 < t < MAX_DISTANCE`（此前 cond ≤ 1e5、无前向约束，相当于 0.2° 视差也接受，
+是"车旁/车后鬼影"的直接来源）；EMA 更新加了创新门限（跳变 > 1 m + 25% 距离即拒绝）。
 位姿历史缓冲时长固定为 `2.0s` / 上限 150 条，**没有** `pose_buffer_duration` 这个 ROS 参数。
 
 ---
@@ -254,6 +268,7 @@ T3a 只做**不随 T4/T5 变化**的部分；涉及 launch 结构与 `sim_bridge
 |---|---|---|---|
 | `hil_mode` | bool | `false` | `true`: **只做推力转发**（订阅 `/zit6/state/thr` → 混控 → `/auv/thrusters_cmd`），不算 PID、不发任何 `/zit6/state/*`、不提供服务；`false`: 完整仿真 MCU |
 | `pid_config_file` | string | `''` | PID 增益文件路径。留空 = 自动解析（**能走到源码树时**优先 `src/uv_sim/config/sim_pid.yaml`，否则包内 `share/uv_sim/config/sim_pid.yaml`；要前者生效必须 `--symlink-install` 构建，见下方注）；可指向 `/tmp` 下的调参副本，此时与构建方式无关、无需重编译。`hil_mode:=true` 时不读（不跑 PID） |
+| `heartbeat_timeout` | float | `0.0` | 心跳丢失看门狗（**默认 0 = 关闭**，保持 MVP 前"永远 armed"的 SIL 行为）：>0 时，收到过 `/zit6/cmd/agxhbt` 后超过该秒数未再收到 ⇒ `McuController.force_disarm()`（`armed=False`、`control_level=NONE`、推力 0）并打 ERROR。未收到过心跳时保持原行为。这是 SIL 下"`basic_motion` 心跳 → `hw_manager` → MCU"安全链的后半段（MVP 2026-10-20） |
 
 ### camera_relay 节点参数
 
@@ -296,6 +311,7 @@ T3a 只做**不随 T4/T5 变化**的部分；涉及 launch 结构与 `sim_bridge
 | `arm_mode` | int | `1` | 心跳携带的布防值：`1`=正常布防，`3`=强制布防 |
 | `battery_low_threshold` | float | `14.0` | 低电压告警阈值（V） |
 | `cycle_time_warn_threshold` | float | `100.0` | MCU 周期时间告警阈值（ms） |
+| `motion_heartbeat_timeout` | float | `1.0` | **运动失效看门狗**（MVP 2026-10-20）：`/basic_motion/heartbeat` 超过该秒数没更新、且 MCU 已布防 ⇒ **停发** `/zit6/cmd/agxhbt`（只打一次 ERROR），真 MCU 自己的 1 s 心跳超时随后 disarm；心跳恢复并连续正常 `MOTION_HEARTBEAT_RESUME_GRACE=2.0 s` 后恢复发送（打 WARN）。`≤0` 关闭看门狗（等价 MVP 前的"永远发"）。首次收到心跳前不触发 —— 旧版 `basic_motion`（无心跳）不能因此停掉 MCU 布防 |
 
 ---
 
@@ -310,9 +326,96 @@ T3a 只做**不随 T4/T5 变化**的部分；涉及 launch 结构与 `sim_bridge
 
 ---
 
+## basic_motion 节点参数 ✅（MVP 2026-10-20）
+
+MVP 之前 `basic_motion` 不声明任何 ROS 参数（timeout 60 s、无上限都是模块常量）。现在把
+"客户端能传多大的 timeout"变成可配置项：
+
+| 参数 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `default_timeout_s` | float | `60.0` | Goal `timeout ≤ 0` 时的默认到位等待上限 [s]（默认值来自模块常量 `DEFAULT_TIMEOUT_S`） |
+| `max_timeout_s` | float | `180.0` | 生效 timeout 的硬上限 [s]（`MAX_TIMEOUT_S`，防 LLM/任务传离谱值）；下限固定 `MIN_TIMEOUT_S=1.0` |
+
+> 生效值 = `clamp(请求 timeout if >0 else default_timeout_s, 1.0, max_timeout_s)`
+> （纯函数 `effective_timeout()`）。失败语义、`hold_on_timeout`、`Result.code`、
+> 心跳 `/basic_motion/heartbeat` 与 `/basic_motion/{hold,estop,clear_estop}` 服务见
+> `interfaces/service_action_contract.md` §2，本文只列参数。
+
+## uv_agent 节点参数 ✅（MVP 2026-10-20）
+
+`uv_agent` 是**可选的第 7 层**（相机-视觉大模型 agent），默认不启动：两个系统预设的
+`enable_llm_agent` 默认 `false`。三个可执行各自独立；`agent` 不直接控船，运动只能经
+`skill_server`（它自己再调 `basic_motion` / `/task/execute`）。接口清单见
+`interfaces/topic_contract.md`、字段语义见 `interfaces/service_action_contract.md`。
+
+### skill_server 节点参数
+
+| 参数 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `actuation_enabled` | bool | `false` | 运动技能使能门（**第二道显式开关**）；`false` 时运动类技能一律 `rejected: actuation disabled`。可用 `/skill/enable`、`/skill/disable` 或 latched `/agent/actuation_enabled` 改变（两路互相独立、都幂等） |
+| `max_goal_timeout_s` | float | `180.0` | `/skill/execute` 单条技能的 timeout 上限 [s]（生效值再钳到 `[1.0, 该值]`） |
+| `pose_max_age_s` | float | `0.5` | `/basic_motion/pose_info` 的位姿新鲜度上限 [s]；超时视为"无新鲜位姿"，运动技能返回 `not_ready` |
+| `macro_dir` | string | `''` | 静态宏（`config/skills/*.json`）目录；`agent_launch.py` 传包内 `config/skills` |
+| `timeout_scale` | float | `1.0` | **预留**：按距离估算技能 timeout 的整体缩放系数（公式见 `uv_agent/timeout.py`）。**MVP 未把它传给估算函数**（恒用默认 1.0） |
+
+### agent 节点参数
+
+| 参数 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `backend` | string | `auto` | LLM 后端：`auto` / `online` / `local` / `mock`。`auto`：有 API key 用 online，否则 local，再不健康就回退 mock |
+| `mode` | string | `llm_driven` | 决策模式；`hybrid` 预留。**MVP 实现不读取它**（只有 `llm_driven` 一条路径） |
+| `mission` | string | `''` | 任务描述（自然语言）。**空字符串 ⇒ `auto_start` 也不会启动**（先打 WARN） |
+| `mission_profile` | string | `''` | 可选 YAML 路径：赛前 survey + 阶段硬约束；非空时启用 `mission_guard`，技能目录收紧到 `hold/wait/remember/move_body/nudge_body/turn_body` |
+| `auto_start` | bool | `false` | 节点就绪后立即开始任务；设了它 `mission` 还必须非空 |
+| `actuation_enabled` | bool | `false` | agent 侧使能门：`false` 时 `/agent/start` 返回失败，并在 latched `/agent/actuation_enabled` 上发布 `false` |
+| `image_source` | string | `none` | 相机来源：`none` / `mock`（合成图）/ `mjpeg`（`mjpeg_front_url`）/ `ros`（订阅 stitched） |
+| `mjpeg_front_url` | string | `http://127.0.0.1:8090/front` | 前视 MJPEG 流地址（`image_source:=mjpeg`） |
+| `mjpeg_down_url` | string | `http://127.0.0.1:8090/down` | 下视 MJPEG 流地址（MVP 只取前视） |
+| `online_base_url` | string | `''` | OpenAI 兼容服务地址；空 = 用 `config/agent_backend.yaml` / env |
+| `online_model` | string | `''` | 在线模型名；空 = 同上 |
+| `local_base_url` | string | `''` | 本地 llama.cpp（OpenAI 兼容）地址；空 = `config/agent_backend.yaml` 的 `local.base_url`（默认 `http://127.0.0.1:8080/v1`） |
+| `local_model` | string | `''` | 本地模型名；空 = 配置文件 |
+| `online_api_key_env` | string | `AGENT_LLM_API_KEY` | 保存 API key 的**环境变量名**（key 本身不写进参数/配置） |
+| `online_timeout_s` | float | `20.0` | 后端 HTTP 请求超时 [s] |
+| `backend_config` | string | `''` | 后端 YAML 路径；`agent_launch.py` 传包内 `config/agent_backend.yaml` |
+| `safety_config` | string | `''` | 安全上限 YAML 路径；`agent_launch.py` 传包内 `config/safety_limits.yaml`（`skill_server` 强制，LLM 绕不过） |
+| `macro_dir` | string | `''` | 静态宏目录（`agent_launch.py` 传包内 `config/skills`）。**agent 侧只透传、不读取**：真正读宏的是 `skill_server`（`skills.py` 的 `SkillExecutor._macro_dir`） |
+| `youlong_root` | string | `''` | 运行数据根目录；空 = 仓库根 `youlong/`（不可写时回退 `~/.ros/youlong`，见 `youlong/README.md`） |
+| `store_images` | bool | `false` | 是否把每步前视图存进 episode（默认只存 path 与摘要） |
+| `debug_llm_raw` | bool | `false` | 把 LLM 原始输入/输出写进 episode 调试文件 |
+| `max_steps` | int | `40` | 单次 mission 最大决策步数 |
+| `mission_timeout_s` | float | `300.0` | 单次 mission 硬超时 [s] |
+| `startup_timeout_s` | float | `30.0` | mission 开始前等"新鲜位姿 + `/skill/execute` server"的上限 [s] |
+| `loop_period_s` | float | `0.2` | **预留**：决策循环周期 [s]。**MVP 未接入**（心跳/状态定时器固定 0.5 s / 1.0 s，mission 循环按步走） |
+| `mock_script` | string | `''` | `backend:=mock` 的脚本化决策 JSON 数组（逐条回放，用于无 key E2E） |
+| `mock_script_file` | string | `''` | 同上，从文件读；`mock_script` 非空时优先用它 |
+
+### agent_supervisor 节点参数
+
+| 参数 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `heartbeat_timeout_s` | float | `1.5` | `/agent/heartbeat` 超时阈值 [s]；超时进入 FAILSAFE（只锁存一次）：先调 `hold_service`，再调 `estop_service`，最后调 `task_stop_service` |
+| `recover_s` | float | `2.0` | **预留**：自动恢复余量 [s]，**MVP 不读取**（恢复靠显式 `/agent/resume`） |
+| `hold_service` | string | `/basic_motion/hold` | FAILSAFE 停船服务名 |
+| `estop_service` | string | `/basic_motion/estop` | FAILSAFE 急停服务名 |
+| `task_stop_service` | string | `/task/stop` | FAILSAFE 停任务列表服务名 |
+| `mission_grace_s` | float | `5.0` | `/agent/status` 里 `mission.deadline_in_s` 低于 `-该值` ⇒ FAILSAFE（mission 线程卡死/超期时节点心跳仍在，必须靠状态判定） |
+| `skill_grace_s` | float | `5.0` | 当前技能 `active_skill.deadline_in_s` 低于 `-该值` ⇒ FAILSAFE（客户端等待上限已过仍未终态） |
+| `thinking_stall_s` | float | `40.0` | `mission.phase=thinking` 持续超过该值 ⇒ FAILSAFE（默认在线模型 20 s 超时 + 余量） |
+| `acting_stall_s` | float | `200.0` | `mission.phase=acting` 持续超过该值 ⇒ FAILSAFE（兜底，正常情况下 `max_goal_timeout_s + 20` 先触发） |
+
+> supervisor 同时消费 `/agent/heartbeat`（进程/节点死亡）与 `/agent/status`
+> （mission 线程 deadline/阶段卡死）。任一条件成立即 FAILSAFE（只锁存一次）：
+> `hold` → `estop` → `/task/stop`，并发布 `/supervisor/status` JSON（含 `reason`）。
+> `/agent/resume` 会调 `basic_motion/clear_estop`、重置心跳计时并清空状态快照。
+> supervisor **永不写** `/zit6/cmd/setpoint`（单写者规则）。它自己也不发布
+> `/basic_motion/heartbeat`。
+
+---
+
 ## 无参数节点 ✅
 
-`basic_motion`、`navigator` 不声明任何 ROS 参数。
+`navigator` 不声明任何 ROS 参数。
 
 ---
 
@@ -363,6 +466,17 @@ T3a 只做**不随 T4/T5 变化**的部分；涉及 launch 结构与 `sim_bridge
 | `enable_ai` | `true` | 启用 vision + position（以 `sim_mode:=false` 启动） |
 | `enable_nav` | `false` | 启用 navigator |
 | `enable_task` | `false` | 启用 task_runner |
+| `enable_llm_agent` | `false` | 启用相机-LLM agent 栈（include `uv_agent/agent_launch.py`：`agent` + `skill_server` + `agent_supervisor`）。**默认关**；`llm_actuation_enabled` 是第二道门（MVP 2026-10-20） |
+| `llm_backend` | `auto` | 透传 `agent_launch.py` 的 `backend`：`auto` / `online` / `local` / `mock` |
+| `llm_mission` | `''` | 透传 `mission`；空 = 不自动开始 |
+| `llm_auto_start` | `false` | 透传 `auto_start` |
+| `llm_actuation_enabled` | `false` | 透传 `actuation_enabled`：`false` 时 agent 只能"影子模式"（可决策，运动技能被 `skill_server` 拒绝） |
+| `llm_image_source` | `mjpeg` | 透传 `image_source`：实机默认 `mjpeg`（走 vision 的本地 MJPEG 流） |
+| `llm_online_base_url` | `''` | 透传 `online_base_url`：OpenAI 兼容服务地址（空 = 配置文件/env） |
+| `llm_online_model` | `''` | 透传 `online_model`：在线模型名 |
+| `llm_online_api_key_env` | `AGENT_LLM_API_KEY` | 透传 `online_api_key_env`：API key 所在环境变量名 |
+| `llm_mock_script` | `''` | 透传 `mock_script`：`backend:=mock` 的脚本化决策 JSON |
+| `llm_mock_script_file` | `''` | 透传 `mock_script_file`：从文件读脚本化决策（`llm_mock_script` 非空时优先用它） |
 
 **用法：**
 ```bash
@@ -376,6 +490,52 @@ ros2 launch uv_bringup real_bringup.py
 >
 > ⚠️ `real_bringup` 的 `enable_nav` 默认 `false`，因此实机默认**不**启动导航；
 > 需要导航时显式 `enable_nav:=true`，且必须同时有 `basic_motion` 在跑（位姿源）。
+
+### agent_launch.py（包 `uv_agent`，MVP 2026-10-20，默认不启动）
+
+声明 agent 栈三个节点：`skill_server` + `agent` + `agent_supervisor`（节点定义归 `uv_agent`）。
+两个系统预设只在 `enable_llm_agent:=true` 时 include 它；本文件的参数名**不带 `llm_` 前缀**
+（预设里的 `llm_*` 是对这些参数的透传改名，见上表）。
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `backend` | `auto` | LLM 后端：`auto` / `online` / `local` / `mock` → `agent.backend` |
+| `mission` | `''` | 任务描述 → `agent.mission` |
+| `mission_profile` | `''` | 可选阶段约束 + 赛前 survey YAML 路径 → `agent.mission_profile`；非空时启用 `mission_guard`（阶段硬约束），默认空 = 不启用 |
+| `auto_start` | `false` | 就绪即开始任务 → `agent.auto_start` |
+| `actuation_enabled` | `false` | 运动使能门 → `agent.actuation_enabled` **和** `skill_server.actuation_enabled` |
+| `mode` | `llm_driven` | 决策模式 → `agent.mode` |
+| `image_source` | `none` | 相机来源 → `agent.image_source` |
+| `mjpeg_front_url` | `http://127.0.0.1:8090/front` | 前视 MJPEG → `agent.mjpeg_front_url` |
+| `mjpeg_down_url` | `http://127.0.0.1:8090/down` | 下视 MJPEG → `agent.mjpeg_down_url` |
+| `online_base_url` | `''` | 在线后端地址 → `agent.online_base_url` |
+| `online_model` | `''` | 在线模型名 → `agent.online_model` |
+| `online_api_key_env` | `AGENT_LLM_API_KEY` | key 的环境变量名 → `agent.online_api_key_env` |
+| `online_timeout_s` | `60.0` | 在线后端单次 HTTP 超时 [s] → `agent.online_timeout_s`；agent watchdog 的 thinking 阶段上限 = 该值+15 s（supervisor 的 `thinking_stall_s` 默认 120 s） |
+| `youlong_root` | `''` | 运行数据根目录 → `agent.youlong_root`（空 = 仓库根 `youlong/`） |
+| `store_images` | `false` | 存图开关 → `agent.store_images` |
+| `max_steps` | `40` | 最大决策步数 → `agent.max_steps` |
+| `mission_timeout_s` | `300.0` | mission 硬超时 → `agent.mission_timeout_s` |
+| `loop_period_s` | `0.2` | 循环周期 → `agent.loop_period_s` |
+| `mock_script` | `''` | 脚本化决策 JSON → `agent.mock_script` |
+| `mock_script_file` | `''` | 脚本文件 → `agent.mock_script_file` |
+| `safety_config` | `<包内 config/safety_limits.yaml>` | 安全上限 YAML → `skill_server.safety_config` **和** `agent.safety_config`；换水池/不同围栏时用它覆盖（例如 SAUVC 导航门在 odom x≈15.3，需要 `fence_radius_m: 20`） |
+
+**用法：**
+
+```bash
+# 无 key 的端到端（mock 后端 + 脚本化决策 + 影子模式）：skill_server 会拒绝所有运动技能
+ros2 launch uv_agent agent_launch.py backend:=mock \
+    mock_script:='[{"skill":"hold","params":{}}]' actuation_enabled:=true
+
+# 在线模型（key 从环境变量读，别写进参数）
+export AGENT_LLM_BASE_URL=https://api.deepseek.com/v1
+export AGENT_LLM_MODEL=deepseek-chat
+export AGENT_LLM_API_KEY=...
+ros2 launch uv_agent agent_launch.py backend:=online mission:="先原地保持，然后向前 1 m"
+```
+
+> 经系统预设启动时不要直接传 `agent_launch.py` 的参数，用预设的 `llm_*` 那一组。
 
 ### hm_launch.py（包 `uv_hm`）
 
@@ -425,6 +585,7 @@ ros2 run uv_mapping map_replay --bag /tmp/survey/bag --out /tmp/survey/map \
 | `sim_mode` | `false` | `true`: 订阅 Stonefish 相机话题 `/auv/*_cam/stitched`；`false`: V4L2 直采（下发给 vision 节点） |
 | `model_path` | 空 | YOLO `.pt` 权重；空 = 依次找 `~/YouLong_AUV_Control_System/workspace_auv/src/datas/` 与仓库内两处。**找不到时只打一条 warn、检测静默为空**（GPU 验收前务必确认） |
 | `enable_gortc` | `true` | 启动 go2rtc 视频转发；无桌面/无 go2rtc 的验收跑建议 `false` |
+| `class_names_json` | 空 | 透传给 `position.class_names_json` 的类别名 JSON；空 = position 内置 WUURC 映射 |
 
 **用法：**
 ```bash
@@ -459,13 +620,26 @@ ros2 launch uv_sim bridge_launch.py laser_attenuation_c:=0.2   # 浑水线激光
 | `window_res_x` | `2560` | 窗口宽（仅 GPU 模式） |
 | `window_res_y` | `1440` | 窗口高（仅 GPU 模式） |
 | `rendering_quality` | `high` | `low`/`medium`/`high`（仅 GPU 模式） |
-| `enable_mcu` | `true` | 启用 `sim_bridge`（仿真 MCU） |
+| `enable_mcu` | `true` | 启用 `uv_sim` 的 `bridge_launch.py`（转发层 + `nav_sim` + `mcu_sim` + `camera_relay` + `laser_sim`） |
 | `enable_motion` | `true` | 启用 `basic_motion` |
 | `enable_ai` | `true` | 启用 vision + position（`sim_mode:=true`） |
+| `perception_model_path` | 空 | 透传 `perception_launch.model_path`；空 = `vision.py` 默认 WUURC 权重。SAUVC 用 `workspace_auv/src/datas/SAUVC_sim52.pt` |
+| `perception_class_names_json` | 空 | 透传 `perception_launch.class_names_json`；SAUVC 8 类必须传，否则 position 用 WUURC 类别名 |
 | `enable_nav` | `false` | 启用 navigator |
 | `enable_task` | `false` | 启用 task_runner |
 | `debug_mode` | `false` | task_runner 调试模式：开放 `/task/exec` 服务（按名字 + JSON 参数跑**单条**任务，人手动一步步开船）。只在 `enable_task:=true` 时有意义，透传给 `uv_task/task_launch.py`（2026-10-12 新增；此前**没有任何 launch 声明它**，预设里根本开不起来，而 `ros2 launch` 又不吃 `--ros-args -p`）|
 | `laser_attenuation_c` | `0.0` | 线激光水体衰减系数 [1/m]，透传给 `laser_sim`（见 §laser_sim）：`0` 关闭，`0.2` 沿岸 ≈4 m 有效距离，`0.5` 浑水 ≈2.2 m |
+| `enable_llm_agent` | `false` | 启用 agent 栈（include `uv_agent/agent_launch.py`）。默认关；`llm_actuation_enabled` 是第二道门 |
+| `llm_backend` | `auto` | 透传给 `agent_launch.py` 的 `backend`：`auto` / `online` / `local` / `mock`；SIL 无 key 时常用 `mock` + `llm_mock_script` |
+| `llm_mission` | `''` | 透传 `mission` |
+| `llm_auto_start` | `false` | 透传 `auto_start` |
+| `llm_actuation_enabled` | `false` | 透传 `actuation_enabled`；`false` = 影子模式（运动技能被拒） |
+| `llm_image_source` | `none` | 透传 `image_source`；SIL 常用 `mock`，或 `ros`/`mjpeg`（需要相机与 go2rtc） |
+| `llm_online_base_url` | `''` | 透传 `online_base_url`（空 = 配置文件/env） |
+| `llm_online_model` | `''` | 透传 `online_model` |
+| `llm_online_api_key_env` | `AGENT_LLM_API_KEY` | 透传 `online_api_key_env` |
+| `llm_mock_script` | `''` | 透传 `mock_script`（`backend:=mock` 的脚本化决策 JSON） |
+| `llm_mock_script_file` | `''` | 透传 `mock_script_file`（从文件读，避免命令行转义） |
 
 **用法：**
 ```bash
@@ -493,8 +667,8 @@ HIL：Stonefish + **真 MCU**。当前阶段 SIL 优先，**运行时验收暂�
 | `window_res_x` | `2560` | 窗口宽（仅 GPU 模式） |
 | `window_res_y` | `1440` | 窗口高（仅 GPU 模式） |
 | `rendering_quality` | `high` | 渲染质量（仅 GPU 模式） |
-| `enable_mcu` | `true` | 启用 `sim_bridge`（以 `hil_mode:=true`） |
-| `enable_motion` | `false` | 启用 `basic_motion` |
+| `enable_mcu` | `true` | 启用 `uv_sim` 的 `bridge_launch.py`（以 `hil_mode:=true`） |
+| `enable_motion` | `true` | 启用 `basic_motion` |
 | `enable_ai` | `false` | 启用 vision + position |
 | `enable_nav` | `false` | 启用 navigator |
 | `enable_task` | `false` | 启用 task_runner |

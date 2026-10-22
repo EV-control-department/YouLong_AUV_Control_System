@@ -1,0 +1,8 @@
+These generated scene assets and integration files were created for the user's project.
+No third-party license is asserted for this original project content. Set your project's
+license and maintainer before redistributing this package.
+
+Official reference images are not included in this ROS 2 package. The reference diagrams
+packed in the separate Blender file remain attributed to https://sauvc.org/rulebook/.
+Stonefish and stonefish_ros2 are separate dependencies governed by their upstream licenses.
+No upstream source code is bundled in this package.

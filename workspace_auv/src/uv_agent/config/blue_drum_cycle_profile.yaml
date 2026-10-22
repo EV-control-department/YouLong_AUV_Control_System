@@ -1,0 +1,81 @@
+name: rescue_blue_drum_cycle
+rulebook: https://sauvc.org/rulebook/
+rulebook_version: 6.1.0
+class_names:
+  0: blue_drump
+  1: blue_stick
+  2: gate_green_stick
+  3: gate_red_stick
+  4: red_drump
+  5: red_stick
+  6: yellow_flag
+  7: yellow_stick
+survey:
+  source: static_prelaunch_one_metre_grid_clear_gate_layout
+  frame: map
+  pool:
+    x_min: 0.0
+    x_max: 25.0
+    y_min: -8.0
+    y_max: 8.0
+    bottom_z: 1.6
+    depth_error_m: 0.1
+  gate:
+    x: 16.0
+    y: 2.0
+    x_error_m: 1.5
+    y_error_m: 1.0
+    width_m: 1.5
+    opening_height_m: 1.0
+  target_area:
+    x: 22.0
+    y: 0.0
+    error_m: 2.0
+  obstacles:
+  - name: orange_flare
+    x: 6.0
+    y: 0.0
+    radius_m: 0.15
+    error_m: 1.0
+  - name: red_flare
+    x: 15.0
+    y: 0.0
+    radius_m: 0.15
+    error_m: 1.25
+  - name: blue_flare
+    x: 17.0
+    y: 4.0
+    radius_m: 0.15
+    error_m: 1.25
+  - name: yellow_flare
+    x: 18.0
+    y: 0.0
+    radius_m: 0.15
+    error_m: 1.25
+vehicle:
+  half_length_m: 0.6
+  radius_m: 0.25
+  half_height_m: 0.15
+mission:
+  search_depth_m: 0.8
+  crossing_depth_m: 1.05
+  blue_hover_depth_m: 0.2
+  transit_end_x: 10.0
+  bypass_y: -2.0
+  staging_x: 13.0
+  observation_min_x: 20.0
+  max_observation_x: 22.5
+  stage_steps:
+    dive: 4
+    transit: 16
+    acquire: 30
+    align: 10
+    cross: 16
+    verify: 4
+    observe: 10
+    complete: 3
+task: blue_drum_cycle
+gate_review:
+  enabled: true
+  trigger_after_steps: 2
+  max_calls: 2

@@ -77,3 +77,7 @@ REASONIX.md
 
 # DeepSeek Harness local plugins (session tooling, not repo code)
 .dsh-plugins/
+
+# Archive extraction metadata
+__MACOSX/
+._*

@@ -1,0 +1,53 @@
+# 游龙（uv_agent）LLM 后端配置（2026-10-20 最终选型）
+#
+# 同一套 OpenAI Chat Completions 接口：在线 API 与本地 llama.cpp 只换 base_url/model。
+# 优先级：ROS 参数 > 本文件 > 环境变量默认值。
+#
+# 选型约束（用户 2026-10-20）：
+#   仿真在线模型「智能程度不能高于实机模型」→ 两边都用同一 Qwen3.5-9B checkpoint；
+#   在线用硅基流动托管的 Qwen/Qwen3.5-9B，本地 AGX 用同款 GGUF Q4_K_M + mmproj-F16。
+#   禁止在线换 35B-A3B/27B 等更大模型；若本地降 4B，在线也换 Qwen/Qwen3.5-4B（硅基流动有）。
+#   证据/命令/验收门槛：docs/agent/research/deployment.md §0。
+#
+# 在线（仿真；本机没有本地大模型时使用）：
+#   export AGENT_LLM_BASE_URL=https://api.siliconflow.cn/v1
+#   export AGENT_LLM_MODEL=Qwen/Qwen3.5-9B
+#   export AGENT_LLM_API_KEY=<your-key>
+#   预检（先验证 key/余额/图片/思考模式，不启动 ROS）：
+#   python3 scripts/agent_e2e/check_online_backend.py --image <一张真实/合成图.jpg>
+# 本地（真机 AGX，llama-server）：
+#   llama-server -m Qwen3.5-9B-Q4_K_M.gguf --mmproj mmproj-F16.gguf \
+#     --host 127.0.0.1 --port 8080 --alias qwen3.5-9b -ngl 99 -c 4096 \
+#     --jinja -fa off --chat-template-kwargs '{"enable_thinking": false}'
+#
+# 注意：不要把真实 key 写进本文件或提交仓库。
+
+backend: auto          # auto | online | local | mock
+online:
+  base_url: "https://api.siliconflow.cn/v1"
+  model: "Qwen/Qwen3.5-9B"
+  api_key_env: "AGENT_LLM_API_KEY"
+  timeout_s: 60.0
+  max_retries: 1
+  # 供应商私有请求字段（原样并入 /chat/completions 请求体）。
+  # 2026-10-21: thinking mode was measured at ~58 s/step, too slow for a
+  # 30-step mission; keep it OFF.  SiliconFlow/vLLM only honors the TOP-LEVEL
+  # field; nested chat_template_kwargs is ignored.  The agent's `thought`
+  # field remains the explicit reasoning channel.
+  extra_body:
+    enable_thinking: false
+local:
+  base_url: "http://127.0.0.1:8080/v1"
+  model: "qwen3.5-9b"
+  timeout_s: 30.0
+  max_retries: 0
+  extra_body:
+    chat_template_kwargs:
+      enable_thinking: false
+image:
+  max_side_px: 960
+  jpeg_quality: 85
+  max_images: 2
+output:
+  max_tokens: 640
+  temperature: 0.1

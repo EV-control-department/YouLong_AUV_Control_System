@@ -66,7 +66,9 @@ class McuController:
         self.current_pose_ready = False
         self.last_pid_time = start_time
 
-        # ARM / heartbeat state (always armed; the heartbeat timeout is disabled)
+        # ARM / heartbeat state.  Starts armed, and stays armed unless the
+        # owning node drives the opt-in heartbeat watchdog (`mcu_sim`'s
+        # ``heartbeat_timeout``, default off) — the core itself has no clock.
         self.armed = True
         self.arm_mode = 3
         self._hb_seq = 0
@@ -365,8 +367,10 @@ class McuController:
     def note_heartbeat(self, arm_value: int) -> list[str]:
         """Handle ``/zit6/cmd/agxhbt``: 3=force arm, 1=normal arm (INS must be ready).
 
-        The heartbeat *timeout* is deliberately not implemented (the vehicle stays
-        armed); only the arm request is honoured.
+        Only the arm request is honoured here; the *timeout* half of the real
+        firmware's safety monitor lives in :meth:`force_disarm` and is driven by
+        ``mcu_sim`` behind its opt-in ``heartbeat_timeout`` parameter (default 0
+        = disabled, so plain SIL keeps the controller permanently armed).
         """
         messages: list[str] = []
         if arm_value == 3:
@@ -379,6 +383,29 @@ class McuController:
             if not self.armed:
                 messages.append("ARM: normal arm (mode 0)")
             self.armed = True
+        return messages
+
+    def force_disarm(self) -> list[str]:
+        """Force the disarmed/neutral state — the firmware's heartbeat-loss response.
+
+        Mirrors ``SafetyMonitor::forceDisarmWithNeutralLevel``: ``armed=False``,
+        control level NONE, both control loops disabled and a neutral
+        ``force_4dof`` (the caller keeps publishing zeros until re-armed).  This
+        is *not* an arm-mode request; a later heartbeat re-arms through
+        :meth:`note_heartbeat` exactly like the real MCU.
+
+        Returns one log line when the controller actually changed state (empty
+        when it was already disarmed) so the caller can log the transition once
+        instead of at control rate.
+        """
+        messages: list[str] = []
+        if self.armed:
+            messages.append("ARM: force disarm → control_level=NONE, thrust=0")
+        self.armed = False
+        self.current_mode = MODE_NONE
+        self.position_ctrl_enabled = False
+        self.vel_ctrl_enabled = False
+        self.force_4dof = [0.0, 0.0, 0.0, 0.0]
         return messages
 
     def next_heartbeat_seq(self) -> int:

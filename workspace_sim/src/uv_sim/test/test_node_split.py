@@ -67,6 +67,34 @@ EXPECTED_ADDED_ENDPOINTS = {    ("/sim/sensor/odom", "发布", "nav_msgs.msg.Odo
     # "deliberate edit" the assertion message asks for.
     ("/sim/sensor/laser_points", "订阅", "sensor_msgs.msg.PointCloud2"),
     ("/mapping/bathymetry", "发布", "sensor_msgs.msg.PointCloud2"),
+    # MVP camera-LLM agent (2026-10-20): `uv_agent` plus the safety chain it added
+    # to `basic_motion`/`hw_manager`/`task_runner`.  None of these is a
+    # `/sim/sensor/*` or mapping endpoint; each one is registered in
+    # docs/interfaces/topic_contract.md (§3 heartbeat, §6.5 agent stack, §7
+    # services/actions) together with the contract row that documents it -- the
+    # joint edit the assertion message asks for.  ``/task/status`` here is the
+    # *subscription* added by `uv_agent`; the publisher is still `task_runner`.
+    ("/agent/actuation_enabled", "发布", "std_msgs.msg.Bool"),
+    ("/agent/actuation_enabled", "订阅", "std_msgs.msg.Bool"),
+    ("/agent/disable", "服务", "std_srvs.srv.Trigger"),
+    ("/agent/enable", "服务", "std_srvs.srv.Trigger"),
+    ("/agent/estop", "服务", "std_srvs.srv.Trigger"),
+    ("/agent/heartbeat", "发布", "std_msgs.msg.UInt32"),
+    ("/agent/heartbeat", "订阅", "std_msgs.msg.UInt32"),
+    ("/agent/resume", "服务", "std_srvs.srv.Trigger"),
+    ("/agent/start", "服务", "std_srvs.srv.Trigger"),
+    ("/agent/status", "发布", "std_msgs.msg.String"),
+    ("/agent/status", "订阅", "std_msgs.msg.String"),
+    ("/basic_motion/clear_estop", "服务", "std_srvs.srv.Trigger"),
+    ("/basic_motion/estop", "服务", "std_srvs.srv.Trigger"),
+    ("/basic_motion/heartbeat", "发布", "std_msgs.msg.UInt32"),
+    ("/basic_motion/heartbeat", "订阅", "std_msgs.msg.UInt32"),
+    ("/basic_motion/hold", "服务", "std_srvs.srv.Trigger"),
+    ("/skill/disable", "服务", "std_srvs.srv.Trigger"),
+    ("/skill/enable", "服务", "std_srvs.srv.Trigger"),
+    ("/skill/heartbeat", "发布", "std_msgs.msg.UInt32"),
+    ("/supervisor/status", "发布", "std_msgs.msg.String"),
+    ("/task/status", "订阅", "uv_msgs.msg.TaskStatus"),
 }
 
 #: The only launch arguments of ``bridge_launch.py`` that switch modes.  A second

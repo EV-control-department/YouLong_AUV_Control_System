@@ -18,6 +18,7 @@ Parameters:
 """
 
 import math
+import json
 import os
 import shutil
 import subprocess
@@ -32,7 +33,8 @@ import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from sensor_msgs.msg import Image
-from std_msgs.msg import Header, Int32MultiArray
+from std_msgs.msg import Header, Int32MultiArray, String
+from uv_perception.gate_evidence import image_gate_evidence
 
 from uv_msgs.msg import Detection, DetectionArray, LineState
 
@@ -64,6 +66,7 @@ FRONT_CAPTURE_RESOLUTION = (2560, 960)
 DOWN_CAPTURE_RESOLUTION = (3840, 1080)
 
 PIPE_CLASS_ID = 3                # 实机模型: pipe=3
+MAX_RED_DRUMS = 3  # physical scene has exactly three red drums
 PIPE_CONFIDENCE = 0.7            # pipe 单独的高置信度阈值 (巡线目标需可靠)
 
 
@@ -404,6 +407,7 @@ class VisionNode(Node):
             self._active_channels.add(f'{cam}_left')
             self._active_channels.add(f'{cam}_right')
         self.pub_det = {}
+        self.pub_gate_evidence = self.create_publisher(String, '/perception/gate_evidence', 10)
         self.pub_line = {}
         for ch in sorted(self._active_channels):
             self.pub_det[ch] = self.create_publisher(DetectionArray, f'/perception/detection/{ch}', 10)
@@ -639,6 +643,18 @@ class VisionNode(Node):
                 self._model = YOLO(model_path)
                 self._model_loaded = True
                 self.get_logger().info(f'YOLO model loaded: {model_path}')
+                names = getattr(self._model, 'names', None)
+                if names is not None:
+                    self.get_logger().info(f'YOLO classes: {names}')
+                try:
+                    self._red_drum_ids = {
+                        int(k) for k, v in dict(names).items()
+                        if str(v) == 'red_drump'} or {4}
+                except Exception:
+                    self._red_drum_ids = {4}
+                self.get_logger().info(
+                    f'vision red_drump ids={sorted(self._red_drum_ids)}, '
+                    f'max per frame={MAX_RED_DRUMS}')
             else:
                 self.get_logger().warn(f'YOLO model not found, detection disabled')
         except ImportError:
@@ -875,7 +891,26 @@ class VisionNode(Node):
             boxes = result.boxes
             masks = getattr(result, 'masks', None)
 
+            # Scene cardinality: at most three red drums exist.  YOLO can
+            # produce duplicate/false red detections in one frame; keep the
+            # top three by confidence so position never receives more than the
+            # physical count from one camera frame.
+            red_indices = [i for i in range(len(boxes))
+                           if int(boxes.cls[i]) in self._red_drum_ids]
+            keep_red = None
+            if len(red_indices) > MAX_RED_DRUMS:
+                red_indices.sort(
+                    key=lambda idx: float(boxes.conf[idx]), reverse=True)
+                keep_red = set(red_indices[:MAX_RED_DRUMS])
+                self.get_logger().warn(
+                    f'red_drump detections {len(red_indices)} -> '
+                    f'{MAX_RED_DRUMS} (scene cardinality)')
+
             for i in range(len(boxes)):
+                if (keep_red is not None
+                        and int(boxes.cls[i]) in self._red_drum_ids
+                        and i not in keep_red):
+                    continue
                 det = Detection()
                 det.class_id = int(boxes.cls[i])
                 det.confidence = float(boxes.conf[i])
@@ -905,6 +940,19 @@ class VisionNode(Node):
 
         # ── 管道状态数学提取及 Kalman 滤波 (迁移自仿真) ──
         height, width = cv_img.shape[:2]
+        if camera_name.startswith('front'):
+            names = self._model.names
+            gate_items = [{
+                'class': names.get(d.class_id, '') if isinstance(names, dict) else names[d.class_id],
+                'conf': float(d.confidence),
+                'bbox': [d.bbox_x1/width, d.bbox_y1/height,
+                         d.bbox_x2/width, d.bbox_y2/height],
+            } for d in det_array.detections]
+            evidence = image_gate_evidence(cv_img, gate_items)
+            self.pub_gate_evidence.publish(String(data=json.dumps({
+                'camera': camera_name,
+                'stamp': header.stamp.sec + header.stamp.nanosec*1e-9,
+                'evidence': evidence})))
         
         if best_pipe_poly is not None:
             # 1. 轮廓重心矩 (moments)

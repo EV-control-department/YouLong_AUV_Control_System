@@ -29,6 +29,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "srv/GetState.srv"
   "srv/ExecTask.srv"
   "action/BasicMotion.action"
+  "action/ExecuteSkill.action"
   DEPENDENCIES std_msgs sensor_msgs geometry_msgs action_msgs builtin_interfaces
 )
 

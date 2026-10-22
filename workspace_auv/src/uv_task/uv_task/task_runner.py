@@ -21,14 +21,15 @@ import numpy as np
 import rclpy
 import rclpy.signals
 from ament_index_python.packages import get_package_share_directory
-from rclpy.action import ActionClient
+from rclpy.action import ActionClient, ActionServer, CancelResponse, GoalResponse
+from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from std_msgs.msg import Float32, UInt8
 from std_srvs.srv import Trigger
 
 from zit6_interfaces.msg import ZitPushrod, ZitStatus
 
-from uv_msgs.action import BasicMotion
+from uv_msgs.action import BasicMotion, ExecuteSkill
 from uv_msgs.msg import DetectionArray, ObjectPositionArray, PoseInfo, TaskStatus
 from uv_msgs.srv import ExecTask, RunTask
 
@@ -131,6 +132,19 @@ def indicator_pattern(state: str, elapsed: float, detect_active: bool = False):
     return None
 
 
+#: Tasks that the **automated** ``/task/execute`` entry (used by the LLM agent)
+#: must not expose.  ``/task/exec`` (human debug) still allows all of them.
+#: Rationale: the agent prompt promises "no direct thrust/velocity", and
+#: irreversible manipulator/competition handlers are not part of the v1 motion
+#: envelope.  See docs/agent/review_response_round2.md (finding 2).
+AGENT_DENIED_TASKS = frozenset({
+    'start',
+    'bforce', 'wforce', 'bvelocity', 'wvelocity',
+    'follow_line', 'arrow_surface', 'drop_beacon', 'take_water_sample',
+    'get_sample', 'release_sampler',
+})
+
+
 class TaskRunnerNode(Node):
     """Task runner: JSON task loader and sequential executor."""
 
@@ -191,6 +205,29 @@ class TaskRunnerNode(Node):
         self._debug_task_name = None
         self._debug_executing = False
         self._debug_timeout = -1.0
+
+        # ── /task/execute action（uv_msgs/ExecuteSkill）────────────
+        # 与 /task/exec 互斥：两条路径都会写 `self.running`/`self.stopped` 和
+        # `_cmd_*`，并发跑会互相踩。`_action_executing` 在 **goal_callback**
+        # 里就置位（不是 execute_callback），因为两次回调之间隔着一次 DDS
+        # 往返 —— 不提前占位的话两个并发 goal 都能通过忙碌检查。
+        self._action_executing = False
+        self._action_task_name = None
+        #: 本次 action goal 的 cancel 是否已到达（cancel 可能比 execute 先到；
+        #: 只靠 `goal_handle.is_cancel_requested` 不够，因为 rclpy 在
+        #: cancel_callback 返回**之后**才把状态置为 CANCELING）。
+        self._execute_cancel_requested = False
+        #: /task/execute 的任务级 timeout 覆盖（>0 生效；-1 = 不覆盖）。
+        self._task_timeout_override = -1.0
+        #: /task/execute（Agent）执行期间置位：BasicMotion goal 超时必须收尾为
+        #: 原地保持，不能让 MCU 继续追最后目标（round-2 finding 6）。
+        self._task_hold_on_timeout = False
+        self._last_action_code = 0
+        self._last_action_message = ''
+        self._last_action_final_pose = []
+        self._execute_lock = threading.Lock()
+        #: 退出收尾已开始：execute_callback 不得再把 stopped 复位。
+        self._shutdown_requested = False
 
         # Camera parameters (used by LineFollower sub-task via get_parameter)
         self.declare_parameter('down_image_width', 1280.0)
@@ -281,6 +318,18 @@ class TaskRunnerNode(Node):
         self.create_service(Trigger, '/task/stop', self._stop_task_cb)
         self.create_service(ExecTask, '/task/exec', self._exec_task_cb)
 
+        # ── Action server: /task/execute（阻塞执行 + 结果回传）────────
+        # `execute_callback` 里同步跑完 task_map 的一个任务并在执行期间轮询
+        # BasicMotion 的 future；这只有在 MultiThreadedExecutor（见 `main`）
+        # 下才安全：另一条执行器线程继续处理订阅/服务，否则 future 永远不
+        # 完成、任务会卡死。
+        self._execute_server = ActionServer(
+            self, ExecuteSkill, '/task/execute',
+            execute_callback=self._execute_skill_cb,
+            goal_callback=self._execute_goal_cb,
+            cancel_callback=self._execute_cancel_cb,
+        )
+
         # Status timer
         self.create_timer(0.5, self._publish_status)
 
@@ -348,6 +397,38 @@ class TaskRunnerNode(Node):
             candidates.append(buffer[idx])
         best = min(candidates, key=lambda e: abs(e[0] - t_target))
         return best[1:]
+
+    def _sync_cmd_from_pose(self, max_age: float = 0.5) -> bool:
+        """用**最新一帧 PoseInfo** 覆盖本地命令位姿跟踪 ``_cmd_*``。
+
+        ``_cmd_*`` 是 task_runner 自己的"最后命令位置"估计（步进/SET 成功时
+        累加），在单次 `/task/exec` 里够用；但 Agent 走 `/task/execute` 连续
+        执行多个技能时，两条命令之间的实际位置 ≈ 上一条的结果，单靠累加会
+        漂。每帧 PoseInfo 的 ``robot_*`` 已经是 **odom 系**（basic_motion 在
+        ``_pos_cb`` 里用 START 原点把 map 位姿转过去），与 ``_cmd_*`` 同系，
+        所以可以直接覆盖。
+
+        新鲜度按 ROS 时刻比较（``stamp`` 是 basic_motion 收到
+        ``/zit6/state/pos`` 的时刻，30 Hz）：与节点时钟差 > ``max_age`` 时
+        返回 False，调用方必须据此返回 ``not_ready`` 而不是拿过期位姿当
+        当前位置 —— 后者会让下一个相对/单轴任务的起点错到几米外。
+        """
+        with self._perception_lock:
+            if not self._pose_buffer:
+                return False
+            stamp, x, y, z, _roll, _pitch, yaw = self._pose_buffer[-1]
+
+        age = self.get_clock().now().nanoseconds * 1e-9 - stamp
+        if abs(age) > max_age:
+            return False
+
+        self._cmd_x, self._cmd_y, self._cmd_z, self._cmd_yaw = (
+            float(x), float(y), float(z), float(yaw))
+        self.get_logger().info(
+            f'状态同步: cmd_pose=({self._cmd_x:.2f}, {self._cmd_y:.2f}, '
+            f'{self._cmd_z:.2f}, {self._cmd_yaw:.1f}°) '
+            f'(PoseInfo age={age * 1000.0:+.0f}ms)')
+        return True
 
     def _mcu_status_cb(self, msg: ZitStatus):
         self._mcu_status = msg
@@ -834,6 +915,12 @@ class TaskRunnerNode(Node):
         effective_timeout = timeout
         if self._debug_timeout > 0:
             effective_timeout = self._debug_timeout
+        # /task/execute 的任务级覆盖：规范要求 goal.timeout 覆盖该任务内**所有**
+        # goal 的 timeout（包括 wtravelxy 的 120 s、速度任务的 duration 回退等）。
+        # 与 `_debug_timeout` 互斥（两条入口互相拒绝），所以谁最后生效都一样；
+        # 放在后面是为了让语义"任务级 > 单条命令 > server 默认"读起来一致。
+        if self._task_timeout_override > 0:
+            effective_timeout = self._task_timeout_override
 
         if not quiet:
             t = [f'{v:.2f}' for v in target]
@@ -852,6 +939,11 @@ class TaskRunnerNode(Node):
         goal.target = target
         goal.timeout = float(effective_timeout)
         goal.duration = float(duration)
+        if getattr(self, '_task_hold_on_timeout', False):
+            try:
+                goal.hold_on_timeout = True
+            except AttributeError:
+                pass
 
         send_future = self._action_client.send_goal_async(goal)
         while rclpy.ok() and not self.stopped and not send_future.done():
@@ -909,6 +1001,15 @@ class TaskRunnerNode(Node):
             return False, 'Result timeout'
 
         result = result_future.result().result
+        try:
+            self._last_action_code = int(getattr(result, 'code', 0))
+            self._last_action_message = str(getattr(result, 'message', ''))
+            self._last_action_final_pose = [float(v) for v in
+                                            (getattr(result, 'final_pose', []) or [])]
+        except Exception:
+            self._last_action_code = 0
+            self._last_action_message = ''
+            self._last_action_final_pose = []
         if not result.success:
             t_str = ', '.join(f'{v:.2f}' for v in target)
             self.get_logger().error(
@@ -1596,6 +1697,19 @@ class TaskRunnerNode(Node):
             self.get_logger().warn(f'Rejected concurrent /task/exec: {self._debug_task_name}')
             return response
 
+        if self._action_executing:
+            # `/task/execute` 正在阻塞执行：两者都写 running/stopped/_cmd_*，
+            # 并发跑会让下一条命令从错误的起点出发。
+            response.success = False
+            response.message = (
+                f'/task/execute action is running "{self._action_task_name}". '
+                'Wait for it or cancel it.'
+            )
+            self.get_logger().warn(
+                f'Rejected /task/exec while /task/execute is executing: '
+                f'{self._action_task_name}')
+            return response
+
         task_name = request.task_name
         params_json = request.params_json
         timeout = request.timeout
@@ -1658,6 +1772,229 @@ class TaskRunnerNode(Node):
             self.running = False
             self._debug_timeout = -1.0
 
+    # ========================================================================
+    # Action handler: /task/execute (uv_msgs/ExecuteSkill)
+    # ========================================================================
+    #
+    # 与 /task/exec 的区别：/task/exec 是"立即返回 + 成败只能看日志"的调试
+    # 服务；/task/execute 是阻塞到任务结束、把 success/message/data_json 回传
+    # 的 action —— Agent 需要知道每个技能到底成没成。两条路径共用
+    # `_execute_task`/`task_map`，通过 `_action_executing`/`_debug_executing`
+    # 互斥，避免并发写 `running`/`stopped`/`_cmd_*`。
+
+    def _execute_busy_reason(self) -> str:
+        """当前不能接受 /task/execute 的原因；空闲返回空串。"""
+        if self._action_executing:
+            return f'task action already executing ({self._action_task_name})'
+        if self._debug_executing:
+            return f'/task/exec is executing ({self._debug_task_name})'
+        if self.running:
+            return 'task list is running'
+        return ''
+
+    def _execute_goal_cb(self, goal_request):
+        """goal_callback：忙碌 ⇒ REJECT；否则**提前占位**并 ACCEPT。"""
+        with self._execute_lock:
+            reason = self._execute_busy_reason()
+            if not reason:
+                self._action_executing = True
+                self._action_task_name = goal_request.skill_name
+                self._execute_cancel_requested = False
+        if reason:
+            self.get_logger().warn(
+                f'/task/execute 拒绝 "{goal_request.skill_name}": busy — {reason}')
+            return GoalResponse.REJECT
+        self.get_logger().info(
+            f'/task/execute ACCEPT: skill="{goal_request.skill_name}" '
+            f'timeout={goal_request.timeout:.1f}s')
+        return GoalResponse.ACCEPT
+
+    def _execute_cancel_cb(self, goal_handle):
+        """cancel_callback：置 stopped 并取消当前 BasicMotion goal，然后 ACCEPT。"""
+        self.get_logger().warn(
+            f'/task/execute cancel 请求: "{goal_handle.request.skill_name}"')
+        # 与 /task/stop 同一套（B23）：先抓句柄再置 stopped，否则
+        # `_send_action_goal` 可能已经清空句柄，这里就漏掉取消。
+        # 锁内只做标志位：cancel 可能比 execute_callback 先到，execute 起跑时
+        # 必须能看见"已经取消了"，不能把 stopped 复位后再跑一整条任务。
+        with self._execute_lock:
+            handle = self._active_goal_handle
+            self._execute_cancel_requested = True
+            self.stopped = True
+        self._cancel_goal(handle, '/task/execute cancel')
+        return CancelResponse.ACCEPT
+
+    def _publish_execute_feedback(self, goal_handle, progress: float,
+                                  state: str, detail: dict = None) -> None:
+        """发 /task/execute feedback；任何异常都只告警，绝不影响任务执行。"""
+        try:
+            feedback = ExecuteSkill.Feedback()
+            feedback.progress = float(progress)
+            feedback.state = str(state)
+            feedback.detail_json = json.dumps(detail or {}, ensure_ascii=False)
+            goal_handle.publish_feedback(feedback)
+        except Exception as exc:       # 客户端提前断开等
+            self.get_logger().warn(f'/task/execute feedback 发送失败: {exc}')
+
+    @staticmethod
+    def _pop_timeout_override(params: dict) -> float:
+        """取出并移除 params 里的任务级 ``timeout_s`` 覆盖；非法/<=0 返回 -1。
+
+        放在 params 里是为了让 JSON 任务清单也能表达超时（Agent 用
+        ``/task/execute`` 时通常是 ``goal.timeout`` 优先，spec §3）。取出来就
+        **移除**，避免 task handler 把它当成自己的参数读到。
+        """
+        value = params.pop('timeout_s', -1.0)
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            return -1.0
+        return value if value > 0 else -1.0
+
+    def _execute_skill_cb(self, goal_handle):
+        """execute_callback：**阻塞**执行一个 task_map 任务并回传结果。
+
+        本回调在 MultiThreadedExecutor 下独占一条执行器线程（见 ``main``），
+        订阅/服务/定时器由其它线程继续处理，所以 ``_send_action_goal`` 里
+        轮询 BasicMotion future 的循环能正常推进。
+
+        Result 语义（``docs/agent/mvp_interfaces.md`` §3）：
+
+        * ``success/message=""``：任务 handler 返回 True；
+        * ``message="failed:<原因>"``：handler 返回 False / 未知任务 / 参数 JSON
+          非法 / 执行中抛异常；
+        * ``message="cancelled"``：收到 cancel（cancel_callback 已置 stopped 并
+          取消了当前 BasicMotion goal，handler 的轮询循环会退出）；
+        * ``message="not_ready"``：执行前最新 PoseInfo 超时（>0.5 s），无法把
+          ``_cmd_*`` 同步到真实位置，拒绝执行（避免相对任务从错误起点出发）。
+        * ``data_json={"task":..., "elapsed_s":..., [\"reason\":...]}``。
+        """
+        request = goal_handle.request
+        name = request.skill_name
+        params_json = request.params_json
+        goal_timeout = float(request.timeout)
+        started = time.monotonic()
+        data = {'task': name}
+        result = ExecuteSkill.Result()
+
+        def finish(success: bool, message: str,
+                   terminal: str = 'abort') -> ExecuteSkill.Result:
+            data['elapsed_s'] = round(time.monotonic() - started, 3)
+            data['code'] = int(self._last_action_code)
+            if self._last_action_final_pose:
+                data['final_pose'] = list(self._last_action_final_pose)
+            result.success = bool(success)
+            result.message = message
+            result.data_json = json.dumps(data, ensure_ascii=False)
+            # 先发完成 feedback（goal 尚 active/canceling），再设终态
+            self._publish_execute_feedback(
+                goal_handle, 1.0 if success else 0.0,
+                'idle' if success else 'holding', data)
+            if terminal == 'succeed':
+                goal_handle.succeed()
+            elif terminal == 'canceled':
+                goal_handle.canceled()
+            else:
+                goal_handle.abort()
+            return result
+
+        self._publish_execute_feedback(goal_handle, -1.0, 'acting', data)
+
+        try:
+            # 0) cancel 先于 execute 到达：不执行任何动作，直接回 cancelled
+            if goal_handle.is_cancel_requested or self._execute_cancel_requested:
+                data['reason'] = 'cancelled before start'
+                return finish(False, 'cancelled', terminal='canceled')
+
+            # 1) 任务名校验（未知名字是调用方错误，不该跑任何动作）
+            if name not in self.task_map:
+                data['reason'] = 'unknown task'
+                self.get_logger().warn(
+                    f'/task/execute: 未知任务 "{name}"，拒绝执行')
+                return finish(False, f'failed:unknown task "{name}"')
+            if name in AGENT_DENIED_TASKS:
+                data['reason'] = 'task denied on /task/execute'
+                self.get_logger().warn(
+                    f'/task/execute: 任务 "{name}" 不在 Agent 允许集合，拒绝执行')
+                return finish(
+                    False, f'rejected: task "{name}" is not allowed on '
+                           f'/task/execute')
+
+            # 2) params JSON
+            try:
+                params = json.loads(params_json) if params_json.strip() else {}
+            except json.JSONDecodeError as exc:
+                data['reason'] = f'invalid params JSON: {exc}'
+                return finish(False, f'failed:invalid params JSON: {exc}')
+            if not isinstance(params, dict):
+                data['reason'] = 'params_json must be a JSON object'
+                return finish(
+                    False, 'failed:params_json must be a JSON object')
+
+            # 3) timeout 覆盖：goal.timeout 优先，params.timeout_s 次之。
+            # 不论用哪个都先把 `timeout_s` 从 params 里取走，免得 handler
+            # 把它当成自己的参数。
+            params_timeout = self._pop_timeout_override(params)
+            override = goal_timeout if goal_timeout > 0 else params_timeout
+
+            # 4) 状态同步：用最新 PoseInfo 覆盖 _cmd_*；位姿不新鲜就不开船
+            if not self._sync_cmd_from_pose():
+                data['reason'] = 'stale pose (PoseInfo > 0.5 s)'
+                self.get_logger().warn(
+                    f'/task/execute "{name}": not_ready — 没有新鲜 PoseInfo')
+                return finish(False, 'not_ready')
+
+            # 5) 阻塞执行（与 /task/exec 相同语义，只是结果会回传）
+            # 起跑前在锁内复查 cancel/退出：这两件事都可能刚好发生在
+            # "goal 被接受"与"execute 真正开始"之间，若盲目把 stopped 复位，
+            # 已经取消的任务还会把船开出去。
+            with self._execute_lock:
+                abort_run = (self._execute_cancel_requested
+                             or self._shutdown_requested)
+                if not abort_run:
+                    self.stopped = False
+                    self.running = True
+                    self._action_task_name = name
+            if abort_run:
+                data['reason'] = ('cancelled before start'
+                                  if self._execute_cancel_requested
+                                  else 'shutting down')
+                return finish(False, 'cancelled', terminal='canceled')
+
+            self._task_timeout_override = override
+            self._task_hold_on_timeout = True
+            self._last_action_code = 0
+            self._last_action_message = ''
+            self._last_action_final_pose = []
+            try:
+                success = self._execute_task(name, params)
+            except Exception as exc:
+                self.get_logger().error(
+                    f'/task/execute "{name}" 执行异常: {exc}')
+                data['reason'] = f'exception: {exc}'
+                return finish(False, f'failed:{type(exc).__name__}: {exc}')
+
+            # 6) 终态：取消优先于"成功"（cancel 可能在 handler 返回后才到）
+            if self._execute_cancel_requested or goal_handle.is_cancel_requested:
+                data['reason'] = 'cancelled'
+                return finish(False, 'cancelled', terminal='canceled')
+            if success:
+                self.get_logger().info(f'/task/execute "{name}": SUCCESS')
+                return finish(True, '', terminal='succeed')
+            self.get_logger().warn(f'/task/execute "{name}": FAILED')
+            message = str(data.get('reason') or 'task returned failure')
+            if not message.startswith('failed:'):
+                message = f'failed:{message}'
+            return finish(False, message)
+        finally:
+            # 无论走哪条路径（含提前 return / 异常）都要归还 busy 占位
+            self._task_timeout_override = -1.0
+            self._task_hold_on_timeout = False
+            self.running = False
+            with self._execute_lock:
+                self._action_executing = False
+                self._action_task_name = None
+
     def request_shutdown(self, timeout: float = 3.0) -> None:
         """退出收尾：停下列表，并**取消正在执行的 action goal**。
 
@@ -1679,6 +2016,7 @@ class TaskRunnerNode(Node):
         # 先抓句柄再置 stopped：`_send_action_goal` 一看到 stopped 就会往下走并
         # 清空 `_active_goal_handle`，先置位会让这里读到 None 而漏掉取消。
         goal_handle = self._active_goal_handle
+        self._shutdown_requested = True
         self.stopped = True
 
         # 退出把灯关掉（规范 §6.3）—— 与 basic_motion 退出时发推力归零同理：
@@ -1713,7 +2051,14 @@ class TaskRunnerNode(Node):
     def _publish_status(self):
         msg = TaskStatus()
 
-        if self._debug_executing or (self._debug_mode and self.running):
+        if self._action_executing:
+            # /task/execute 单任务执行中（新路径；不影响旧的 /task/exec 显示）
+            msg.status = TaskStatus.STATUS_RUNNING
+            msg.current_task_name = self._action_task_name or ''
+            msg.total_tasks = 1
+            msg.current_task_index = 0
+            msg.error_message = '[TASK ACTION]'
+        elif self._debug_executing or (self._debug_mode and self.running):
             # Debug mode: single task executing
             msg.status = TaskStatus.STATUS_RUNNING
             msg.current_task_name = self._debug_task_name or 'unknown'
@@ -1741,6 +2086,16 @@ class TaskRunnerNode(Node):
 def main(args=None):
     rclpy.init(args=args)
     node = TaskRunnerNode()
+
+    # ── 执行器 ─────────────────────────────────────────────────────────────
+    # 必须用 MultiThreadedExecutor：`/task/execute` 的 execute_callback 是
+    # **阻塞**的（内部要轮询 BasicMotion future 直到任务结束），而默认的单线程
+    # 执行器只有一条线程 —— 它会一边阻塞在 action 回调里、一边再也处理不了
+    # 订阅/setpoint 响应，future 永远不完成，任务直接卡死。多线程下 action
+    # 回调只占一条线程，订阅/服务/定时器在其它线程继续跑。
+    # 4 条线程：action execute + 订阅/服务 + 定时器 + 余量。
+    executor = MultiThreadedExecutor(num_threads=4)
+    executor.add_node(node)
 
     # ── 信号处理（与 basic_motion 同一套做法）──────────────────────────────
     # `rclpy.init()` 默认装的 SIGINT 处理器会在 `spin()` 返回**之前**就 shutdown
@@ -1795,11 +2150,14 @@ def main(args=None):
         )
 
     try:
-        rclpy.spin(node)
+        executor.spin()
     except KeyboardInterrupt:
         node.get_logger().info('收到中断信号，开始收尾')
     finally:
+        # 顺序与 basic_motion 一致：先让正在执行的命令让位（否则
+        # executor.shutdown() 要等任务 handler 跑完），再关执行器。
         node.request_shutdown()
+        executor.shutdown()
         node.destroy_node()
         rclpy.shutdown()
 

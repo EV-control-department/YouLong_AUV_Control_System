@@ -1,0 +1,7 @@
+[
+  {"thought": "初始化 odom", "skill": "start", "params": {}},
+  {"thought": "用 task_runner 的 wait 任务验证 /task/execute", "skill": "run_task",
+   "params": {"name": "wait", "params": {"duration": 1.0}, "timeout_s": 10}},
+  {"thought": "原地保持", "skill": "hold", "params": {}},
+  {"thought": "完成", "final": {"status": "success", "report": "E2E: run_task ok"}}
+]

@@ -13,6 +13,7 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description():
@@ -35,6 +36,12 @@ def generate_launch_description():
                 'Spawn the go2rtc forwarding client (video streaming); set false '
                 'for headless acceptance runs'
             )),
+        DeclareLaunchArgument(
+            'class_names_json', default_value='',
+            description=(
+                'Optional JSON {class_id: name} mapping for position; must match '
+                'the loaded model names (e.g. SAUVC_sim52.pt)'
+            )),
 
         Node(
             package='uv_perception',
@@ -47,10 +54,18 @@ def generate_launch_description():
                 'enable_gortc': LaunchConfiguration('enable_gortc'),
             }],
         ),
+        DeclareLaunchArgument('down_camera_offset_z', default_value='0.0645',
+            description='Actual downward lens body-z offset; underside-clearance sim variant uses 0.23m'),
         Node(
             package='uv_perception',
             executable='position',
             name='position',
             output='screen',
+            parameters=[{
+                'class_names_json': ParameterValue(
+                    LaunchConfiguration('class_names_json'), value_type=str),
+                'down_camera_offset_z': ParameterValue(
+                    LaunchConfiguration('down_camera_offset_z'), value_type=float),
+            }],
         ),
     ])

@@ -15,14 +15,15 @@
 
 | 入口（包/文件） | 工作区 | 模式 | 启动内容 | 参数 |
 |---|---|---|---|---|
-| `uv_bringup/launch/real_bringup.py` | workspace_auv | REAL ⏸ | include `uv_hm` + `uv_control` + `uv_perception` + `uv_nav` + `uv_task` | `enable_agent`、`enable_motion`、`enable_ai`、`enable_nav`、`enable_task` |
-| `uv_sim_bringup/launch/sim_bringup.py` | workspace_sim | **SIL** | include 引擎 + `uv_sim` + `uv_control` + `uv_perception` + `uv_nav` + `uv_task` | `scenario_desc`、`headless`、`simulation_rate`、`window_res_x/y`、`rendering_quality`、`enable_mcu`、`enable_motion`、`enable_ai`、`enable_nav`、`enable_task` |
-| `uv_sim_bringup/launch/hil_bringup.py` | workspace_sim | HIL ⏸ | 同 SIL，但 `sim_bridge` 以 `hil_mode:=true` 运行，并 include `uv_hm` | 同 SIL + `enable_agent`、`serial_dev`、`serial_baud` |
+| `uv_bringup/launch/real_bringup.py` | workspace_auv | REAL ⏸ | include `uv_hm` + `uv_control` + `uv_perception` + `uv_nav` + `uv_task`（+ `enable_llm_agent:=true` 时 include `uv_agent`） | `enable_agent`、`enable_motion`、`enable_ai`、`enable_nav`、`enable_task`、`enable_llm_agent`、`llm_backend`、`llm_mission`、`llm_auto_start`、`llm_actuation_enabled`、`llm_image_source`、`llm_online_base_url`、`llm_online_model`、`llm_online_api_key_env`、`llm_mock_script`、`llm_mock_script_file` |
+| `uv_sim_bringup/launch/sim_bringup.py` | workspace_sim | **SIL** | include 引擎 + `uv_sim` + `uv_control` + `uv_perception` + `uv_nav` + `uv_task`（+ `enable_llm_agent:=true` 时 include `uv_agent`） | `scenario_desc`、`headless`、`simulation_rate`、`window_res_x/y`、`rendering_quality`、`enable_mcu`、`enable_motion`、`enable_ai`、`perception_model_path`、`perception_class_names_json`、`enable_nav`、`enable_task`、`debug_mode`、`laser_attenuation_c`、`enable_llm_agent`、`llm_backend`、`llm_mission`、`llm_auto_start`、`llm_actuation_enabled`、`llm_image_source`、`llm_online_base_url`、`llm_online_model`、`llm_online_api_key_env`、`llm_mock_script`、`llm_mock_script_file` |
+| `uv_sim_bringup/launch/hil_bringup.py` | workspace_sim | HIL ⏸ | 同 SIL，但 `sim_bridge` 以 `hil_mode:=true` 运行，并 include `uv_hm` | 同 SIL + `enable_agent`、`serial_dev`、`serial_baud`（**不含** `enable_llm_agent`/`llm_*`：HIL 预设未接 agent 栈） |
 | `uv_hm/launch/hm_launch.py` | workspace_auv | REAL / HIL | `hw_manager` + micro-ROS agent | `enable_agent`、`agent_bin`、`serial_dev`、`serial_baud` |
 | `uv_control/launch/control_launch.py` | workspace_auv | 全部 | `basic_motion` | — |
-| `uv_perception/launch/perception_launch.py` | workspace_auv | 全部 | `vision` + `position` | `sim_mode`、`model_path`、`enable_gortc` |
+| `uv_perception/launch/perception_launch.py` | workspace_auv | 全部 | `vision` + `position` | `sim_mode`、`model_path`、`enable_gortc`、`class_names_json` |
 | `uv_nav/launch/nav_launch.py` | workspace_auv | 全部 | `navigator` | — |
 | `uv_task/launch/task_launch.py` | workspace_auv | 全部 | `task_runner` | — |
+| `uv_agent/launch/agent_launch.py` | workspace_auv | 两者（SIL 验收；REAL ⏸） | `skill_server` + `agent` + `agent_supervisor`（**只在预设 `enable_llm_agent:=true` 时被 include**，默认不启动） | `backend`、`mission`、`auto_start`、`actuation_enabled`、`mode`、`image_source`、`mjpeg_front_url`、`mjpeg_down_url`、`online_base_url`、`online_model`、`online_api_key_env`、`youlong_root`、`store_images`、`max_steps`、`mission_timeout_s`、`loop_period_s`、`mock_script`、`mock_script_file` |
 | `uv_mapping/launch/map_launch.py` | workspace_auv | SIL | `laser_map`（**不被任何预设 include**：测绘记录器按需手起；离线那一半 `map_replay` 是纯 CLI，不需要 ROS 图） | `map_mode`、`map_leaf_size`、`output_dir` |
 | `uv_sim/launch/bridge_launch.py` | workspace_sim | SIL / HIL | SIL：`odom_sim`+`imu_sim`+`dvl_sim`+`pressure_sim`+`nav_sim`+`mcu_sim`+`camera_relay`+`laser_sim`（8 个）<br>HIL：去掉 `dvl_sim`/`pressure_sim`，`nav_sim`/`mcu_sim` 换角色（6 个） | `hil_mode`、`pid_config_file` |
 | `stonefish_ros2/launch/stonefish_simulator{,_nogpu}.launch.py` | workspace_sim | SIL / HIL | Stonefish 引擎（**引擎自带的 launch，被 include**） | 6 个 / 3 个引擎参数（见 `workspace_sim/stonefish_notes.md`） |
@@ -39,6 +40,7 @@
 | `uv_control/launch/control_launch.py`（失效） | 同名（已修） | B2：原先运行不存在的 `minimal_control` |
 | （无） | `uv_sim/launch/bridge_launch.py` | 新增：`sim_bridge` 的节点定义归 `uv_sim` |
 | （无） | `uv_bringup/uv_bringup/launch_common.py` | 新增：共享编排助手（`arg()` / `include()`） |
+| （无） | `uv_agent/launch/agent_launch.py` | 新增（MVP 2026-10-20）：Agent 栈三个节点的定义归 `uv_agent`；两个预设用 `enable_llm_agent` 条件 include，默认不启动 |
 
 **T5 映射（节点拆分，入口不变）**
 
@@ -107,5 +109,5 @@ ros2 launch uv_sim_bringup sim_bringup.py      --show-args
 |---|---|
 | 实时快照入库 | ✅ `scripts/dump_interfaces.sh` + `interfaces/snapshots/2026-10-10_sil-console/`（topics/services/actions/qos/rates/meta）。**sil-gpu 与 HIL 的快照仍欠**（沙箱无 GPU、无 STM32） |
 | 话题频率 / QoS 列 | ✅ 独立成 `interfaces/topic_rates.md`。**没有塞进契约表格**：那张表已由 checker 按列名解析，再并 2 列会既难读又容易漂；频率/QoS 与"名称/类型"是不同生命周期的事实 |
-| 服务与动作契约 | ✅ `interfaces/service_action_contract.md`：7 个服务 + 1 个动作的字段语义、失败条件、引擎自带服务登记、死定义登记 |
+| 服务与动作契约 | ✅ `interfaces/service_action_contract.md`：服务与动作的字段语义、失败条件、引擎自带服务登记、死定义登记；MVP（2026-10-20）追加 `ExecuteSkill` 动作（`/skill/execute`、`/task/execute`）、`BasicMotion` 新字段与 10 条 `std_srvs/Trigger` 服务（§11–§13） |
 | 引擎自带 launch 的 6/3 个参数 | ⏳ 仍只在 `workspace_sim/stonefish_notes.md`。进校验面＝把两个引擎 launch 从 `check_docs_contract.py` 的 `UNCHECKED_LAUNCH_FILES` 拿掉并补 9 行参数表；属"引擎文档"范围，本轮未做 |

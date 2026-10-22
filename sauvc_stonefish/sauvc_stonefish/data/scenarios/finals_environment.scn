@@ -1,0 +1,77 @@
+<?xml version='1.0' encoding='utf-8'?>
+<scenario>
+  <environment>
+    <ned latitude="0" longitude="0" />
+    <ocean>
+      <water density="997.0" temperature="25.0" jerlov="0.0" />
+      <waves height="0" />
+      <particles enabled="false" />
+      <current type="uniform">
+        <velocity xyz="0 0 0" />
+      </current>
+    </ocean>
+    <atmosphere>
+      <sun azimuth="30" elevation="65" />
+      <conditions temperature="25" pressure="101300" humidity=".5" />
+    </atmosphere>
+  </environment>
+  <materials>
+    <material name="sauvc_Concrete" density="2400" restitution="0.05" />
+    <material name="sauvc_PVC" density="1400" restitution="0.1" />
+    <material name="sauvc_Steel" density="7850" restitution="0.1" />
+    <material name="sauvc_GolfBall" density="1127" restitution="0.2" />
+    <friction_table>
+      <friction material1="sauvc_Concrete" material2="sauvc_Concrete" static=".5" dynamic=".35" />
+      <friction material1="sauvc_Concrete" material2="sauvc_PVC" static=".5" dynamic=".35" />
+      <friction material1="sauvc_Concrete" material2="sauvc_Steel" static=".5" dynamic=".35" />
+      <friction material1="sauvc_Concrete" material2="sauvc_GolfBall" static=".5" dynamic=".35" />
+      <friction material1="sauvc_PVC" material2="sauvc_PVC" static=".5" dynamic=".35" />
+      <friction material1="sauvc_PVC" material2="sauvc_Steel" static=".5" dynamic=".35" />
+      <friction material1="sauvc_PVC" material2="sauvc_GolfBall" static=".5" dynamic=".35" />
+      <friction material1="sauvc_Steel" material2="sauvc_Steel" static=".5" dynamic=".35" />
+      <friction material1="sauvc_Steel" material2="sauvc_GolfBall" static=".5" dynamic=".35" />
+      <friction material1="sauvc_GolfBall" material2="sauvc_GolfBall" static=".5" dynamic=".35" />
+    </friction_table>
+  </materials>
+  <include file="scenarios/finals_assets.scn" />
+  <light name="ceiling_0_0">
+    <specs radius=".15" illuminance="1200" />
+    <color rgb="1 .97 .91" />
+    <world_transform xyz="3 5 -3.6" rpy="0 0 0" />
+  </light>
+  <light name="ceiling_0_1">
+    <specs radius=".15" illuminance="1200" />
+    <color rgb="1 .97 .91" />
+    <world_transform xyz="3 -5 -3.6" rpy="0 0 0" />
+  </light>
+  <light name="ceiling_1_0">
+    <specs radius=".15" illuminance="1200" />
+    <color rgb="1 .97 .91" />
+    <world_transform xyz="9 5 -3.6" rpy="0 0 0" />
+  </light>
+  <light name="ceiling_1_1">
+    <specs radius=".15" illuminance="1200" />
+    <color rgb="1 .97 .91" />
+    <world_transform xyz="9 -5 -3.6" rpy="0 0 0" />
+  </light>
+  <light name="ceiling_2_0">
+    <specs radius=".15" illuminance="1200" />
+    <color rgb="1 .97 .91" />
+    <world_transform xyz="16 5 -3.6" rpy="0 0 0" />
+  </light>
+  <light name="ceiling_2_1">
+    <specs radius=".15" illuminance="1200" />
+    <color rgb="1 .97 .91" />
+    <world_transform xyz="16 -5 -3.6" rpy="0 0 0" />
+  </light>
+  <light name="ceiling_3_0">
+    <specs radius=".15" illuminance="1200" />
+    <color rgb="1 .97 .91" />
+    <world_transform xyz="23 5 -3.6" rpy="0 0 0" />
+  </light>
+  <light name="ceiling_3_1">
+    <specs radius=".15" illuminance="1200" />
+    <color rgb="1 .97 .91" />
+    <world_transform xyz="23 -5 -3.6" rpy="0 0 0" />
+  </light>
+</scenario>

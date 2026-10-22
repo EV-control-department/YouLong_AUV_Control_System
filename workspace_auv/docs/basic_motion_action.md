@@ -29,19 +29,38 @@ uint8 STAY=11       # 原地保持：目标=当前位姿，立即返回         
 uint8 cmd_type
 string axes         # 生效轴: "x"/"y"/"z"/"rz" 任意组合, 空=全部
 float32[] target    # 4 元素；含义随 cmd_type，yaw 一律**度**（速度为度/秒）
-float32 timeout     # 秒, ≤0=默认60s。位置类=到位等待上限
+float32 timeout     # 秒, ≤0=默认值（参数 default_timeout_s，默认 60s），上限 max_timeout_s=180s
 float32 duration    # 秒, 仅速度/推力类：保持这么久后自动收尾为原地保持
+bool hold_on_timeout  # MVP 追加：true=超时先原地 hold 再 abort；false（默认）=旧行为
 ---
 # Result
 bool success
 string message      # ""/"cancelled"/"superseded"/"motion timeout"/"duration elapsed"
+uint8 OK=0
+uint8 TIMEOUT=1
+uint8 CANCELLED=2
+uint8 SUPERSEDED=3
+uint8 NOT_READY=4
+uint8 REJECTED=5
+uint8 INVALID=6
+uint8 INTERNAL=7
+uint8 code          # MVP 追加：结构化结果码（Agent 不必解析 message）
+float32 elapsed_s   # MVP 追加：execute 开始到结束的墙钟秒
+float32[] final_pose  # MVP 追加：结束瞬间 odom [x,y,z,yaw]；原点未知给空数组
 ---
 # Feedback
 float32 distance_remaining   # 位置类：到目标的 3D 欧氏距离；速度/推力类恒 0
 float32[] velocity_current   # 机体实测 [vx, vy, vz, vyaw_rate]，m/s 与 度/秒
 float32[] velocity_target    # 机体目标，同上；非速度命令为全 0
 uint8 control_level          # 回读 MCU 层级 0=NONE 1=POS 2=VEL 3=FORCE
+float32 elapsed_s            # MVP 追加：命令已执行秒数（同 Result.elapsed_s 起点）
+float32 eta_s                # MVP 追加：预计剩余秒数；<0 = 未知
+float32[] target_active      # MVP 追加：axes 融合后的实际位置目标；无则为空
 ```
+
+> **MVP（2026-10-20）追加字段的完整语义**见 `docs/interfaces/service_action_contract.md` §2；
+> 心跳 `/basic_motion/heartbeat` 与收船服务 `/basic_motion/{hold,estop,clear_estop}` 见同文件
+> §2、§12/§13。
 
 ---
 
@@ -88,7 +107,7 @@ START 的行为：
 
 ---
 
-## 6 种命令类型
+## 6 种位置命令
 
 ### SET — 绝对定位
 
@@ -312,16 +331,23 @@ float32 target_x/y/z/yaw         # 当前运动目标 odom 系位姿 (yaw: 度)
 | ----------- | ------ | ------------------------------------------------------------------- |
 | `success` | bool   | True = 成功到达目标（速度/推力类=跑满 duration）                    |
 | `message` | string | 空 = 成功, "duration elapsed" = 速度/推力到时收尾, "motion timeout" = 超时, "cancelled" = 取消, "superseded" = 被新 goal 抢占, 其他 = 错误 |
+| `code` | uint8 | **MVP 追加**：`OK=0` / `TIMEOUT=1` / `CANCELLED=2` / `SUPERSEDED=3` / `NOT_READY=4`（未 START）/ `REJECTED=5`（锁存 estop）/ `INVALID=6`（target<4 或未知 cmd_type）/ `INTERNAL=7` |
+| `elapsed_s` | float32 | **MVP 追加**：execute 开始到结束的墙钟秒 |
+| `final_pose` | float32[] | **MVP 追加**：结束瞬间 odom `[x,y,z,yaw]`；未 START（原点未知）给**空数组** |
 
-终态（第 3 项为 2026-10-12 新增）：
+终态（第 3 项为 2026-10-12 新增，`code` 列为 MVP 2026-10-20 追加）：
 
-| 状态 | success | message          | goal_handle    | 收尾 |
-| ---- | ------- | ---------------- | -------------- | ---- |
-| 成功（位置） | True | "" | `succeed()` | 已在目标点 |
-| 成功（速度/推力） | True | "duration elapsed" | `succeed()` | **原地保持** |
-| 超时 | False   | "motion timeout" | `abort()`    | 不动（位置模式继续走向原目标） |
-| 取消 | False   | "cancelled"      | `canceled()` | **原地保持** |
-| 被抢占 | False   | "superseded"     | `abort()`    | **原地保持** |
+| 状态 | success | message          | code | goal_handle    | 收尾 |
+| ---- | ------- | ---------------- | ---- | -------------- | ---- |
+| 成功（位置） | True | "" | OK | `succeed()` | 已在目标点 |
+| 成功（速度/推力） | True | "duration elapsed" | OK | `succeed()` | **原地保持** |
+| 超时（默认） | False   | "motion timeout" | TIMEOUT | `abort()`    | 不动（位置模式继续走向原目标） |
+| 超时（`hold_on_timeout=true`） | False | "motion timeout" | TIMEOUT | `abort()` | **先原地保持再 abort** |
+| 取消 | False   | "cancelled"      | CANCELLED | `canceled()` | **原地保持** |
+| 被抢占 | False   | "superseded"     | SUPERSEDED | `abort()`    | **原地保持** |
+| 锁存 estop 期间 | False | "estop latched, call /basic_motion/clear_estop first" | REJECTED | `abort()` | 推力已为 0 |
+| 未发 START | False | "odom origin not set, call start() first" | NOT_READY | `abort()` | 不动 |
+| target 不足 4 元素 | False | "target needs 4 values …" | INVALID | `abort()` | 不动 |
 
 ### Feedback
 
@@ -331,8 +357,48 @@ float32 target_x/y/z/yaw         # 当前运动目标 odom 系位姿 (yaw: 度)
 | `velocity_current` | float32[] | 0.5Hz | 机体实测 `[vx, vy, vz, vyaw_rate]`，m/s 与度/秒 |
 | `velocity_target` | float32[] | 0.5Hz | 机体目标速度，单位同上；非速度命令为全 0 |
 | `control_level` | uint8 | 0.5Hz | 回读 MCU 层级 0=NONE 1=POS 2=VEL 3=FORCE |
+| `elapsed_s` | float32 | 0.5Hz | **MVP 追加**：命令已执行秒数（与 `Result.elapsed_s` 同一起点） |
+| `eta_s` | float32 | 0.5Hz | **MVP 追加**：预计剩余秒数（剩余距离 / 实测合速度）；`<0` = 未知 |
+| `target_active` | float32[] | 0.5Hz | **MVP 追加**：`axes` 融合后的实际位置目标 `[x,y,z,yaw]`；无位置目标给空数组 |
 
 仅在命令执行中有反馈值，空闲时不发。
+
+---
+
+## MVP 安全接口（2026-10-20）
+
+MVP 给 `basic_motion` 加了三样东西：**超时可配置**、**心跳**、**服务端收船/锁存急停**。
+字段与服务的完整语义见 `docs/interfaces/service_action_contract.md` §2 / §12 / §13。
+
+| 新增 | 类型 | 作用 |
+|---|---|---|
+| `/basic_motion/heartbeat` | `std_msgs/UInt32`，10 Hz | 第一道安全防线：`hw_manager` 订阅它，老化 > `motion_heartbeat_timeout`（默认 1.0 s）就停发 MCU 心跳，真 MCU 1 s 后 disarm |
+| `/basic_motion/hold` | `std_srvs/Trigger` | 取消当前命令 + 原地保持（幂等）；锁存 estop 期间忽略 |
+| `/basic_motion/estop` | `std_srvs/Trigger` | **锁存急停**：推力归零；锁存期间新 goal 一律 REJECT，只能 `clear_estop` 解除 |
+| `/basic_motion/clear_estop` | `std_srvs/Trigger` | 清锁存（幂等） |
+| ROS 参数 `default_timeout_s` / `max_timeout_s` | float，默认 60.0 / 180.0 | Goal `timeout ≤ 0` 用默认值；生效值被钳到 `[1.0, max_timeout_s]` |
+
+新增 Goal 字段 `hold_on_timeout`：`true` 时超时**先原地保持再 abort**（默认 `false` 保持旧行为：
+超时不停船，MCU 继续走向原目标）。一次急停的典型用法：
+
+```bash
+# 人工停船（等价于客户端 cancel，但服务端自己就能做）
+ros2 service call /basic_motion/hold std_srvs/srv/Trigger
+# 锁存急停 + 之后恢复
+ros2 service call /basic_motion/estop std_srvs/srv/Trigger
+ros2 service call /basic_motion/clear_estop std_srvs/srv/Trigger
+# 观察心跳是否在跳
+ros2 topic hz /basic_motion/heartbeat
+```
+
+```python
+# 客户端要求"超时即停"（默认行为是超时后 MCU 继续走向原目标）
+goal = BasicMotion.Goal()
+goal.cmd_type = BasicMotion.Goal.SET
+goal.target = [2.0, 0.0, 0.0, 0.0]
+goal.timeout = 20.0
+goal.hold_on_timeout = True
+```
 
 ---
 

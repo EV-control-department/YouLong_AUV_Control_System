@@ -30,13 +30,32 @@ float32 timeout      # 秒，≤0=默认 60s。位置类：到位等待上限
 float32 duration     # 秒，仅速度/推力类使用：>0 保持该命令这么久后自动收尾。
                      # ≤0 时回退 timeout（再 ≤0 则用 DEFAULT_DURATION=10s）。
                      # 其它 cmd_type 传入非 0 会被忽略并告警。
+# ── 以下为追加字段（MVP 2026-10-20，契约见 docs/agent/mvp_interfaces.md §2）──
+# 旧字段语义不变；追加字段默认值 = 旧行为。
+bool hold_on_timeout # true: 超时先原地 hold 再 abort；false=现行为（超时不停船）
 ---
 # Result
 bool success
 string message       # ""=成功; "cancelled"; "superseded"; "motion timeout"; "duration elapsed"...
+# ── 追加字段：结构化结果码 / 耗时 / 结束位姿 ──
+uint8 OK=0
+uint8 TIMEOUT=1
+uint8 CANCELLED=2
+uint8 SUPERSEDED=3
+uint8 NOT_READY=4
+uint8 REJECTED=5
+uint8 INVALID=6
+uint8 INTERNAL=7
+uint8 code           # 结果码，见上（Agent 用它判错，不必解析 message）
+float32 elapsed_s    # 从 execute 开始到结束的墙钟秒
+float32[] final_pose # 结束瞬间的 odom [x,y,z,yaw]；原点未知/无法表达给空数组
 ---
 # Feedback
 float32 distance_remaining   # 位置类：到目标的 3D 欧氏距离；速度/推力类恒为 0
 float32[] velocity_current   # 机体实测 [vx, vy, vz, vyaw_rate]，m/s 与 **度/秒**；无数据时为空
 float32[] velocity_target    # 机体目标 [vx, vy, vz, vyaw_rate]，同上；非速度命令为全 0
 uint8 control_level          # 回读 MCU 控制层级：0=NONE 1=POS 2=VEL 3=FORCE
+# ── 追加字段：Agent 判断"还有多久/在追什么" ──
+float32 elapsed_s            # 命令已执行墙钟秒（与 Result 同一起点）
+float32 eta_s                # 预计还需多久 [s]；<0 = 未知（速度命令/无位置目标/速度过小）
+float32[] target_active      # axes 融合后的实际位置目标 [x,y,z,yaw]；无位置目标给空数组

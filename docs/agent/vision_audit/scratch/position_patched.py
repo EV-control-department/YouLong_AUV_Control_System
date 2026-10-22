@@ -1,0 +1,829 @@
+"""Position node: monocular ray intersection for 3D object positioning.
+
+Subscribes to YOLO detection results + robot pose.
+Implements ray accumulation, median filtering, and pairwise intersection.
+Tracks and remembers object world positions.
+"""
+
+from __future__ import annotations  # Python 3.10 的 `X | None` 注解，兼容机器人 3.8/3.9
+
+import bisect
+import json
+import math
+import os
+from collections import deque
+
+import numpy as np
+
+import rclpy
+from rclpy.executors import ExternalShutdownException
+from rclpy.node import Node
+
+from uv_msgs.msg import DetectionArray, ObjectPosition, ObjectPositionArray, PoseInfo
+
+
+# Camera intrinsic + extrinsic parameters.
+# 分辨率与仿真场景 xunyun_fixed.scn 一致，且已与实机实测录像对齐
+# （2026-09-12 /home/origin/recordings: front 单目 1280x960、down 单目 1920x1080）。
+# Each camera has its own body offset; optical_to_body is shared per pair.
+# 注意：hfov 是场景里相机的水平视场角，fx 由 width/hfov 现算；
+# 新摄像头重新标定后，实机应改读真实 K（尤其是 cx/cy 与实际分辨率）。
+#
+# N1（2026-09-15 已决）：下面的 offset z（前视 0.076、下视 0.0645）是**权威值**——
+#   本文件、line_follower.py、arrow_surfacer.py 三个模块与 docs/perception.md 都用它；
+#   仿真场景 xunyun_fixed.scn 原先写 0.276/0.2645（多算 0.2 m），已改齐到这里。
+#   offset 直接决定射线原点（见 _pose_cb / 多射线交会），改它必须同步改场景并重跑
+#   `python3 workspace_sim/tools/derive_extrinsics.py --out` + pytest。
+CAM_PARAMS = {
+    'front_left': {
+        'width': 1280, 'height': 960, 'hfov': 57.19,
+        'offset': np.array([0.23, -0.05, 0.076]),
+        'optical_to_body': np.array([[0, 0, 1], [1, 0, 0], [0, 1, 0]]),
+    },
+    'front_right': {
+        'width': 1280, 'height': 960, 'hfov': 57.19,
+        'offset': np.array([0.23, 0.05, 0.076]),
+        'optical_to_body': np.array([[0, 0, 1], [1, 0, 0], [0, 1, 0]]),
+    },
+    'down_left': {
+        'width': 1920, 'height': 1080, 'hfov': 87.19,
+        'offset': np.array([-0.13, -0.05, 0.0645]),
+        'optical_to_body': np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]]),
+    },
+    'down_right': {
+        'width': 1920, 'height': 1080, 'hfov': 87.19,
+        'offset': np.array([-0.13, 0.05, 0.0645]),
+        'optical_to_body': np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]]),
+    },
+}
+
+PATCHED = True  # audit copy; see docs/agent/vision_audit/estimator_bugs.md
+
+MIN_BASELINE = 0.1  # minimum baseline between ray origins (meters)
+MIN_PAIR_BASELINE = 0.08  # minimum 3D baseline for a valid triangulation pair
+MIN_PARALLAX_DEG = 20.0  # smaller parallax => depth is ill-conditioned; reject pair
+# With a 0.1 m stereo baseline, 20 deg only holds within ~0.29 m; farther objects
+# need AUV lateral motion (0.3-0.4 m gives ~20 deg only within ~1 m).  This is
+# deliberate: better no 3D estimate than a confidently wrong near-biased one.
+MAX_DISTANCE = 50.0  # maximum object distance (meters)
+MIN_RAYS_FOR_INTERSECTION = 3
+
+
+def _euler_to_rotation_matrix(rx_deg: float, ry_deg: float, rz_deg: float) -> np.ndarray:
+    """ZYX Euler angles (degrees) to rotation matrix."""
+    rx, ry, rz = math.radians(rx_deg), math.radians(ry_deg), math.radians(rz_deg)
+    cx, sx = math.cos(rx), math.sin(rx)
+    cy, sy = math.cos(ry), math.sin(ry)
+    cz, sz = math.cos(rz), math.sin(rz)
+
+    R = np.array([
+        [cz * cy, cz * sy * sx - sz * cx, cz * sy * cx + sz * sx],
+        [sz * cy, sz * sy * sx + cz * cx, sz * sy * cx - cz * sx],
+        [-sy,     cy * sx,                 cy * cx],
+    ])
+    return R
+
+
+CLASS_NAMES = {
+    0: "arrow", 1: "basket", 2: "green_sector",
+    3: "pipe", 4: "red_sector", 5: "square",
+    6: "start", 7: "triangle", 8: "yellow_sector",
+}
+
+# Class IDs that may appear multiple times in the same scene.
+# Only these use angle-based instance matching; all others always go to instance 0.
+# 实机模型顺序: arrow=0, triangle=7, square=5
+MULTI_INSTANCE_CLASSES = {0, 7, 5}   # arrow, triangle, square
+
+
+class PositionNode(Node):
+    """Position node: 3D object localization via monocular ray intersection."""
+
+    def __init__(self):
+        super().__init__('position')
+
+        self.declare_parameter('max_history', 30)
+        self._max_history = self.get_parameter('max_history').get_parameter_value().integer_value
+
+        # PATCH(1): 50 deg lets a ~0.5 m cone around the bearing match any of
+        # the three red drums (they span 15-40 deg at 3-10 m), and a ghost that
+        # happens to sit on the ray wins with cos=1.  10 deg is below the
+        # drum-to-drum separation for ranges > 2.7 m and above bbox jitter.
+        self.declare_parameter('angle_match_threshold', 10.0)
+        self._angle_match_threshold = self.get_parameter(
+            'angle_match_threshold').get_parameter_value().double_value
+
+        # PATCH(2): bounded instance count per class (SAUVC: 3 red drums, one of
+        # everything else).  Never create more instances than the scene has.
+        self.declare_parameter('max_instances_json', '{"4": 3}')
+        try:
+            self._max_instances_per_class = {
+                int(k): int(v) for k, v in json.loads(
+                    self.get_parameter('max_instances_json')
+                    .get_parameter_value().string_value).items()}
+        except Exception:  # noqa: BLE001
+            self._max_instances_per_class = {4: 3}
+
+        # Depth from monocular/stereo rays is well conditioned only when the
+        # two ray origins are separated enough (parallax).  Fixed stereo
+        # baseline is 0.1 m; at 16 m that is < 0.4 deg, so distant objects
+        # need AUV lateral motion to become localizable.  Reject pairs whose
+        # parallax is below this threshold instead of emitting a near-biased
+        # depth.
+        self.declare_parameter('min_parallax_deg', MIN_PARALLAX_DEG)
+        self._min_parallax_deg = float(
+            self.get_parameter('min_parallax_deg').get_parameter_value().double_value)
+        self._pair_rejected_parallax = 0
+        self._pair_rejected_baseline = 0
+        # For vertical poles/flares the front camera is the meaningful view;
+        # the down camera mostly sees the pool bottom and produces false
+        # pole detections.  Drums are bottom objects, so prefer down there.
+        self._camera_preference = {
+            'gate_red_stick': 'front', 'gate_green_stick': 'front',
+            'red_stick': 'front', 'blue_stick': 'front',
+            'yellow_flag': 'front', 'yellow_stick': 'front',
+            'red_drump': 'down', 'blue_drump': 'down',
+        }
+
+        # Robot pose (NED)
+        self.robot_pos = np.array([0.0, 0.0, 0.0])
+        self.robot_roll = 0.0   # degrees
+        self.robot_pitch = 0.0  # degrees
+        self.robot_yaw = 0.0    # degrees
+        self._pose_received = False
+
+        # Pose history ring buffer for time-aligned lookup
+        # Each entry: (timestamp_sec, pos_xyz, roll, pitch, yaw)
+        self._pose_buffer: deque = deque()
+        self._pose_buffer_duration = 2.0  # keep 2 seconds of history
+        self._pose_buffer_max = 150       # hard cap at 30Hz input rate
+
+        # Ray history: (class_id, camera_pair, instance_id) -> list of rays
+        self.ray_history: dict[tuple, list] = {}
+
+        # Object memory: (class_id, camera_pair, instance_id) -> position info
+        self.object_memory: dict[tuple, dict] = {}
+
+        # Instance ID counter per (class_id, camera_pair)
+        self._next_instance_id: dict[tuple, int] = {}
+
+        # Debug counters
+        self._det_msg_count: dict[str, int] = {}
+        self._ray_skipped_baseline: int = 0
+        self._ray_dropped_unassociated: int = 0
+        self._ray_added_total: int = 0
+        self._intersect_attempts: int = 0
+        self._intersect_fails: int = 0
+        self._debug_timer = None  # set after first detection
+
+        # Optional class-name mapping for non-WUURC models (e.g. SAUVC_sim52.pt).
+        # The mapping must match the loaded YOLO model's names order exactly.
+        self._class_names = dict(CLASS_NAMES)
+        self.declare_parameter('class_names_json', '')
+        raw_names = str(
+            self.get_parameter('class_names_json').get_parameter_value().string_value
+            or '').strip()
+        if not raw_names:
+            raw_names = os.environ.get('AUV_CLASS_NAMES_JSON', '').strip()
+        if raw_names:
+            try:
+                parsed_names = json.loads(raw_names)
+                self._class_names = {
+                    int(k): str(v) for k, v in parsed_names.items()}
+                self.get_logger().info(
+                    f'position class mapping override: {self._class_names}')
+            except Exception as exc:  # noqa: BLE001
+                self.get_logger().warning(
+                    f'bad AUV_CLASS_NAMES_JSON, using defaults: {exc}')
+
+        # Scene cardinality constraint: in SAUVC exactly one instance exists
+        # for every class except red_drump (several red drums).  WUURC keeps
+        # its historic multi-instance set.  Can be overridden for test scenes.
+        names = set(self._class_names.values())
+        self._multi_instance_classes = set(MULTI_INSTANCE_CLASSES)
+        if {'red_drump', 'gate_red_stick'} <= names:
+            self._multi_instance_classes = {4}      # SAUVC: only red drums repeat
+        raw_multi = os.environ.get('AUV_MULTI_INSTANCE_CLASSES_JSON', '').strip()
+        if raw_multi:
+            try:
+                self._multi_instance_classes = {
+                    int(v) for v in json.loads(raw_multi)}
+            except Exception as exc:  # noqa: BLE001
+                self.get_logger().warning(
+                    f'bad AUV_MULTI_INSTANCE_CLASSES_JSON, using defaults: {exc}')
+        self.get_logger().info(
+            f'position multi-instance classes: {sorted(self._multi_instance_classes)}')
+
+        # Precompute focal lengths and centers per camera
+        self._cam_params = {}
+        for name, p in CAM_PARAMS.items():
+            fx = p['width'] / (2.0 * math.tan(math.radians(p['hfov']) / 2.0))
+            self._cam_params[name] = {
+                'fx': fx, 'fy': fx,  # square pixels
+                'cx': p['width'] / 2.0, 'cy': p['height'] / 2.0,
+                'width': p['width'], 'height': p['height'],
+                'offset': p['offset'],
+                'optical_to_body': p['optical_to_body'],
+            }
+
+        # Subscribers
+        self.create_subscription(DetectionArray, '/perception/detection/front_left', self._front_left_cb, 10)
+        self.create_subscription(DetectionArray, '/perception/detection/front_right', self._front_right_cb, 10)
+        self.create_subscription(DetectionArray, '/perception/detection/down_left', self._down_left_cb, 10)
+        self.create_subscription(DetectionArray, '/perception/detection/down_right', self._down_right_cb, 10)
+        self.create_subscription(PoseInfo, '/basic_motion/pose_info', self._pose_cb, 10)
+
+        # Publisher
+        self.pub_objects = self.create_publisher(ObjectPositionArray, '/perception/objects', 10)
+
+        # Broadcast timer
+        self.create_timer(0.1, self._broadcast_objects)  # 10Hz
+
+        self.get_logger().info('Position node started')
+
+    def _pose_cb(self, msg: PoseInfo):
+        # Append to time-aligned buffer
+        t = msg.stamp.sec + msg.stamp.nanosec * 1e-9
+        # PoseInfo.robot_* is odom; ObjectPosition.world_* is map.
+        # Reconstruct map before triangulation so START cannot shift the rays.
+        origin_yaw = math.radians(msg.origin_yaw)
+        cy, sy = math.cos(origin_yaw), math.sin(origin_yaw)
+        pos = np.array([
+            msg.origin_x + cy * msg.robot_x - sy * msg.robot_y,
+            msg.origin_y + sy * msg.robot_x + cy * msg.robot_y,
+            msg.origin_z + msg.robot_z,
+        ])
+        map_yaw = (msg.origin_yaw + msg.robot_yaw + 180.0) % 360.0 - 180.0
+        self._pose_buffer.append((t, pos, msg.robot_roll, msg.robot_pitch, map_yaw))
+
+        # Prune entries older than buffer duration
+        cutoff = t - self._pose_buffer_duration
+        while self._pose_buffer and self._pose_buffer[0][0] < cutoff:
+            self._pose_buffer.popleft()
+
+        # Hard cap safety
+        while len(self._pose_buffer) > self._pose_buffer_max:
+            self._pose_buffer.popleft()
+
+        # Still update latest pose (fallback and debug use)
+        self.robot_pos = pos
+        self.robot_roll = msg.robot_roll
+        self.robot_pitch = msg.robot_pitch
+        self.robot_yaw = map_yaw
+
+        if not self._pose_received:
+            self._pose_received = True
+            self.get_logger().info(
+                f'First pose received: robot=({msg.robot_x:.2f}, {msg.robot_y:.2f}, '
+                f'{msg.robot_z:.2f}), roll={msg.robot_roll:.1f}°, pitch={msg.robot_pitch:.1f}°, yaw={msg.robot_yaw:.1f}°')
+
+    def _front_left_cb(self, msg: DetectionArray):
+        self._on_detection(msg, 'front_left')
+
+    def _front_right_cb(self, msg: DetectionArray):
+        self._on_detection(msg, 'front_right')
+
+    def _down_left_cb(self, msg: DetectionArray):
+        self._on_detection(msg, 'down_left')
+
+    def _down_right_cb(self, msg: DetectionArray):
+        self._on_detection(msg, 'down_right')
+
+    def _on_detection(self, msg: DetectionArray, camera: str):
+        # Track arrival count per camera
+        n = self._det_msg_count.get(camera, 0)
+        if n == 0:
+            self.get_logger().info(
+                f'First detection msg from {camera}: '
+                f'{len(msg.detections)} detections')
+            # Start debug summary timer on first detection
+            if self._debug_timer is None:
+                self._debug_timer = self.create_timer(3.0, self._debug_summary)
+        self._det_msg_count[camera] = n + 1
+
+        self._process_detection(msg, camera)
+
+    def _lookup_pose(self, stamp) -> tuple:
+        """Find pose closest in time to the given stamp using binary search.
+
+        Args:
+            stamp: builtin_interfaces/Time with sec, nanosec fields.
+
+        Returns:
+            (pos_array, roll, pitch, yaw) — time-aligned pose,
+            or latest pose if buffer is empty.
+        """
+        if not self._pose_buffer:
+            return self.robot_pos, self.robot_roll, self.robot_pitch, self.robot_yaw
+
+        t_target = stamp.sec + stamp.nanosec * 1e-9
+        timestamps = [e[0] for e in self._pose_buffer]
+        idx = bisect.bisect_left(timestamps, t_target)
+
+        # Check idx-1 and idx for closest match
+        candidates = []
+        if idx > 0:
+            candidates.append(self._pose_buffer[idx - 1])
+        if idx < len(self._pose_buffer):
+            candidates.append(self._pose_buffer[idx])
+
+        best = min(candidates, key=lambda e: abs(e[0] - t_target))
+        return best[1], best[2], best[3], best[4]
+
+    def _associate_ray(self, class_id: int, camera_pair: str,
+                       ray_origin: np.ndarray, v_world: np.ndarray) -> int:
+        """Assign a ray to an existing instance or create a new one.
+
+        Single-instance classes always use instance 0.
+        Multi-instance classes use a cascaded strategy:
+          1. Match against known 3D positions by angle.
+          2. If no position match, try to fill incomplete instances
+             (those with rays but no position yet) by comparing ray directions.
+          3. If still no match, create a new instance.
+
+        Returns:
+            instance_id (int): 0-based per (class_id, camera_pair).
+        """
+        if class_id not in self._multi_instance_classes:
+            return 0
+
+        pair_key = (class_id, camera_pair)
+        threshold_rad = math.radians(self._angle_match_threshold)
+        cos_threshold = math.cos(threshold_rad)
+
+        # Gather all existing instance IDs for this class/camera pair
+        all_instance_ids = set()
+        positions: dict[int, np.ndarray] = {}  # iid -> position
+        for (cid, cp, iid), data in self.object_memory.items():
+            if cid == class_id and cp == camera_pair:
+                all_instance_ids.add(iid)
+                positions[iid] = data['position']
+        for (cid, cp, iid) in self.ray_history:
+            if cid == class_id and cp == camera_pair:
+                all_instance_ids.add(iid)
+
+        # Phase 1: no instances at all → start from 0
+        if not all_instance_ids:
+            return 0
+
+        # Phase 2: match against known 3D positions
+        best_pos_match = None
+        best_pos_cos = -2.0  # cos(angle), higher is closer
+        for iid, obj_pos in positions.items():
+            dir_to_obj = obj_pos - ray_origin
+            dist = float(np.linalg.norm(dir_to_obj))
+            if dist < 1e-6:
+                return iid
+            cos_angle = float(np.dot(v_world, dir_to_obj / dist))
+            if cos_angle > best_pos_cos:
+                best_pos_cos = cos_angle
+                best_pos_match = iid
+
+        if best_pos_match is not None and best_pos_cos > cos_threshold:
+            return best_pos_match
+
+        # Phase 3: no position match — try to fill incomplete instances
+        # (those with rays in ray_history but no 3D position yet)
+        incomplete: dict[int, list] = {}
+        for iid in all_instance_ids:
+            if iid not in positions:
+                key = (class_id, camera_pair, iid)
+                if key in self.ray_history:
+                    incomplete[iid] = self.ray_history[key]
+
+        if incomplete:
+            # Try to match by ray direction similarity
+            best_ray_match = None
+            best_ray_cos = -2.0
+            for iid, rays in incomplete.items():
+                for r in rays:
+                    cos = float(np.dot(v_world, r['direction']))
+                    if cos > best_ray_cos:
+                        best_ray_cos = cos
+                        best_ray_match = iid
+
+            if best_ray_match is not None and best_ray_cos > cos_threshold:
+                return best_ray_match
+
+            # PATCH(3): do NOT unconditionally fill the fewest-ray instance.
+            # A ray pointing somewhere else (another drum, a false positive)
+            # must not be merged into an unrelated hypothesis: fall through so
+            # the ray is either given a new instance (below the cap) or
+            # dropped, instead of corrupting a bundle.
+            # (fall through)
+
+        # Phase 4: all existing instances have positions but none matched
+        # PATCH(4): create a new instance only below the scene cardinality;
+        # when the cap is reached, keep the best (closest-angle) hypothesis
+        # instead of growing without bound.  Returning None drops the ray.
+        cap = self._max_instances_per_class.get(class_id)
+        if cap is None or len(all_instance_ids) < cap:
+            new_id = self._next_instance_id.get(pair_key, 0)
+            self._next_instance_id[pair_key] = new_id + 1
+            return new_id
+        if best_pos_match is not None:
+            return best_pos_match
+        if incomplete:
+            return min(incomplete.keys(), key=lambda i: len(incomplete[i]))
+        return None
+
+    def _process_detection(self, msg: DetectionArray, camera: str):
+        """Process detection results: generate rays and intersect.
+
+        camera: one of 'front_left', 'front_right', 'down_left', 'down_right'.
+        Rays are grouped by (class_id, camera_pair) where camera_pair is 'front' or 'down'
+        so left and right channels of the same stereo pair contribute to the same queue.
+        """
+        cp = self._cam_params[camera]
+        fx, fy = cp['fx'], cp['fy']
+        cx, cy = cp['cx'], cp['cy']
+        offset = cp['offset']
+        optical_to_body = cp['optical_to_body']
+
+        # camera_pair for ray grouping: 'front' or 'down'
+        camera_pair = 'front' if camera.startswith('front') else 'down'
+
+        # Look up pose at detection time (time-aligned, not latest)
+        det_pos, det_roll, det_pitch, det_yaw = self._lookup_pose(msg.header.stamp)
+
+        # Robot rotation matrix (world NED) — full 6-DOF attitude
+        R_robot = _euler_to_rotation_matrix(det_roll, det_pitch, det_yaw)
+
+        # Precompute Gaussian decay sigma for pixel weighting
+        R_max = math.hypot(cp['width'] / 2.0, cp['height'] / 2.0)
+        sigma = R_max * 0.5
+
+        for det in msg.detections:
+            # Pixel to camera ray
+            px, py = det.pixel_x, det.pixel_y
+
+            # Pixel weight: Gaussian decay from optical center (edge pixels less reliable)
+            dist_to_center = math.hypot(px - cx, py - cy)
+            weight = math.exp(-0.5 * (dist_to_center / sigma) ** 2)
+            weight = max(0.1, weight)
+
+            v_cam = np.array([(px - cx) / fx, (py - cy) / fy, 1.0])
+            v_cam = v_cam / np.linalg.norm(v_cam)
+
+            # Camera to body NED
+            v_body = optical_to_body @ v_cam
+
+            # Body to world NED
+            v_world = R_robot @ v_body
+            v_world = v_world / np.linalg.norm(v_world)
+
+            # Ray origin: robot position + camera offset in world frame
+            offset_world = R_robot @ offset
+            ray_origin = det_pos + offset_world
+
+            # Manage ray history — keyed by (class_id, camera_pair, instance_id)
+            class_id = det.class_id
+            instance_id = self._associate_ray(
+                class_id, camera_pair, ray_origin, v_world)
+            # PATCH(4b): the association may refuse the ray (bounded instance
+            # count).  Drop it rather than growing a new hypothesis.
+            if instance_id is None:
+                self._ray_dropped_unassociated += 1
+                continue
+            key = (class_id, camera_pair, instance_id)
+            history = self.ray_history.setdefault(key, [])
+
+            # Check baseline distance
+            if history:
+                last_origin = history[-1]['origin']
+                dist = np.linalg.norm(ray_origin - last_origin)
+                if dist < MIN_BASELINE:
+                    self._ray_skipped_baseline += 1
+                    continue  # Too close to last ray
+
+            # Add ray
+            self._ray_added_total += 1
+            history.append({
+                'origin': ray_origin,
+                'direction': v_world,
+                'weight': weight,
+            })
+
+            # Prune if too many
+            if len(history) > self._max_history:
+                self._prune_rays(history)
+
+            # Try intersection
+            if len(history) >= MIN_RAYS_FOR_INTERSECTION:
+                self._intersect_attempts += 1
+                position = self._intersect_rays_pairwise(history)
+                if position is None:
+                    self._intersect_fails += 1
+                else:
+                    # PATCH(5): MAX_DISTANCE must bound the range ALONG the
+                    # ray, not the symmetric Euclidean distance to the vehicle:
+                    # a solution behind the camera (t<0) is always an
+                    # artefact.  The intersection functions already enforce
+                    # t>0; this is the second, cheap belt.
+                    t_fwd = float(np.dot(position - ray_origin, v_world))
+                    if not (0.0 < t_fwd < MAX_DISTANCE):
+                        self._intersect_fails += 1
+                        continue
+                    alpha = 0.3  # EMA smoothing factor
+                    is_new = (key not in self.object_memory)
+                    if is_new:
+                        self.object_memory[key] = {
+                            'position': position,
+                            'confidence': det.confidence,
+                            'observations': len(history),
+                        }
+                    else:
+                        old_pos = self.object_memory[key]['position']
+                        # PATCH(6): innovation gate.  A single degenerate
+                        # intersection must not drag a good estimate by metres:
+                        # reject updates that jump further than 1 m + 25 % of
+                        # the current range.
+                        old_range = float(np.linalg.norm(old_pos - det_pos))
+                        jump = float(np.linalg.norm(position - old_pos))
+                        if jump > 1.0 + 0.25 * old_range:
+                            continue
+                        smoothed_pos = old_pos * (1.0 - alpha) + position * alpha
+                        self.object_memory[key] = {
+                            'position': smoothed_pos,
+                            'confidence': det.confidence,
+                            'observations': len(history),
+                        }
+                        if is_new:
+                            cls_name = self._class_names.get(class_id, str(class_id))
+                            self.get_logger().info(
+                                f'New object: {cls_name} (id={class_id}) '
+                                f'via {camera_pair}, '
+                                f'pos=({position[0]:.2f}, {position[1]:.2f}, {position[2]:.2f}), '
+                                f'dist={t_fwd:.2f}m, rays={len(history)}')
+
+    def _prune_rays(self, history: list):
+        """Prune redundant rays using weighted pairwise scoring.
+
+        Edge rays (low pixel weight) are penalized and pruned first.
+        """
+        if len(history) <= self._max_history:
+            return
+
+        # Score each ray by redundancy with others
+        scores = []
+        for i, ri in enumerate(history):
+            score = 0.0
+            wi = ri.get('weight', 1.0)
+            for j, rj in enumerate(history):
+                if i == j:
+                    continue
+                cos_sim = abs(np.dot(ri['direction'], rj['direction']))
+                dist = np.linalg.norm(ri['origin'] - rj['origin'])
+                score += cos_sim / (dist + 1e-3)
+
+            # Edge rays (low weight) get amplified score → pruned first
+            score = score / wi
+            scores.append(score)
+
+        # Remove highest redundancy ray
+        worst_idx = np.argmax(scores)
+        history.pop(worst_idx)
+
+    def _intersect_rays_pairwise(self, rays: list) -> np.ndarray | None:
+        """Weighted pairwise ray intersection with outlier rejection.
+
+        Pair weight = w1 * w2.  Rough median filters outliers > 1.5m,
+        then weighted average of inliers.
+        """
+        intersections = []
+        pair_weights = []
+
+        for i in range(len(rays)):
+            for j in range(i + 1, len(rays)):
+                p1, d1 = rays[i]['origin'], rays[i]['direction']
+                p2, d2 = rays[j]['origin'], rays[j]['direction']
+
+                # Check parallax / baseline conditioning.  Nearly parallel
+                # rays (e.g. same camera before any lateral motion) cannot
+                # recover depth; accepting them biases far objects to appear
+                # close.  This is the key reason the agent is instructed to
+                # translate sideways when it needs a depth estimate.
+                baseline = float(np.linalg.norm(p1 - p2))
+                if baseline < MIN_PAIR_BASELINE:
+                    self._pair_rejected_baseline += 1
+                    continue
+                cos_angle = abs(np.dot(d1, d2))
+                angle_deg = math.degrees(math.acos(max(-1.0, min(1.0, cos_angle))))
+                if angle_deg < self._min_parallax_deg:
+                    self._pair_rejected_parallax += 1
+                    continue
+
+                # Common perpendicular
+                w = p1 - p2
+                a = np.dot(d1, d1)
+                b = np.dot(d1, d2)
+                c = np.dot(d2, d2)
+                d = np.dot(d1, w)
+                e = np.dot(d2, w)
+
+                denom = a * c - b * b
+                if abs(denom) < 1e-10:
+                    continue
+
+                t1 = (b * e - c * d) / denom
+                t2 = (a * e - b * d) / denom
+
+                # Both must be forward
+                if t1 <= 0 or t2 <= 0:
+                    continue
+
+                # Midpoint
+                mid1 = p1 + t1 * d1
+                mid2 = p2 + t2 * d2
+                mid = (mid1 + mid2) / 2.0
+
+                # Check perpendicular distance
+                perp_dist = np.linalg.norm(mid1 - mid2)
+                if perp_dist > 5.0:
+                    continue
+
+                w1 = rays[i].get('weight', 1.0)
+                w2 = rays[j].get('weight', 1.0)
+
+                intersections.append(mid)
+                pair_weights.append(w1 * w2)
+
+        if len(intersections) == 0:
+            return self._intersect_rays_3d(rays)
+
+        intersections = np.array(intersections)
+        pair_weights = np.array(pair_weights)
+
+        # Rough median → reject outliers > 1.5m from median
+        rough_median = np.median(intersections, axis=0)
+        dists = np.linalg.norm(intersections - rough_median, axis=1)
+        valid_mask = dists < 1.5
+
+        if np.sum(valid_mask) == 0:
+            return rough_median
+
+        # Weighted average of inliers
+        return np.average(intersections[valid_mask], axis=0,
+                          weights=pair_weights[valid_mask])
+
+    def _intersect_rays_3d(self, rays: list) -> np.ndarray | None:
+        """Weighted least-squares 3D ray intersection fallback.
+
+        PATCH(7): the shipped version accepted any bundle whose cond(A) < 1e5,
+        i.e. an effective direction spread of only ~0.2-1 deg (a 0.1 m stereo
+        baseline at 8-20 m is 0.3-0.7 deg -- *below* that), and never checked
+        that the solution lies in front of the cameras.  Both make the depth a
+        pure function of pixel/attitude jitter.  This version applies the same
+        parallax rule as the pairwise branch plus a forward check.
+        """
+        if len(rays) < 2:
+            return None
+
+        # PATCH(7a): require a real angular spread between the ray directions.
+        max_pair_deg = 0.0
+        for i in range(len(rays)):
+            for j in range(i + 1, len(rays)):
+                c = float(np.clip(abs(np.dot(rays[i]['direction'],
+                                             rays[j]['direction'])), -1.0, 1.0))
+                max_pair_deg = max(max_pair_deg, math.degrees(math.acos(c)))
+        if max_pair_deg < self._min_parallax_deg:
+            return None
+
+        # Build system: sum w_i * (I - d_i * d_i^T) * p = sum w_i * (I - d_i * d_i^T) * o_i
+        A = np.zeros((3, 3))
+        b = np.zeros(3)
+
+        for ray in rays:
+            o = ray['origin']
+            d = ray['direction']
+            w = ray.get('weight', 1.0)
+            d = d / np.linalg.norm(d)
+            P = np.eye(3) - np.outer(d, d)
+            A += w * P
+            b += w * (P @ o)
+
+        try:
+            cond = np.linalg.cond(A)
+            if cond > 1e3:          # PATCH(7b): was 1e5  (1e3 <-> ~2 deg spread)
+                return None
+            position = np.linalg.solve(A, b)
+        except np.linalg.LinAlgError:
+            return None
+
+        # PATCH(7c): every ray must have its foot point in front of the camera.
+        for ray in rays:
+            t = float(np.dot(position - ray['origin'], ray['direction']))
+            if t <= 0.0 or t > MAX_DISTANCE:
+                return None
+        return position
+
+    def _debug_summary(self):
+        """Periodic debug: log detection rates, ray history, object count."""
+        det_info = ', '.join(
+            f'{cam}={n}' for cam, n in sorted(self._det_msg_count.items()))
+        ray_info = ', '.join(
+            f'{self._class_names.get(cid, cid)}({cid})#{iid}/{cp}={len(h)}'
+            for (cid, cp, iid), h in sorted(self.ray_history.items()))
+        total_rays = sum(len(h) for h in self.ray_history.values())
+        self.get_logger().info(
+            f'[DEBUG] pose_ok={self._pose_received}, '
+            f'robot_pos=({self.robot_pos[0]:.1f}, {self.robot_pos[1]:.1f}, {self.robot_pos[2]:.1f}) '
+            f'rpy=({self.robot_roll:.1f}°, {self.robot_pitch:.1f}°, {self.robot_yaw:.1f}°), '
+            f'objects={len(self.object_memory)}, '
+            f'total_rays={total_rays} '
+            f'(added={self._ray_added_total}, '
+            f'skipped_base={self._ray_skipped_baseline}), '
+            f'intersect: attempts={self._intersect_attempts} '
+            f'fails={self._intersect_fails}, '
+            f'rejected[b={self._pair_rejected_baseline},p={self._pair_rejected_parallax}], '
+            f'history_keys={len(self.ray_history)}, '
+            f'det_msgs=[{det_info}], '
+            f'rays=[{ray_info or "(none)"}]')
+
+    def _broadcast_objects(self):
+        """Publish tracked object positions at 10Hz.
+
+        Scene cardinality: SAUVC has exactly one object per class except
+        red_drump.  Prefer the physically meaningful camera per class
+        (front for vertical poles/flares, down for drums) and only fall back
+        to the other camera if no instance exists.  Averaging front and down
+        hypotheses was corrupting positions when one camera produced a false
+        thin-pole detection.
+        """
+        msg = ObjectPositionArray()
+        msg.header.frame_id = "map"
+        msg.header.stamp = self.get_clock().now().to_msg()
+        by_class: dict = {}
+        for (class_id, camera_pair, instance_id), data in self.object_memory.items():
+            by_class.setdefault(class_id, []).append((camera_pair, instance_id, data))
+
+        for class_id, entries in by_class.items():
+            name = self._class_names.get(class_id, str(class_id))
+            preferred = self._camera_preference.get(name)
+            if preferred:
+                preferred_entries = [e for e in entries if e[0] == preferred]
+                if preferred_entries:
+                    entries = preferred_entries
+            if class_id in self._multi_instance_classes:
+                # The physical scene has exactly three red drums.  Cap the
+                # published instances even if the tracker accumulated more
+                # hypotheses over time.
+                if name == 'red_drump' and len(entries) > 3:
+                    entries = sorted(
+                        entries,
+                        key=lambda e: (float(e[2].get('confidence', 0.0)),
+                                       int(e[2].get('observations', 0))),
+                        reverse=True)[:3]
+                for camera_pair, instance_id, data in entries:
+                    obj = ObjectPosition()
+                    obj.class_id = class_id
+                    obj.instance_id = instance_id
+                    obj.class_name = name
+                    obj.world_x = float(data['position'][0])
+                    obj.world_y = float(data['position'][1])
+                    obj.world_z = float(data['position'][2])
+                    obj.confidence = float(data['confidence'])
+                    obj.num_observations = int(data['observations'])
+                    msg.objects.append(obj)
+            else:
+                weight = 0.0
+                position = np.zeros(3)
+                confidence = 0.0
+                observations = 0
+                for _, _, data in entries:
+                    w = max(1.0, float(data['observations']))
+                    weight += w
+                    position += np.asarray(data['position']) * w
+                    confidence = max(confidence, float(data['confidence']))
+                    observations += int(data['observations'])
+                obj = ObjectPosition()
+                obj.class_id = class_id
+                obj.instance_id = 0
+                obj.class_name = name
+                position = position / max(weight, 1e-6)
+                obj.world_x = float(position[0])
+                obj.world_y = float(position[1])
+                obj.world_z = float(position[2])
+                obj.confidence = float(confidence)
+                obj.num_observations = int(observations)
+                msg.objects.append(obj)
+
+        self.pub_objects.publish(msg)
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = PositionNode()
+    try:
+        rclpy.spin(node)
+    except (KeyboardInterrupt, ExternalShutdownException):
+        # ExternalShutdownException: the signal handler already shut the context
+        # down (Ctrl-C / SIGTERM via ros2 launch) — not an error.
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "rulebook": "https://sauvc.org/rulebook/",
+  "pool": {"length":25.0,"width":16.0,"end_depth":1.2,"center_depth":1.6,"wall_thickness":0.24,"floor_thickness_min":0.25,"lane_markings":true},
+  "water": {"density":997.0,"temperature":25.0,"jerlov":0.0,"particles":false,"current_ned":[0.0,0.0,0.0]},
+  "gate": {"x":16.0,"y":0.0,"clear_width":1.5,"clear_height":1.0,"post_thickness":0.04},
+  "orange": {"x":6.0,"y":1.0,"diameter":0.15},
+  "flares": [{"color":"blue","x":11.0,"y":1.4},{"color":"red","x":13.5,"y":2.1},{"color":"yellow","x":11.8,"y":-4.3}],
+  "flare_height":0.8,"flare_diameter":0.016,"golf_ball_radius":0.02135,"golf_ball_mass":0.04593,
+  "drums": [{"color":"blue","x":24.1,"y":4.8},{"color":"red","x":24.1,"y":2.4,"pinger":true},{"color":"red","x":24.1,"y":0.0},{"color":"red","x":24.1,"y":-2.4}],
+  "drum": {"diameter":0.6,"depth":0.3,"wall_thickness":0.015,"bottom_thickness":0.015},
+  "qualification": {"gate_x":10.0,"gate_y":[-4.0,4.0],"clear_width":1.5},
+  "simulation": {"rate_hz":240.0,"dynamic_golf_balls":true},
+  "notes": "Positions in Blender coordinates, Z up, +Y left when approaching gate. Export applies Rx(pi): x'=x,y'=-y,z'=-z. Water/material/ball properties and construction details are simulation assumptions, not calibrated measurements. Gate dimensions interpreted as clear opening."
+}

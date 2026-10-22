@@ -14,8 +14,9 @@ now the same entry point with the upper layers switched off::
 """
 
 from launch import LaunchDescription
+from launch_ros.parameter_descriptions import ParameterValue
 from launch.actions import LogInfo
-from launch.substitutions import LaunchConfiguration
+from launch.substitutions import LaunchConfiguration, OrSubstitution
 
 from uv_bringup.launch_common import arg, include
 from uv_sim_bringup.stonefish_common import (
@@ -48,6 +49,13 @@ def generate_launch_description():
         arg('enable_motion', 'true',
             'Enable basic_motion (the motion action server)'),
         arg('enable_ai', 'true', 'Enable AI perception nodes'),
+        arg('perception_model_path', '',
+            'YOLO weights for perception (empty = repo default WUURC model; '
+            'SAUVC finals: workspace_auv/src/datas/SAUVC_sim52.pt)'),
+        arg('perception_class_names_json', '',
+            'JSON class-id -> name mapping consumed by uv_perception/position'),
+        arg('perception_down_camera_offset_z', '0.0645',
+            'Actual down-camera lens body-z offset for the selected simulation model'),
         arg('enable_nav', 'false', 'Enable navigation node'),
         arg('enable_task', 'false', 'Enable task runner'),
         arg('debug_mode', 'false',
@@ -58,6 +66,30 @@ def generate_launch_description():
             'Water attenuation coefficient [1/m] for the line laser (laser_sim): '
             '0 disables it, ~0.05 clear ocean, ~0.2 coastal, ~0.5 turbid harbour, '
             '>=1 muddy. Limits the effective range of the laser stripe'),
+
+        # ── uv_agent (camera-LLM agent, MVP) ──────────────────────────────
+        arg('enable_llm_agent', 'false',
+            'Enable the camera-LLM agent stack (uv_agent: agent + skill_server + '
+            'agent_supervisor). Default off; actuation is a second explicit gate'),
+        arg('llm_backend', 'auto',
+            'LLM backend: auto | online | local | mock (online uses env '
+            'AGENT_LLM_*; local = llama.cpp at 127.0.0.1:8080)'),
+        arg('llm_mission', '',
+            'Mission description passed to the agent (empty = no auto start)'),
+        arg('llm_auto_start', 'false', 'Start the mission as soon as the agent is ready'),
+        arg('llm_actuation_enabled', 'false',
+            'Allow motion skills from the agent (shadow mode if false)'),
+        arg('llm_image_source', 'none',
+            'Agent camera source: none | mock | mjpeg | ros'),
+        arg('llm_online_base_url', '',
+            'OpenAI-compatible base URL for backend:=online (empty = config/env)'),
+        arg('llm_online_model', '', 'Model name for backend:=online'),
+        arg('llm_online_api_key_env', 'AGENT_LLM_API_KEY',
+            'Env var holding the online API key'),
+        arg('llm_mock_script', '',
+            'JSON list of scripted decisions for backend:=mock (key-less E2E)'),
+        arg('llm_mock_script_file', '',
+            'File containing the mock decision script (alternative to llm_mock_script)'),
 
         LogInfo(msg=['Stonefish asset directory: ', data_dir]),
         *[LogInfo(msg=['[sim] ', warning]) for warning in warnings],
@@ -70,9 +102,32 @@ def generate_launch_description():
                 when='enable_mcu'),
         include('uv_control', 'control_launch.py', when='enable_motion'),
         include('uv_perception', 'perception_launch.py',
-                arguments={'sim_mode': 'true'}, when='enable_ai'),
+                arguments={
+                    'sim_mode': 'true',
+                    'model_path': LaunchConfiguration('perception_model_path'),
+                    'class_names_json': LaunchConfiguration(
+                        'perception_class_names_json'),
+                    'down_camera_offset_z': LaunchConfiguration('perception_down_camera_offset_z'),
+                },
+                when='enable_ai'),
         include('uv_nav', 'nav_launch.py', when='enable_nav'),
         include('uv_task', 'task_launch.py',
-                arguments={'debug_mode': LaunchConfiguration('debug_mode')},
+                arguments={'debug_mode': OrSubstitution(
+                    LaunchConfiguration('debug_mode'),
+                    LaunchConfiguration('enable_llm_agent'))},
                 when='enable_task'),
+        include('uv_agent', 'agent_launch.py',
+                arguments={
+                    'backend': LaunchConfiguration('llm_backend'),
+                    'mission': LaunchConfiguration('llm_mission'),
+                    'auto_start': LaunchConfiguration('llm_auto_start'),
+                    'actuation_enabled': LaunchConfiguration('llm_actuation_enabled'),
+                    'image_source': LaunchConfiguration('llm_image_source'),
+                    'online_base_url': LaunchConfiguration('llm_online_base_url'),
+                    'online_model': LaunchConfiguration('llm_online_model'),
+                    'online_api_key_env': LaunchConfiguration('llm_online_api_key_env'),
+                    'mock_script': LaunchConfiguration('llm_mock_script'),
+                    'mock_script_file': LaunchConfiguration('llm_mock_script_file'),
+                },
+                when='enable_llm_agent'),
     ])

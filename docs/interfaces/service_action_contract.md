@@ -14,6 +14,12 @@
 | 名称 | 类型 | 服务端 | 模式 | 一句话 |
 |---|---|---|---|---|
 | `/basic_motion` | `uv_msgs/action/BasicMotion` | `basic_motion` | 两者 | 唯一运动入口，阻塞到到位/超时 |
+| `/basic_motion/hold`、`/basic_motion/estop`、`/basic_motion/clear_estop` | `std_srvs/srv/Trigger` | `basic_motion` | 两者 | 服务端收船 / 锁存急停 / 清锁存（MVP 2026-10-20，§12） |
+| `/skill/execute` | `uv_msgs/action/ExecuteSkill` | `skill_server` | 两者 | **技能执行唯一入口**（Agent 只能经它动船，§11） |
+| `/skill/enable`、`/skill/disable` | `std_srvs/srv/Trigger` | `skill_server` | 两者 | 技能执行门（幂等，§12） |
+| `/task/execute` | `uv_msgs/action/ExecuteSkill` | `task_runner` | 两者 | 阻塞执行单个 `task_map` 任务并把结果回传（§11） |
+| `/agent/enable`、`/agent/disable`、`/agent/start` | `std_srvs/srv/Trigger` | `agent` | 两者 | 使能门 / 启动 mission（§12） |
+| `/agent/estop`、`/agent/resume` | `std_srvs/srv/Trigger` | `agent_supervisor` | 两者 | 操作员急停 / 恢复（§12） |
 | `/zit6/get_params` | `zit6_interfaces/srv/GetParams` | `mcu_sim`（SIL）/ MCU ⏸ | SIL | 读 PID 增益（9 通道） |
 | `/zit6/update_params` | `zit6_interfaces/srv/UpdateParams` | `mcu_sim`（SIL）/ MCU ⏸ | SIL | 只改运行时增益，不落盘 |
 | `/nav/navigate_to` | `uv_msgs/srv/RunTask` | `navigator` | 两者 | 让导航器去一组目标 |
@@ -33,8 +39,9 @@
 | `cmd_type` | `uint8` | 命令类型常量：位置类 `WMOVE=1`、`BMOVE=2`、`SET=3`、`WTRAVEL=4`、`BTRAVEL=5`、`START=6`；速度类 `WVELOCITY=7`、`BVELOCITY=8`；推力类 `WFORCE=9`、`BFORCE=10`；`STAY=11`（2026-10-12 扩充，此前只有 1–6） |
 | `axes` | `string` | 生效轴：`"x"`/`"y"`/`"z"`/`"rz"` 任意组合，空=全部。**对 SET/WMOVE/WTRAVEL/WVELOCITY/BVELOCITY/WFORCE/BFORCE 真正生效**（2026-10-10 实测更正：此前多处文档写"仅用于日志"）：只更新列出的轴，其余轴**沿用上一目标**（速度/推力类沿用**上一条速度/推力目标**，与位置目标不是同一份状态）；**对 BMOVE/BTRAVEL/START/STAY 完全不参与**。极性与 `ZitSetpoint.type_mask` **相反**（那里 1=忽略） |
 | `target` | `float32[]` | 含义随 `cmd_type` 变（见下表）。**必须 ≥4 个元素**，即使 WTRAVEL/BTRAVEL 忽略 yaw。**yaw 一律是度**（速度为**度/秒**；推力是 `Mz`，不作单位换算） |
-| `timeout` | `float32` | 秒；`≤0` ⇒ 默认 60 s。位置类=到位等待上限 |
+| `timeout` | `float32` | 秒；`≤0` ⇒ 默认值（ROS 参数 `default_timeout_s`，默认 60 s）。位置类=到位等待上限。**MVP 起生效值被钳到 `[1.0, max_timeout_s]`（默认上限 180 s）**，见 §2.3 |
 | `duration` | `float32` | 秒；**只有速度/推力类使用**：保持这么久后自动收尾为原地保持。取值为 `duration > timeout > DEFAULT_DURATION(10 s)`。其它 `cmd_type` 传非 0 会被**忽略并告警**（不静默） |
+| `hold_on_timeout` | `bool` | **MVP 追加**（2026-10-20）：`true` 时超时先「目标=当前位姿」hold 再 abort；`false`（默认）= 旧行为，不主动停船（MCU 继续走向原目标）。`Result.message` 仍是 `"motion timeout"`（兼容旧测试），`code=TIMEOUT`。**默认值改动会动到 task_runner 的既有超时行为，所以只能由客户端显式要求** |
 
 **`target` 的含义（按 `cmd_type`）**
 
@@ -74,7 +81,10 @@
 | 字段 | 类型 | 语义 |
 |---|---|---|
 | `success` | `bool` | `True`=到位；`False`=超时/被取消/被抢占/被拒绝 |
-| `message` | `string` | 空字符串=成功；`"cancelled"`；`"superseded"`（被更新的 goal 抢占）；`"motion timeout"`；未初始化原点时 `"odom origin not set, call start() first"` |
+| `message` | `string` | 空字符串=成功；`"cancelled"`；`"superseded"`（被更新的 goal 抢占）；`"motion timeout"`；未初始化原点时 `"odom origin not set, call start() first"`；锁存 estop 期间被拒是 `"estop latched, call /basic_motion/clear_estop first"` |
+| `code` | `uint8` | **MVP 追加**：结构化结果码。`OK=0`（成功，含 START / duration 到时收尾）、`TIMEOUT=1`（运动超时）、`CANCELLED=2`（客户端 cancel）、`SUPERSEDED=3`（被新 goal 抢占）、`NOT_READY=4`（没发 START / odom 原点未设）、`REJECTED=5`（锁存 estop 期间拒绝）、`INVALID=6`（`target<4` 或未知 `cmd_type`）、`INTERNAL=7`（保留）。**所有返回路径都必须填 `code`**（默认 0 会被误读成成功） |
+| `elapsed_s` | `float32` | **MVP 追加**：从 execute 开始到结束的墙钟秒（被抢占/取消/超时/成功都填） |
+| `final_pose` | `float32[]` | **MVP 追加**：结束瞬间的 odom `[x, y, z, yaw]`；odom 原点未知（没发 START）时给**空数组**，不拿 map 坐标充数 |
 
 **打断语义（2026-10-12 新增）**：一条命令被 **cancel** 或被**更新的 goal 抢占**时，都会
 **先把目标设成当前位姿（原地保持）再返回**，然后才轮到新命令下发自己的目标。原因：仅仅
@@ -95,9 +105,37 @@
 | `velocity_current` | `float32[]` | 机体**实测**速度 `[vx, vy, vz, vyaw_rate]`，m/s 与**度/秒**（来自 `/zit6/state/vel`；那里角速度是 rad/s，这里已换算，以与 `target` 的约定一致）。无数据时为空数组 |
 | `velocity_target` | `float32[]` | 机体**目标**速度，单位同上；仅速度命令有意义，其它命令为全 0（不是"沿用上一条"） |
 | `control_level` | `uint8` | 回读 MCU 控制层级：`0=NONE 1=POSITION 2=VELOCITY 3=FORCE`（来自 `/zit6/state/status`） |
+| `elapsed_s` | `float32` | **MVP 追加**：命令已执行墙钟秒（与 `Result.elapsed_s` 同一起点：execute 开始） |
+| `eta_s` | `float32` | **MVP 追加**：预计还需多久 `distance_remaining / 实测合速度`；`<0` = 未知（速度/推力命令、无位置目标、速度 < 0.01 m/s）。实现是纯函数 `estimate_eta_s()` |
+| `target_active` | `float32[]` | **MVP 追加**：`axes` 融合后的实际位置目标 `[x,y,z,yaw]`；无位置目标（速度/推力）时给空数组。用于回答"现在到底在追哪个点" |
 
 > `control_level` **无法区分世界系与机体系**（WVELOCITY 与 BVELOCITY 都报 `2`）。要判断
 > frame 位是否生效，只能看船实际往哪个方向动 —— 测试就是这么做的（见 `docs/roadmap.md` B21）。
+
+**超时参数与钳制（MVP 2026-10-20）**
+
+| ROS 参数 | 默认值 | 作用 |
+|---|---|---|
+| `default_timeout_s` | `60.0` | goal `timeout ≤ 0` 时的默认到位上限 [s] |
+| `max_timeout_s` | `180.0` | 生效 timeout 的硬上限 [s] |
+
+> 生效值 = `effective_timeout()` = `clamp(请求 timeout if >0 else default_timeout_s, 1.0, max_timeout_s)`
+> （下限 `MIN_TIMEOUT_S = 1.0`，防"起步加速段就被误杀"）。参数表见
+> `docs/node_parameters.md` §basic_motion；纯函数在 `basic_motion.py:effective_timeout`。
+
+**心跳与收船服务（MVP 2026-10-20）**
+
+这三条是服务端的**第三道防线**（第一道 = `/basic_motion/heartbeat` → `hw_manager` → MCU；
+第二道 = `agent_supervisor`）。把"停船"从"客户端记得 cancel"提升为服务端能力：
+
+| 服务（`std_srvs/srv/Trigger`） | 语义 | 幂等性 |
+|---|---|---|
+| `/basic_motion/hold` | 抢一代（让当前命令收尾让位）→ 等 `_exec_lock` ≤ `SAFETY_LOCK_TIMEOUT=2 s` → 发「目标=当前位姿」setpoint；`message` 回位置 | 重复调用等价；**锁存 estop 期间忽略 hold**（位置 setpoint 会重新接通位置环、抵消推力归零），仍返回 `success=true` 并说明 |
+| `/basic_motion/estop` | 置**锁存**急停；代号 +1 让当前命令让位并等它收尾 → 发 `CK_FORCE_BODY` 全 0（同 `emergency_stop`，多次）；锁存期间 `goal_callback` 返回 `REJECT`、`execute` 里也复查 | 重复调用等价（只打日志不重复置位）；**不自动解除**，必须显式 `clear_estop` |
+| `/basic_motion/clear_estop` | 清锁存 | 未锁存时也返回 `success=true`（无操作） |
+
+> 三条服务的 `Trigger` 响应形状固定：`success=true`、`message` 是给人看的状态说明。
+> 节点退出（Ctrl+C/SIGTERM）时仍走原有的推力归零路径，与本组服务无关。
 
 **拒绝与边界**（代码锚点 `workspace_auv/src/uv_control/uv_control/basic_motion.py`）
 
@@ -247,3 +285,89 @@ Jazzy 的 `ActionClient` **没有这个方法**（客户端侧根本没有取消
 
 > `stonefish_ros2` 自带的其它消息（`INS`、`BeaconInfo`、`EventArray`、`DebugPhysics`…）不在本表：
 > 它们服务的是别的传感器/场景，属引擎文档范围。
+
+## 11. 动作 `/skill/execute` 与 `/task/execute`（`uv_msgs/action/ExecuteSkill`，MVP 2026-10-20）
+
+同一个 action 类型被两个服务端复用，**语义不同**：
+
+| | `/skill/execute`（`skill_server`） | `/task/execute`（`task_runner`） |
+|---|---|---|
+| `skill_name` | `uv_agent/skills.py` 的 `SKILL_SPECS` 名字；**模型可见 9 个**：`start` / `move_to_point` / `move_body` / `nudge_body` / `hold` / `wait` / `run_task` / `run_macro` / `approach_object`（`align_to_class`/`get_snapshot` 声明但 `available=false`，从 prompt/catalog 隐藏） | `task_runner.task_map` 名字（与 `/task/exec` 同一套）；`/task/execute` **拒绝** `AGENT_DENIED_TASKS`（start/力/速度/不可逆竞赛任务），`/task/exec` 人工路径不受限 |
+| `params_json` | 技能参数（`""` = `{}`）；按 spec 校验 required/min/max | `task_map` 任务的参数（`""` = `{}`）；可含 `timeout_s` 覆盖 |
+| `timeout` | 秒；`≤0` 用技能默认/按距离估算；生效值钳到 `[1.0, max_goal_timeout_s]` | 秒；`>0` 覆盖该任务内**所有** `_send_action_goal` 的 timeout（优先级高于 `params.timeout_s`） |
+| 前置校验 | 运动技能要 `actuation_enabled` + `origin_valid`（`start` 技能成功后置位）+ 位姿新鲜（`pose_max_age_s`）+ **`SafetyLimits` 静态校验**（有限数值/单步/围栏/深度）；`task_runner` RUNNING/PAUSED 时运动与 `start` 返回 `not_ready: task_runner busy …`；`start` 每进程只真正执行一次（重复=幂等成功） | `running`（任务列表在跑）或另一条 action / `/task/exec` 在跑 ⇒ goal `REJECT`（busy）；否则 `_sync_cmd_from_pose()`（PoseInfo ≤ 0.5 s）失败 ⇒ `not_ready` |
+| 并发 | busy 时新 goal `REJECT`（单条串行） | 同上（与 `/task/exec` 互斥） |
+| cancel | `cancel_callback` 置 cancel event；运动技能在轮询里退出并收尾 | `cancel_callback` 置 `stopped=True` + 取消当前 BasicMotion goal ⇒ handler 轮询退出 |
+
+**Goal / Result / Feedback 字段语义**
+
+| 字段 | 方向 | 语义 |
+|---|---|---|
+| `skill_name` | Goal | 技能名或 `task_map` 名（snake_case） |
+| `params_json` | Goal | JSON **对象**字符串；`""` = `{}`；非法 JSON ⇒ `failed:invalid params JSON: …`（`task_runner`）/ `rejected: bad JSON`（`skill_server`） |
+| `timeout` | Goal | 秒；`≤0` 见上表 |
+| `success` | Result | 技能/任务成功 |
+| `message` | Result | `""`=成功；`"timeout"`（等 BasicMotion future 超时）；`"cancelled"`；`"not_ready"` / `"not_ready: <原因>"`（无原点/无新鲜位姿/无相机/task_runner busy 等）；`"rejected: …"`（非法请求 / 未知技能 / 使能门关 / **安全上限** / macro 不合法 / `/task/execute` 拒绝危险任务）；`"safety: <原因>"`（在飞时动态安全监测越界，已 cancel+hold）；`"failed:<原因>"`（任务或技能执行失败）；`"busy"`（`skill_server` 实测走 goal REJECT，不是 result）。`skill_server` 还会把 BasicMotion 的 `message` 原样透传（如 `"motion timeout"`、`"superseded"`） |
+| `data_json` | Result | JSON 对象字符串；`task_runner` 至少含 `{"task": name, "elapsed_s": …, "code": <BasicMotion code>, ["final_pose": …]}`，失败可能带 `reason`；`skill_server` 的安全中止带 `{"code": "SAFETY_ABORT"}`，START 幂等带 `{"idempotent": true}` |
+| `progress` | Feedback | `0..1`；未知 `-1`（`task_runner` 开头发的 `acting` 就是 -1） |
+| `state` | Feedback | `planning` / `moving` / `aligning` / `acting` / `holding` / `idle` |
+| `detail_json` | Feedback | 可选 JSON（`skill_server` 把 detail 塞进这里） |
+
+> Goal 被拒（busy / 前置不满足）时**不产生 result**：客户端拿到的是
+> `goal_handle.accepted == false`。这是 action 语义，不是通信错误。
+
+## 12. MVP 新增 `std_srvs/srv/Trigger` 服务（2026-10-20）
+
+全部是 `std_srvs/srv/Trigger`（无请求字段，响应 `success` / `message`）。按归属分组：
+
+**`basic_motion`**：`/basic_motion/hold`、`/basic_motion/estop`、`/basic_motion/clear_estop`
+—— 语义见 §2「心跳与收船服务」，此处只登记归属。
+
+**`agent`**
+
+| 服务 | 语义 |
+|---|---|
+| `/agent/enable` | 打开 agent 侧运动使能门并**发布 latched** `/agent/actuation_enabled=true`；`message="actuation enabled"` |
+| `/agent/disable` | 关闭使能门并发布 `false`；**置 mission abort、调 `/skill/disable` 取消当前技能、再调 `/basic_motion/hold`**（hold 失败才 `/basic_motion/estop`），等 mission 线程退出（≤3 s）后返回；`message` 含 hold/skill 结果 |
+| `/agent/start` | 启动 mission；`actuation_enabled=false` ⇒ `success=false, message='actuation disabled: call /agent/enable first'`；`task_runner` RUNNING/PAUSED ⇒ `success=false, message='task_runner is running; call /task/stop …'`；已在跑 / `mission` 为空 ⇒ `success=false`（空 mission 只打 WARN） |
+
+**`agent_supervisor`**
+
+| 服务 | 语义 |
+|---|---|
+| `/agent/estop` | 操作员急停：置 FAILSAFE 锁存，调 `/basic_motion/estop` + `/task/stop`，返回 `"estop latched"` |
+| `/agent/resume` | 解除 FAILSAFE：重置心跳计时 + 调 `basic_motion/clear_estop`，返回 `"resume requested (clear_estop called)"` |
+
+**`skill_server`**
+
+| 服务 | 语义 |
+|---|---|
+| `/skill/enable` | 打开技能执行门；与 `/agent/actuation_enabled` 完全等价、互相独立、都幂等 |
+| `/skill/disable` | 关闭技能执行门 **+ cancel 当前 active goal + 等 busy 释放（≤3 s）+ `/basic_motion/hold`**；`success` 反映 hold 是否成功 |
+
+> 使能门有**两条平行的写路径**：latched Bool 话题（`agent` 发布、`skill_server` 订阅）与
+> Trigger 服务（人工直接调）。两者不互相覆盖，最后写的赢 —— 这是刻意的，人工永远可以越过
+> agent 直接开/关。**但关闭必须真正停船**：`/skill/disable` 与 `/agent/disable` 都是
+> "cancel 当前 goal → 等终态 → latched hold"，不是只改一个 bool。
+
+## 13. 安全链（三层，MVP）
+
+```
+basic_motion ──/basic_motion/heartbeat(10Hz)──▶ hw_manager ──停发 /zit6/cmd/agxhbt──▶ MCU ──1s──▶ disarm
+     ▲                                                                                （固件 SafetyMonitor）
+     │ /basic_motion/{hold,estop,clear_estop}（Trigger，幂等）
+agent_supervisor ◀──/agent/heartbeat(2Hz)── agent（进程死 ⇒ 心跳停 ⇒ 1.5 s 后 FAILSAFE）
+     │ 另外：/task/stop
+     │ 并订阅 /agent/status：mission deadline 过期 / 技能超客户端 deadline / thinking|acting 卡死 ⇒ FAILSAFE
+task_runner / skill_server 等在 cancel 时也会让 basic_motion 先收尾为原地保持
+```
+
+- **第一道（硬件侧）**：`basic_motion` 心跳 → `hw_manager` 停发 MCU 心跳 → 真 MCU 1 s 后
+  disarm；SIL 可用 `mcu_sim.heartbeat_timeout>0` 复现。
+- **第二道（ROS 侧）**：`agent_supervisor` 看 `/agent/heartbeat`（节点/进程死亡）**和
+  `/agent/status`（mission 线程卡死、deadline 超期）**，任一成立调 `hold` / `estop` / `/task/stop`。
+  agent 内部另有独立 watchdog 线程（mission deadline/阶段停滞/技能超期）做同向兜底。
+- **第三道（服务端）**：`basic_motion` 的 `hold`/`estop`/`clear_estop` 让任何上层崩溃都能被兜底；
+  `skill_server` 另有执行门（`actuation_enabled`）。
+- 写者规则不变：`/zit6/cmd/setpoint` **只有 `basic_motion` 一个写者**；
+  `agent` / `skill_server` / `agent_supervisor` 永远不直接发 setpoint。

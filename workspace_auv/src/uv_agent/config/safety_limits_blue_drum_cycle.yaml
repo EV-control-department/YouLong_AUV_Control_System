@@ -1,0 +1,13 @@
+actuation_enabled_default: false
+max_goal_timeout_s: 180.0
+max_step_m: 3.0
+max_nudge_step_m: 0.5
+max_nudge_yaw_deg: 30.0
+max_depth_m: 1.35
+max_abs_depth_m: 1.35
+fence_radius_m: 24.0
+max_mission_steps: 200
+mission_timeout_s: 2400.0
+pose_max_age_s: 0.5
+objects_max_age_s: 2.0
+image_max_age_s: 1.0

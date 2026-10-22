@@ -1,0 +1,592 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>游龙 · Agent 决策监控</title>
+<style>
+  :root{
+    --bg:#0b1118; --panel:#111b25; --panel2:#0e1720; --line:#223142;
+    --fg:#dbe8f3; --muted:#7f96ab; --cyan:#4dd0e1; --green:#58d68d;
+    --red:#ff6b6b; --yellow:#ffd166; --blue:#5dade2; --orange:#ff9f43;
+    --violet:#b388ff;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%;margin:0}
+  body{
+    background:radial-gradient(1200px 700px at 20% -10%,#14283a 0%,var(--bg) 55%);
+    color:var(--fg); font:13px/1.45 "Noto Sans CJK SC","Source Han Sans SC",
+    "Segoe UI",system-ui,sans-serif; overflow:hidden;
+  }
+  header{
+    display:flex;align-items:center;gap:14px;padding:10px 18px;
+    border-bottom:1px solid var(--line);background:rgba(10,18,26,.75);
+    backdrop-filter:blur(8px);
+  }
+  header h1{font-size:16px;letter-spacing:.5px;margin:0;font-weight:600}
+  header .sub{color:var(--muted);font-size:12px}
+  .pills{display:flex;gap:8px;margin-left:auto;flex-wrap:wrap}
+  .pill{
+    border:1px solid var(--line);background:var(--panel);border-radius:999px;
+    padding:3px 10px;color:var(--muted);white-space:nowrap;font-size:12px;
+  }
+  .pill b{color:var(--fg);font-weight:600}
+  .pill.good{border-color:#2f5f45;color:var(--green)}
+  .pill.warn{border-color:#6b5320;color:var(--yellow)}
+  .pill.bad{border-color:#6b2a2a;color:var(--red)}
+  main{
+    height:calc(100% - 53px);display:grid;grid-template-columns:minmax(0,1fr) 430px;
+    grid-template-rows:minmax(0,1fr) 240px;gap:12px;padding:12px;
+  }
+  .card{
+    background:linear-gradient(180deg,rgba(20,33,46,.92),rgba(13,23,33,.92));
+    border:1px solid var(--line);border-radius:12px;overflow:hidden;
+    box-shadow:0 8px 30px rgba(0,0,0,.25);
+  }
+  .card h2{
+    margin:0;padding:9px 14px;font-size:12px;font-weight:600;color:var(--muted);
+    letter-spacing:.6px;text-transform:uppercase;border-bottom:1px solid var(--line);
+    display:flex;align-items:center;gap:8px;
+  }
+  #mapCard{grid-column:1;grid-row:1;display:flex;flex-direction:column}
+  #mapWrap{position:relative;flex:1 1 auto;min-height:360px}
+  #map{width:100%;height:100%;display:block}
+  .legend{
+    position:absolute;left:12px;bottom:10px;display:flex;gap:12px;flex-wrap:wrap;
+    background:rgba(8,14,20,.78);border:1px solid var(--line);border-radius:8px;
+    padding:6px 10px;color:var(--muted);font-size:11px;
+  }
+  .legend span{display:flex;align-items:center;gap:5px}
+  .dot{width:9px;height:9px;border-radius:50%;display:inline-block}
+  aside{grid-column:2;grid-row:1;display:flex;flex-direction:column;gap:12px;min-height:0}
+  #promptCard{flex:0 0 34%;display:flex;flex-direction:column;min-height:0}
+  #promptCard pre{
+    margin:0;padding:10px 14px;overflow:auto;white-space:pre-wrap;
+    font:12px/1.5 inherit;color:#c9d8e6;flex:1;
+  }
+  #latestCard{flex:1 1 auto;display:flex;flex-direction:column;min-height:0}
+  #latest{padding:10px 14px;overflow:auto}
+  .thought{font-size:14px;line-height:1.55;color:#eaf4ff;margin:2px 0 10px}
+  .call{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;
+    background:#0a141d;border:1px solid var(--line);border-radius:8px;padding:8px 10px;
+    white-space:pre-wrap;color:#bfe3ff}
+  .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:8px}
+  .tag{font-size:11px;padding:2px 8px;border-radius:999px;border:1px solid var(--line);color:var(--muted)}
+  .tag.ok{color:var(--green);border-color:#2f5f45}
+  .tag.fail{color:var(--red);border-color:#6b2a2a}
+  details{margin-top:10px;color:var(--muted)}
+  details pre{max-height:180px;overflow:auto;background:#0a141d;border:1px solid var(--line);
+    border-radius:8px;padding:8px;color:#a9c4d9;white-space:pre-wrap;font-size:11px}
+  #memoryCard{flex:0 0 112px;display:flex;flex-direction:column;min-height:0}
+  #memory{padding:8px 14px;overflow:auto;font-size:12px;color:#c9d8e6}
+  #memory .mnote{color:#eaf4ff;margin-bottom:4px}
+  #memory .mobj{color:#ffd166;font-family:ui-monospace,monospace;font-size:11px}
+  #positionCard{flex:0 0 150px;display:flex;flex-direction:column;min-height:0}
+  #positionList{padding:6px 14px;overflow:auto;font-size:11px;font-family:ui-monospace,monospace;color:#c9d8e6}
+  #positionList .prow{display:flex;justify-content:space-between;gap:8px;padding:2px 0;border-bottom:1px dashed rgba(91,123,148,.18)}
+  #positionList .pclass{color:#9fd3ff}
+  #positionList .pbad{color:#ff9a8a}
+  .toggleEst{position:absolute;right:12px;top:10px;display:flex;align-items:center;gap:6px;
+    background:rgba(8,14,20,.82);border:1px solid var(--line);border-radius:8px;
+    padding:5px 9px;color:var(--muted);font-size:11px;user-select:none;z-index:5}
+  .toggleEst input{accent-color:#58d68d}
+  #timelineCard{grid-column:1/-1;grid-row:2;display:flex;flex-direction:column;min-height:0}
+  .tableWrap{overflow:auto;flex:1}
+  table{width:100%;border-collapse:collapse;font-size:12px}
+  th,td{text-align:left;padding:6px 10px;border-bottom:1px solid rgba(34,49,66,.55);
+    vertical-align:top}
+  th{position:sticky;top:0;background:#101b25;color:var(--muted);font-weight:600;z-index:1}
+  td.num{color:var(--muted);font-variant-numeric:tabular-nums}
+  td.thought{color:#d7e6f3;max-width:560px}
+  .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px}
+  .ok{color:var(--green)} .fail{color:var(--red)} .muted{color:var(--muted)}
+  .empty{color:var(--muted);padding:20px;text-align:center}
+  #flash{position:fixed;right:16px;bottom:14px;background:#1a2b3a;border:1px solid var(--line);
+    color:var(--muted);padding:6px 10px;border-radius:8px;font-size:11px;opacity:0;transition:.3s}
+  #flash.show{opacity:1}
+  @media (max-width:1100px){
+    body{height:auto;min-height:100%;overflow:auto}
+    header{flex-wrap:wrap;gap:6px}
+    main{height:auto;grid-template-columns:minmax(0,1fr);grid-template-rows:440px auto 300px}
+    #mapWrap{min-height:0}
+    aside{grid-column:1;grid-row:2;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);grid-template-rows:320px 160px}
+    #timelineCard{grid-row:3}
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>游龙 · Agent 决策监控</h1>
+  <div class="sub" id="episode">等待 episode…</div>
+  <div class="pills">
+    <div class="pill" id="pMode">source <b>—</b></div>
+    <div class="pill" id="pBackend">backend <b>—</b></div>
+    <div class="pill" id="pPhase">phase <b>—</b></div>
+    <div class="pill" id="pStage">任务阶段 <b>—</b></div>
+    <div class="pill" id="pStep">step <b>—</b></div>
+    <div class="pill" id="pDeadline">deadline <b>—</b></div>
+    <div class="pill" id="pHeartbeat">heartbeat <b>—</b></div>
+    <div class="pill" id="pActuation">actuation <b>—</b></div>
+  </div>
+</header>
+
+<main>
+  <section class="card" id="mapCard">
+    <h2>场景俯视图 <span class="muted" id="arenaLabel"></span></h2>
+    <div id="mapWrap"><canvas id="map"></canvas>
+      <label class="toggleEst"><input id="showEst" type="checkbox"> 显示定位估计</label>
+      <div class="legend">
+        <span><i class="dot" style="background:var(--cyan)"></i>AUV</span>
+        <span><i class="dot" style="background:var(--green)"></i>目标点/轨迹</span>
+        <span><i class="dot" style="background:var(--red)"></i>门柱(红)</span>
+        <span><i class="dot" style="background:var(--green)"></i>门柱(绿)</span>
+        <span><i class="dot" style="background:var(--orange)"></i>橙色 flare</span>
+        <span><i class="dot" style="background:var(--blue)"></i>通信 flare / 鼓</span>
+        <span><i class="dot" style="background:var(--yellow)"></i>感知目标</span>
+      </div>
+    </div>
+  </section>
+
+  <aside>
+    <section class="card" id="promptCard">
+      <h2>Agent 提示词 / Mission Prompt <span class="muted" id="promptLen"></span></h2>
+      <pre id="prompt">等待 agent mission prompt…</pre>
+    </section>
+    <section class="card" id="latestCard">
+      <h2>最新 Agent 输出</h2>
+      <div id="latest"><div class="empty">等待决策…</div></div>
+    </section>
+    <section class="card" id="memoryCard">
+      <h2>Agent 记忆 <span class="muted" id="memoryCount"></span></h2>
+      <div id="memory">等待 remember…</div>
+    </section>
+    <section class="card" id="positionCard">
+      <h2>定位估计 / POSITION <span class="muted" id="posCount"></span></h2>
+      <div id="positionList">等待 /perception/objects…</div>
+    </section>
+  </aside>
+
+  <section class="card" id="timelineCard">
+    <h2>工具调用时间线 <span class="muted" id="timelineCount"></span></h2>
+    <div class="tableWrap">
+      <table>
+        <thead><tr>
+          <th style="width:44px">#</th><th style="width:78px">时间</th>
+          <th>thought</th><th style="width:190px">tool call</th>
+          <th style="width:78px">结果</th><th style="width:70px">延迟</th>
+          <th style="width:180px">pose (odom)</th>
+        </tr></thead>
+        <tbody id="timeline"><tr><td colspan="7" class="empty">等待 decisions.jsonl…</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+<div id="flash"></div>
+
+
+<script>
+(() => {
+  "use strict";
+  window.addEventListener("error", (ev) => {
+    const el = document.getElementById("mapWrap");
+    if (el){
+      let e = document.getElementById("jsError");
+      if (!e){ e = document.createElement("pre"); e.id="jsError";
+        e.style.cssText="position:absolute;left:12px;top:12px;color:#ff6b6b;background:rgba(20,10,10,.9);padding:8px;border-radius:8px;max-width:90%;z-index:9"; el.appendChild(e); }
+      e.textContent = `JS error: ${ev.message} @${ev.lineno}:${ev.colno}`;
+    }
+  });
+  const $ = (id) => document.getElementById(id);
+  const canvas = $("map");
+  const ctx = canvas.getContext("2d");
+  let scene = null;
+  let lastEpisode = "";
+  let lastState = {};
+  let trail = [];
+  let lastFlash = 0;
+
+  function flash(msg){
+    const el = $("flash");
+    el.textContent = msg;
+    el.classList.add("show");
+    clearTimeout(el._t);
+    el._t = setTimeout(() => el.classList.remove("show"), 1800);
+  }
+
+  function resizeCanvas(){
+    const wrap = canvas.parentElement;
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.max(1, Math.floor(wrap.clientWidth * dpr));
+    canvas.height = Math.max(1, Math.floor(wrap.clientHeight * dpr));
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  new ResizeObserver(() => { resizeCanvas(); renderMap(lastState); }).observe(canvas.parentElement);
+  resizeCanvas();
+
+  function colorOf(c){
+    return {red:"#ff6b6b", green:"#58d68d", blue:"#5dade2", yellow:"#ffd166",
+            orange:"#ff9f43", magenta:"#e17bff", cyan:"#4dd0e1",
+            white:"#eef4f8", black:"#5b6570"}[c] || "#8aa0b4";
+  }
+
+  function bounds(){
+    const a = (scene && scene.arena) || {x_min:0,x_max:25,y_min:-8,y_max:8};
+    return a;
+  }
+
+  function projector(){
+    const a = bounds();
+    const W = canvas.clientWidth, H = canvas.clientHeight;
+    const pad = 26;
+    const sx = (W - pad*2) / Math.max(0.1, a.x_max - a.x_min);
+    const sy = (H - pad*2) / Math.max(0.1, a.y_max - a.y_min);
+    const s = Math.min(sx, sy);
+    const ox = pad + ((W - pad*2) - s*(a.x_max - a.x_min))/2;
+    const oy = pad + ((H - pad*2) - s*(a.y_max - a.y_min))/2;
+    return {
+      s,
+      toScreen(x, y){
+        return [ox + (x - a.x_min)*s, oy + (a.y_max - y)*s];
+      },
+      toWorld(px, py){
+        return [a.x_min + (px-ox)/s, a.y_max - (py-oy)/s];
+      }
+    };
+  }
+
+  function drawRect(p, obj, fill, stroke){
+    const dims = obj.dimensions || [0,0,0];
+    const dx = Math.max(0.04, Math.abs(dims[0])), dy = Math.max(0.04, Math.abs(dims[1]));
+    const [x,y] = p.toScreen(obj.x, obj.y);
+    ctx.fillStyle = fill; ctx.strokeStyle = stroke || fill;
+    ctx.fillRect(x - dx*p.s/2, y - dy*p.s/2, dx*p.s, dy*p.s);
+    if (dx*p.s > 8 && dy*p.s > 8){ ctx.strokeRect(x-dx*p.s/2, y-dy*p.s/2, dx*p.s, dy*p.s); }
+  }
+
+  function drawScene(p, state){
+    const a = bounds();
+    const [x0,y0] = p.toScreen(a.x_min, a.y_max);
+    const [x1,y1] = p.toScreen(a.x_max, a.y_min);
+    ctx.fillStyle = "#0d1a24";
+    ctx.fillRect(x0, y0, x1-x0, y1-y0);
+    // grid every 2 m
+    ctx.strokeStyle = "rgba(77,208,225,.10)"; ctx.lineWidth = 1;
+    for (let x = Math.ceil(a.x_min/2)*2; x <= a.x_max; x += 2){
+      const [gx] = p.toScreen(x, 0);
+      ctx.beginPath(); ctx.moveTo(gx, y0); ctx.lineTo(gx, y1); ctx.stroke();
+    }
+    for (let y = Math.ceil(a.y_min/2)*2; y <= a.y_max; y += 2){
+      const [,gy] = p.toScreen(0, y);
+      ctx.beginPath(); ctx.moveTo(x0, gy); ctx.lineTo(x1, gy); ctx.stroke();
+    }
+    ctx.strokeStyle = "rgba(120,160,190,.55)"; ctx.lineWidth = 1.5;
+    ctx.strokeRect(x0,y0,x1-x0,y1-y0);
+    // axes labels
+    ctx.fillStyle = "rgba(160,190,210,.55)"; ctx.font = "11px ui-monospace, monospace";
+    for (let x = Math.ceil(a.x_min/5)*5; x <= a.x_max; x += 5){
+      const [gx] = p.toScreen(x, a.y_min);
+      ctx.fillText(x+"m", gx-8, y1+16);
+    }
+    for (const obj of (scene.objects || [])){
+      const c = colorOf(obj.color);
+      switch (obj.category){
+        case "wall":
+          drawRect(p, obj, "rgba(110,140,165,.35)", "rgba(150,180,205,.5)");
+          break;
+        case "zone":
+          ctx.save(); ctx.setLineDash([6,5]); ctx.strokeStyle = "rgba(77,208,225,.75)";
+          const dims = obj.dimensions||[1.4,1.4,0];
+          const [zx,zy] = p.toScreen(obj.x,obj.y);
+          ctx.strokeRect(zx-Math.abs(dims[0])*p.s/2, zy-Math.abs(dims[1])*p.s/2,
+                         Math.abs(dims[0])*p.s, Math.abs(dims[1])*p.s);
+          ctx.restore();
+          break;
+        case "gate":
+          const [gx,gy] = p.toScreen(obj.x,obj.y);
+          ctx.beginPath(); ctx.arc(gx,gy,4.5,0,Math.PI*2);
+          ctx.fillStyle = c; ctx.fill();
+          ctx.strokeStyle = "rgba(255,255,255,.35)"; ctx.stroke();
+          break;
+        case "flare":
+          const [fx,fy] = p.toScreen(obj.x,obj.y);
+          ctx.beginPath(); ctx.arc(fx,fy,5,0,Math.PI*2);
+          ctx.fillStyle = c; ctx.fill();
+          ctx.strokeStyle = "rgba(255,255,255,.45)"; ctx.lineWidth = 1.2; ctx.stroke();
+          break;
+        case "drum":
+          const [dx,dy] = p.toScreen(obj.x,obj.y);
+          ctx.beginPath(); ctx.arc(dx,dy,12,0,Math.PI*2);
+          ctx.fillStyle = c+"33"; ctx.fill(); ctx.strokeStyle = c; ctx.lineWidth = 1.5; ctx.stroke();
+          break;
+        case "target":
+          drawRect(p, obj, "rgba(88,214,141,.10)", "rgba(88,214,141,.75)");
+          break;
+        case "floor":
+          break;
+        case "ball":
+          const [bx,by] = p.toScreen(obj.x,obj.y);
+          ctx.beginPath(); ctx.arc(bx,by,2.6,0,Math.PI*2);
+          ctx.fillStyle = "#f4f6f8"; ctx.fill();
+          break;
+        default:
+          const [px,py] = p.toScreen(obj.x,obj.y);
+          ctx.fillStyle = "rgba(150,175,195,.35)";
+          ctx.fillRect(px-2,py-2,4,4);
+      }
+    }
+    // short labels for the key props (gate / flares / drums / mat / start)
+    const labelled = new Set();
+    ctx.font = "10px ui-monospace, monospace";
+    for (const obj of (scene.objects || [])){
+      const cat = obj.category;
+      let text = "";
+      if (cat === "gate") text = obj.color === "red" ? "红柱" : (obj.color === "green" ? "绿柱" : "");
+      else if (cat === "target") text = "target mat";
+      else if (cat === "drum") text = obj.color === "blue" ? "蓝鼓" : "红鼓";
+      else if (cat === "flare" && obj.color === "orange") text = "orange flare";
+      else if (cat === "zone" && obj.name.toLowerCase().includes("shore")) text = "start";
+      if (!text) continue;
+      const key = text + ":" + Math.round(obj.x) + ":" + Math.round(obj.y);
+      if (labelled.has(key)) continue;
+      labelled.add(key);
+      const [lx,ly] = p.toScreen(obj.x, obj.y);
+      ctx.fillStyle = "rgba(200,225,240,.78)";
+      ctx.fillText(text, lx + 8, ly - 8);
+    }
+    // Position-node estimates are unreliable before lateral parallax; make
+    // them opt-in and visually distinct from the true scene props.
+    if ($("showEst") && $("showEst").checked){
+      ctx.font = "10px ui-monospace, monospace";
+      for (const o of (state.objects||[])){
+        if (!Number.isFinite(o.x) || !Number.isFinite(o.y)) continue;
+        const [ox,oy] = p.toScreen(o.x,o.y);
+        ctx.strokeStyle = "rgba(255,209,102,.85)"; ctx.lineWidth = 1.2;
+        ctx.beginPath(); ctx.arc(ox, oy, 5, 0, Math.PI*2); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(ox-6,oy); ctx.lineTo(ox+6,oy);
+        ctx.moveTo(ox,oy-6); ctx.lineTo(ox,oy+6); ctx.stroke();
+        ctx.fillStyle = "rgba(255,209,102,.8)";
+        ctx.fillText("est:"+o.class, ox+8, oy-7);
+      }
+    }
+  }
+
+  function drawAUV(p, state){
+    const pose = state.pose || {};
+    if (!pose.map || pose.map.length < 2) return;
+    const [x,y] = p.toScreen(pose.map[0], pose.map[1]);
+    const heading = (pose.map[3] || 0) * Math.PI/180;
+    const dirx = Math.cos(heading), diry = -Math.sin(heading);
+    // trail
+    if (trail.length === 0 || Math.hypot(trail[trail.length-1][0]-x, trail[trail.length-1][1]-y) > 2){
+      trail.push([x,y]);
+      if (trail.length > 400) trail.shift();
+    }
+    if (trail.length > 1){
+      ctx.strokeStyle = "rgba(88,214,141,.28)"; ctx.lineWidth = 2;
+      ctx.beginPath();
+      trail.forEach(([tx,ty],i) => i ? ctx.lineTo(tx,ty) : ctx.moveTo(tx,ty));
+      ctx.stroke();
+    }
+    // current target
+    if (pose.target_map && pose.target_map.length >= 2){
+      const [tx,ty] = p.toScreen(pose.target_map[0], pose.target_map[1]);
+      ctx.strokeStyle = "rgba(88,214,141,.55)"; ctx.setLineDash([4,4]);
+      ctx.beginPath(); ctx.moveTo(x,y); ctx.lineTo(tx,ty); ctx.stroke(); ctx.setLineDash([]);
+      ctx.strokeStyle = "rgba(88,214,141,.9)";
+      ctx.beginPath(); ctx.moveTo(tx-6,ty); ctx.lineTo(tx+6,ty); ctx.moveTo(tx,ty-6); ctx.lineTo(tx,ty+6); ctx.stroke();
+    }
+    // AUV triangle
+    ctx.save(); ctx.translate(x,y); ctx.rotate(Math.atan2(diry,dirx)+Math.PI/2);
+    ctx.beginPath(); ctx.moveTo(0,-11); ctx.lineTo(7,8); ctx.lineTo(0,4); ctx.lineTo(-7,8);
+    ctx.closePath(); ctx.fillStyle = "#4dd0e1"; ctx.fill();
+    ctx.strokeStyle = "#d8fbff"; ctx.lineWidth = 1.2; ctx.stroke(); ctx.restore();
+    ctx.fillStyle = "#d8fbff"; ctx.font = "11px ui-monospace, monospace";
+    ctx.fillText("游龙", x+12, y-10);
+    ctx.fillStyle = "rgba(160,190,210,.8)";
+    ctx.fillText(`x=${pose.map[0].toFixed(2)} y=${pose.map[1].toFixed(2)} z=${pose.map[2].toFixed(2)} yaw=${(pose.map[3]||0).toFixed(1)}°`,
+                 x+12, y+6);
+  }
+
+  function renderMap(state){
+    lastState = state || {};
+    const W = canvas.clientWidth, H = canvas.clientHeight;
+    ctx.clearRect(0,0,W,H);
+    if (!scene) return;
+    const p = projector();
+    drawScene(p, state || {});
+    drawAUV(p, state || {});
+  }
+
+  function fmt(v, digits=2){
+    return (v === null || v === undefined) ? "—" : Number(v).toFixed(digits);
+  }
+  function esc(s){
+    return String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+  }
+  function short(s, n){
+    s = String(s ?? "");
+    return s.length > n ? s.slice(0,n-1)+"…" : s;
+  }
+
+  function renderStatus(state){
+    const st = state.status || {};
+    const mission = st.mission || {};
+    const guard = st.mission_guard || {};
+    $("pStage").innerHTML = `任务阶段 <b>${esc(guard.phase || "未启用")}</b>`;
+    $("episode").textContent = state.episode ? `episode ${state.episode}` : "等待 episode…";
+    $("pMode").innerHTML = `source <b>${esc(state.source||"—")}</b>`;
+    const backend = state.backend || st.backend || {};
+    const model = typeof backend === "object" ? (backend.model || backend.kind) : backend;
+    $("pBackend").innerHTML = `backend <b>${esc(model || "—")}</b>`;
+    $("pPhase").innerHTML = `phase <b>${esc((mission.phase||"—"))}</b>`;
+    $("pStep").innerHTML = `step <b>${esc(mission.step ?? "—")}</b>`;
+    const dl = mission.deadline_in_s;
+    $("pDeadline").innerHTML = `deadline <b>${dl == null ? "—" : fmt(dl,0)+"s"}</b>`;
+    const hb = state.heartbeat_age_s;
+    $("pHeartbeat").innerHTML = `heartbeat <b>${hb == null ? "—" : fmt(hb,1)+"s"}</b>`;
+    $("pActuation").innerHTML = `actuation <b>${state.actuation_enabled == null ? "—" : (state.actuation_enabled ? "ON" : "off")}</b>`;
+    for (const [id, ok] of [["pHeartbeat", hb != null && hb < 2], ["pActuation", state.actuation_enabled === true]]){
+      const el = $(id); el.classList.toggle("good", !!ok);
+      el.classList.toggle("bad", !ok && (id==="pHeartbeat" && hb != null));
+    }
+    const running = mission.running;
+    const phaseEl = $("pPhase");
+    phaseEl.classList.toggle("good", running === true);
+    phaseEl.classList.toggle("warn", running === false && (mission.status||"").length > 0);
+    const arena = state.scene && state.scene.arena;
+    $("arenaLabel").textContent = arena ? `arena ${arena.x_min}..${arena.x_max} × ${arena.y_min}..${arena.y_max} m` : "";
+  }
+
+  function renderPosition(state){
+    const objs = state.objects || [];
+    const rows = objs.map(o => {
+      const near = Math.hypot((o.x||0)-(state.pose?.map?.[0]||0),
+                              (o.y||0)-(state.pose?.map?.[1]||0)) < 1.0;
+      const cls = esc(o.class || "?");
+      const coords = `(${fmt(o.x,2)}, ${fmt(o.y,2)}, ${fmt(o.z,2)})`;
+      const g = o.localization || {};
+      const age = o.last_observed > 0 ? `${fmt(Date.now()/1000-o.last_observed,1)}s` : '?';
+      const detail = `定位评分 ${fmt(g.localization_quality,2)}（非概率）；检测 ${fmt(o.confidence,2)}；原始基线 ${fmt(g.baseline_m,2)}m；一致率 ${fmt(g.support_ratio,2)}；残差 ${fmt(g.ray_residual_m,3)}m；图像帧 ${g.observation_frames??'?'}；测量年龄 ${age}`;
+      return `<div class="prow" title="${esc(detail)}"><span class="pclass${near?' pbad':''}">${cls}${near?' ⚠':''}</span><span>${coords} rays=${o.num_obs??'?'}<br>定位=${fmt(g.localization_quality,2)} 有效基线=${fmt(g.effective_baseline_m,2)}m 视差=${fmt(g.parallax_deg,1)}° 视点=${g.independent_views??'?'} age=${age}</span></div>`;
+    }).join("");
+    $("posCount").textContent = `${objs.length} obj`;
+    $("positionList").innerHTML = rows || '<span class="muted">无 /perception/objects（或尚未收敛）</span>';
+  }
+
+  function renderMemory(state){
+    const mem = (state.status && state.status.memory) || {};
+    const notes = (mem.notes || []).slice(-5).reverse();
+    const objs = mem.objects || {};
+    const keys = Object.keys(objs);
+    $("memoryCount").textContent = `${notes.length} notes / ${keys.length} objects`;
+    if (!notes.length && !keys.length){
+      $("memory").innerHTML = '<span class="muted">等待 agent 调用 remember…</span>';
+      return;
+    }
+    const objHtml = keys.map(k => {
+      const o = objs[k] || {};
+      return `<div class="mobj">${esc(k)} @ (${fmt(o.x,2)}, ${fmt(o.y,2)}, ${fmt(o.z,2)}) conf=${fmt(o.confidence,2)}</div>`;
+    }).join("");
+    const noteHtml = notes.map(n => `<div class="mnote">• ${esc(n.text || "")}</div>`).join("");
+    $("memory").innerHTML = objHtml + noteHtml;
+  }
+
+  function renderPrompt(state){
+    const text = state.mission_prompt || ((state.meta||{}).mission||{}).goal || "";
+    $("prompt").textContent = text || "（尚未收到 mission prompt；等待 /agent/status 或 meta.json）";
+    $("promptLen").textContent = text ? `${text.length} chars` : "";
+  }
+
+  function renderLatest(state){
+    const ds = state.decisions || [];
+    if (!ds.length){ $("latest").innerHTML = '<div class="empty">等待决策…</div>'; return; }
+    const d = ds[ds.length-1];
+    const succeeded = d.final ? d.final.status === "success" : d.ok;
+    const okCls = succeeded ? "ok" : "fail";
+    const resultLabel = d.final ? (succeeded ? "MISSION SUCCESS" : "MISSION FAILURE") : (d.ok ? "SUCCESS" : "FAIL");
+    const params = JSON.stringify(d.final || d.params || {});
+    const final = d.final ? `<div class="tag">final: ${esc(d.final.status||"")}</div>` : "";
+    $("latest").innerHTML = `
+      <div class="thought">${esc(d.thought || "(no thought)")}</div>
+      <div class="call">${esc(d.skill || "final")} ${esc(params)}</div>
+      ${d.guard_override ? `<div class="tag">阶段约束接管：${esc(d.guard_override)}</div>` : ""}
+      <div class="row">
+        <span class="tag ${okCls}">${resultLabel}</span>
+        ${final}
+        ${d.latency_ms != null ? `<span class="tag">${fmt(d.latency_ms,0)} ms</span>` : ""}
+        ${d.model ? `<span class="tag">${esc(d.model)}</span>` : ""}
+        ${d.message ? `<span class="tag ${okCls}">${esc(short(d.message, 90))}</span>` : ""}
+      </div>
+      <details><summary>原始 LLM 输出 / final / validation</summary>
+        <pre>${esc(d.llm_output || "")}\n\nvalidation=${esc(JSON.stringify(d.validation||{}))}</pre>
+      </details>`;
+  }
+
+  function renderTimeline(state){
+    const ds = state.decisions || [];
+    $("timelineCount").textContent = ds.length ? `${ds.length} calls / total ${state.decisions_total ?? ds.length}` : "";
+    if (!ds.length){
+      $("timeline").innerHTML = '<tr><td colspan="7" class="empty">等待 decisions.jsonl…</td></tr>';
+      return;
+    }
+    const rows = ds.slice().reverse().map(d => {
+      const pose = (d.pose || []).map(v => fmt(v,2)).join(", ");
+      const call = `${d.skill || "final"} ${JSON.stringify(d.final || d.params || {})}`;
+      const succeeded = d.final ? d.final.status === "success" : d.ok;
+      const resultLabel = d.final ? (succeeded ? "mission success" : "mission failure") : (d.ok ? "ok" : "fail");
+      return `<tr title="${esc(d.llm_output||"")}">
+        <td class="num">${esc(d.seq ?? "")}</td>
+        <td class="num">${esc((d.ts||"").slice(11,19))}</td>
+        <td class="thought">${esc(short(d.thought||"", 220))}</td>
+        <td class="mono">${esc(short(call, 120))}</td>
+        <td class="${succeeded?"ok":"fail"}">${resultLabel}${d.code!=null?` (${d.code})`:""}</td>
+        <td class="num">${d.latency_ms!=null?fmt(d.latency_ms,0)+" ms":"—"}</td>
+        <td class="mono">${esc(pose)}</td>
+      </tr>`;
+    });
+    $("timeline").innerHTML = rows.join("");
+  }
+
+  async function loadScene(){
+    try {
+      const r = await fetch("/api/scene", {cache:"no-store"});
+      scene = await r.json();
+      renderMap({});
+    } catch(e){ flash("scene load failed: "+e); }
+  }
+
+  async function tick(){
+    try {
+      const r = await fetch("/api/state", {cache:"no-store"});
+      const state = await r.json();
+      if (state.episode && state.episode !== lastEpisode){
+        lastEpisode = state.episode; trail = [];
+      }
+      renderStatus(state);
+      renderPrompt(state);
+      renderLatest(state);
+      renderMemory(state);
+      renderPosition(state);
+      renderTimeline(state);
+      const wrap = canvas.parentElement;
+      const dpr = window.devicePixelRatio || 1;
+      if (canvas.width !== Math.floor(wrap.clientWidth*dpr) ||
+          canvas.height !== Math.floor(wrap.clientHeight*dpr)){
+        resizeCanvas();
+      }
+      try { renderMap(state); } catch(e) {
+        window.__renderErr = String(e && e.stack || e);
+      }
+    } catch(e){
+      const now = Date.now();
+      if (now - lastFlash > 4000){ flash("dashboard 连接断开: "+e); lastFlash = now; }
+    }
+    setTimeout(tick, 250);
+  }
+
+  loadScene();
+  tick();
+})();
+</script>
+</body>
+</html>

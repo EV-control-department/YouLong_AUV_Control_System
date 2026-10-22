@@ -76,7 +76,8 @@ from rclpy.action import ActionServer, GoalResponse, CancelResponse
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
-from std_msgs.msg import Float32MultiArray
+from std_msgs.msg import Float32MultiArray, UInt32
+from std_srvs.srv import Trigger
 
 from zit6_interfaces.msg import ZitSetpoint, ZitStatus
 from uv_msgs.action import BasicMotion
@@ -114,6 +115,48 @@ AX_RZ = 0x08
 AX_XY = AX_X | AX_Y
 AX_XYZ = AX_X | AX_Y | AX_Z
 AX_ALL = AX_X | AX_Y | AX_Z | AX_RZ
+
+# ═════════════════════════════════════════════════════════════════════════════
+# MVP 超时 / 安全（接口冻结见 docs/agent/mvp_interfaces.md §2）
+# ═════════════════════════════════════════════════════════════════════════════
+#: ``timeout`` ≤ 0 时的默认到位等待上限 [s]（ROS 参数 ``default_timeout_s``）。
+DEFAULT_TIMEOUT_S = 60.0
+#: 生效 timeout 的硬上限 [s]（ROS 参数 ``max_timeout_s``）。防 LLM/任务传离谱值。
+MAX_TIMEOUT_S = 180.0
+#: 生效 timeout 的硬下限 [s]：太短会在起步加速阶段就误杀。
+MIN_TIMEOUT_S = 1.0
+#: 心跳周期 [s]（10 Hz）。hw_manager 用它判断 basic_motion 是否还活着。
+HEARTBEAT_PERIOD = 0.1
+#: ``hold``/``estop`` 服务等 ``_exec_lock`` 的上限 [s]。
+SAFETY_LOCK_TIMEOUT = 2.0
+#: ``eta_s`` 认为"速度太小、无法估计"的阈值 [m/s]。
+ETA_MIN_SPEED = 0.01
+
+
+def effective_timeout(requested: float,
+                      default_s: float = DEFAULT_TIMEOUT_S,
+                      max_s: float = MAX_TIMEOUT_S) -> float:
+    """把请求的 timeout 变成生效值：``<=0`` 用默认值，再钳制到 ``[1.0, max_s]``。
+
+    Exposed as a module-level pure function so the clamp policy can be tested
+    without a node; :meth:`BasicMotionNode.effective_timeout` only fills in the
+    node's ROS parameters.
+    """
+    raw = float(requested) if requested > 0 else float(default_s)
+    return float(min(max(raw, MIN_TIMEOUT_S), float(max_s)))
+
+
+def estimate_eta_s(distance_remaining: float, speed_mps: float) -> float:
+    """用 ``剩余距离 / 实测合速度`` 估 ETA；未知给 -1（见 action Feedback 注释）。
+
+    ``speed_mps`` 低于 :data:`ETA_MIN_SPEED` 时距离/速度会爆炸成一个无意义的
+    大数，直接按"未知"处理。
+    """
+    if distance_remaining is None or distance_remaining < 0:
+        return -1.0
+    if speed_mps is None or speed_mps < ETA_MIN_SPEED:
+        return -1.0
+    return float(distance_remaining) / float(speed_mps)
 
 
 def cmd_type_names() -> dict:
@@ -199,6 +242,22 @@ class BasicMotionNode(Node):
         self.vel_body = {'x': 0.0, 'y': 0.0, 'z': 0.0,
                          'rx': 0.0, 'ry': 0.0, 'rz': 0.0}   # 机体速度 (m/s, 角速度 rad/s)
         self._pose_stamp = self.get_clock().now().to_msg()            # 位姿测量时间（_pos_cb 接收时刻）
+        #: 是否已收到过至少一帧有效 /zit6/state/pos。GPU/SIL 启动时 MCU/nav_sim
+        #: 可能比 basic_motion 晚就绪；若在首帧之前 START，会把原点钉在默认
+        #: (0,0,0)，之后所有 odom 坐标都变成 map 坐标（GPU 实测踩过）。
+        self._pose_received = False
+
+        # ── MVP 参数：timeout 默认值 / 上限（docs/agent/mvp_interfaces.md §2）──
+        # 以前硬编码 60 s、没有上限；现在把"客户端能传多大的 timeout"变成
+        # 可由 launch/参数服务器控制的事，钳制规则见 effective_timeout()。
+        self.declare_parameter('default_timeout_s', DEFAULT_TIMEOUT_S)
+        self.declare_parameter('max_timeout_s', MAX_TIMEOUT_S)
+        self.default_timeout_s = float(self.get_parameter('default_timeout_s').value)
+        self.max_timeout_s = float(self.get_parameter('max_timeout_s').value)
+
+        # ── MVP 安全状态：锁存急停 / 命令起始时刻（Result.elapsed_s、Feedback）──
+        self._estop_latched = False
+        self._action_start_time = None
 
         # ─────────────────────────────────────────────────────────
         # Layer 1: ZIT6 协议发布/订阅
@@ -268,6 +327,22 @@ class BasicMotionNode(Node):
         self._pose_pub_group = MutuallyExclusiveCallbackGroup()
         self.create_timer(1.0 / 30.0, self._publish_pose_info,
                           callback_group=self._pose_pub_group)
+
+        # ── MVP 安全：心跳 + 服务端收船（docs/agent/auv_agent_plan.md §9.2）──
+        # 第一道防线：10 Hz 心跳。hw_manager（实机）/mcu_sim（SIL 可选）订阅它，
+        # **超时即停发/失效**,让 MCU 自动 disarm。不能用 /zit6/cmd/setpoint 的
+        # 活跃度代替 —— basic_motion 只在命令时发 setpoint，悬停期间完全静默。
+        self.pub_heartbeat = self.create_publisher(
+            UInt32, '/basic_motion/heartbeat', 10)
+        self._heartbeat_seq = 0
+        self.create_timer(HEARTBEAT_PERIOD, self._heartbeat_cb)
+
+        # 第三道防线：把"停船"从"客户端 cancel"提升为服务端能力，任何上层
+        # 崩溃都能被兜底（Trigger 服务，幂等）。锁存 estop 期间新 goal 被 REJECT。
+        self.create_service(Trigger, '/basic_motion/hold', self._hold_srv_cb)
+        self.create_service(Trigger, '/basic_motion/estop', self._estop_srv_cb)
+        self.create_service(Trigger, '/basic_motion/clear_estop',
+                            self._clear_estop_srv_cb)
 
         self.get_logger().info('BasicMotion node started')
 
@@ -353,24 +428,141 @@ class BasicMotionNode(Node):
             f'退出时仍有命令在执行，{timeout:.1f}s 内未让位；仍继续收尾')
         return False
 
-    def emergency_stop(self):
+    def _zero_thrust(self, reason: str = '退出收尾'):
         """推力归零（``control_key=0x12`` 全 0）。
 
-        节点退出时调用（Ctrl+C / SIGTERM）。为什么是**推力归零**而不是
-        "原地保持"：进程马上要消失了，此刻发一条位置目标要靠 MCU 之后继续
-        闭环，而推力归零是一个明确的"停止驱动"状态；而且这也是唯一不依赖
-        任何后续输入的动作。
+        节点退出时调用（Ctrl+C / SIGTERM），也是锁存 estop 的物理动作。
+        为什么是**推力归零**而不是"原地保持"：进程马上要消失/已不可信，此刻
+        发一条位置目标要靠 MCU 之后继续闭环，而推力归零是一个明确的"停止驱动"
+        状态；而且这也是唯一不依赖任何后续输入的动作。
 
         注意语义：推力 0 = **漂航**（无主动控制，靠正浮力上浮），不是"原地不动"。
+        多打几遍：DDS 上偶发丢包不值得赌。
         """
         try:
             msg = self._encode_setpoint(CK_FORCE_BODY, 0, 0.0, 0.0, 0.0, 0.0)
             for _ in range(3):          # 多打两遍：DDS 上偶发丢包不值得赌
                 self.pub_setpoint.publish(msg)
                 time.sleep(0.02)
-            self.get_logger().warning('退出收尾: 已发推力归零 (control_key=0x12)')
-        except Exception as exc:        # 退出路径不能再抛
-            self.get_logger().error(f'退出收尾失败: {exc}')
+            self.get_logger().warning(
+                f'{reason}: 已发推力归零 (control_key=0x12)')
+        except Exception as exc:        # 退出/安全路径不能再抛
+            self.get_logger().error(f'{reason}失败: {exc}')
+
+    def emergency_stop(self):
+        """节点退出收尾：推力归零（Ctrl+C / SIGTERM 时由 ``main()`` 调用）。"""
+        self._zero_thrust('退出收尾')
+
+    # ── MVP 安全接口：心跳 / hold / estop / clear_estop ─────────────────────
+
+    def _heartbeat_cb(self):
+        """10 Hz 心跳：``std_msgs/UInt32`` 自增序号。
+
+        序号而不是常量，是为了让订阅端能区分"重复收到同一条缓存消息"与
+        "新心跳"（hw_manager 用接收时刻算 age，序号让现场排查更容易）。
+        """
+        self._heartbeat_seq += 1
+        msg = UInt32()
+        msg.data = int(self._heartbeat_seq)
+        self.pub_heartbeat.publish(msg)
+
+    def _bump_generation(self, reason: str) -> int:
+        """代号 +1：让正在执行的命令在下一次轮询让位（抢占/收船的统一手段）。"""
+        with self._goal_lock:
+            self._goal_generation += 1
+            generation = self._goal_generation
+        self.get_logger().info(f'generation → {generation} ({reason})')
+        return generation
+
+    def _wait_for_command_yield(self, reason: str) -> bool:
+        """等正在执行的命令让出 ``_exec_lock``（≤ :data:`SAFETY_LOCK_TIMEOUT`）。
+
+        Returns: True = 已确认命令收尾；False = 超时（调用方仍应继续安全动作）。
+        """
+        acquired = self._exec_lock.acquire(timeout=SAFETY_LOCK_TIMEOUT)
+        if acquired:
+            self._exec_lock.release()
+            self.get_logger().info(
+                f'{reason}: 当前命令已让位（≤{SAFETY_LOCK_TIMEOUT:.1f}s）')
+        else:
+            self.get_logger().warning(
+                f'{reason}: {SAFETY_LOCK_TIMEOUT:.1f}s 内命令未让位，仍继续收船')
+        return acquired
+
+    def _hold_srv_cb(self, _request, response):
+        """``/basic_motion/hold``：取消当前命令并原地保持（幂等）。
+
+        顺序：代号 +1（当前命令下一次轮询让位）→ 等 ``_exec_lock`` ≤2 s →
+        发「目标=当前位姿」setpoint。等锁是为了让 hold 落在让位命令自己的
+        收尾 hold **之后**，否则可能被它覆盖；等不到也照发（安全动作优先）。
+
+        锁存 estop 期间**不**发 hold：位置 setpoint 会重新接通位置环、抵消
+        推力归零。服务仍返回成功（幂等；系统已在更安全状态），message 说明。
+        """
+        self.get_logger().info('/basic_motion/hold: 收到停船请求')
+        if self._estop_latched:
+            # 锁存急停优先级更高：此刻发「目标=当前位姿」会重新接通位置环，
+            # 把刚才的推力归零抵消掉。服务本身仍然"成功"（幂等，系统已在
+            # 更安全的状态），但明确告诉调用方要先把 estop 解除。
+            self.get_logger().warning(
+                '/basic_motion/hold: 锁存急停期间忽略 hold（推力已是 0；'
+                '先 /basic_motion/clear_estop 再恢复运动）')
+            response.success = True
+            response.message = ('estop latched; hold ignored '
+                                '(thrust already zeroed)')
+            return response
+        self._bump_generation('hold service')
+        acquired = self._exec_lock.acquire(timeout=SAFETY_LOCK_TIMEOUT)
+        try:
+            self._hold_current_position()
+        finally:
+            if acquired:
+                self._exec_lock.release()
+        with self._state_lock:
+            p = Coordinate(x=self.pose.x, y=self.pose.y, z=self.pose.z,
+                           rz=self.pose.rz)
+        response.success = True
+        response.message = (f'holding at ({p.x:.2f}, {p.y:.2f}, '
+                            f'{p.z:.2f}, {p.rz:.1f})')
+        self.get_logger().info(f'/basic_motion/hold: {response.message}')
+        return response
+
+    def _estop_srv_cb(self, _request, response):
+        """``/basic_motion/estop``：锁存急停 + 推力归零（幂等）。
+
+        - 锁存期间 :meth:`_action_goal_cb` 返回 ``REJECT``（新运动被拒）；
+        - 代号 +1 让当前命令让位，等它收尾后再发 ``CK_FORCE_BODY`` 全 0，
+          保证"最后的 setpoint 是推力 0"而不被让位命令的位置 hold 覆盖；
+        - 不自动解除：必须显式调 ``/basic_motion/clear_estop``。
+        """
+        if self._estop_latched:
+            self.get_logger().info(
+                '/basic_motion/estop: 已处于锁存急停（幂等，重复置位）')
+        else:
+            self._estop_latched = True
+            self.get_logger().error(
+                '/basic_motion/estop: 锁存急停已置位，新 goal 将被 REJECT')
+        self._bump_generation('estop service')
+        self._wait_for_command_yield('estop service')
+        self._zero_thrust('锁存急停')
+        response.success = True
+        response.message = 'estop latched; thrust zeroed'
+        self.get_logger().warning(f'/basic_motion/estop: {response.message}')
+        return response
+
+    def _clear_estop_srv_cb(self, _request, response):
+        """``/basic_motion/clear_estop``：清锁存（幂等，未锁存时也返回成功）。"""
+        if self._estop_latched:
+            self._estop_latched = False
+            self.get_logger().info(
+                '/basic_motion/clear_estop: 锁存急停已清除，新 goal 可被接受')
+        else:
+            self.get_logger().info(
+                '/basic_motion/clear_estop: 未处于锁存急停（幂等，无操作）')
+        response.success = True
+        response.message = 'estop cleared'
+        return response
+
 
     def _status_cb(self, msg: ZitStatus):
         with self._state_lock:
@@ -413,6 +605,7 @@ class BasicMotionNode(Node):
                     rz=math.degrees(msg.data[3]),   # 弧度→度
                 )
             self._map_pose = map_pos   # 始终保存原始 map 坐标，供 start() 使用
+            self._pose_received = True
             if self._origin is not None:
                 self.pose = self._map_to_odom(map_pos)
             else:
@@ -457,6 +650,10 @@ class BasicMotionNode(Node):
             self.pose.y = 0.0
             self.pose.z = 0.0
             self.pose.rz = 0.0
+            # The old target belongs to the previous odom frame. Rebase it to
+            # the measured current pose so later partial-axis actions cannot
+            # reuse coordinates from a different origin.
+            self._target = Coordinate(x=0.0, y=0.0, z=0.0, rz=0.0)
         self.get_logger().info(
             f'odom origin set: map({self._origin.x:.2f}, '
             f'{self._origin.y:.2f}, {self._origin.z:.2f}), '
@@ -576,6 +773,11 @@ class BasicMotionNode(Node):
         setpoint write and relies on that lock for single-writer ordering, so it
         lands *before* the winning command's own target (the new command cannot
         take the lock until this one returns).
+
+        The only best-effort exception is the ``/basic_motion/hold`` service:
+        it *tries* the lock (≤2 s) and publishes anyway when the running command
+        somehow refuses to yield, because "stop the boat" outranks the
+        single-writer nicety.
         """
         with self._state_lock:
             p = Coordinate(x=self.pose.x, y=self.pose.y, z=self.pose.z,
@@ -593,12 +795,49 @@ class BasicMotionNode(Node):
         bounded command.  Both <= 0 falls back to :data:`DEFAULT_DURATION` --
         a speed command **must** be bounded, because the MCU keeps executing the
         last velocity target indefinitely.
+
+        Callers pass the **effective** (already clamped) timeout, so
+        ``max_timeout_s`` also bounds the velocity/force fallback hold time.
         """
         if duration > 0:
             return float(duration)
         if timeout > 0:
             return float(timeout)
         return float(DEFAULT_DURATION)
+
+    def effective_timeout(self, requested: float) -> float:
+        """单条命令的生效 timeout（节点参数版 :func:`effective_timeout`）。"""
+        return effective_timeout(requested, self.default_timeout_s,
+                                 self.max_timeout_s)
+
+    def _now_pose_list(self) -> list:
+        """结束瞬间的 odom ``[x, y, z, yaw]``；原点未知 ⇒ 空数组。
+
+        ``final_pose`` 的约定见 docs/agent/mvp_interfaces.md §2：odom 系。
+        没有 START 时 ``self.pose`` 是 map 坐标而不是 odom，宁可按"未知"给
+        空数组，也不要把一个错误的坐标系数值交给上层。
+        """
+        with self._state_lock:
+            if self._origin is None:
+                return []
+            p = self.pose
+            return [float(p.x), float(p.y), float(p.z), float(p.rz)]
+
+    def _make_result(self, code: int, success: bool, message: str,
+                     start_time: float = None) -> BasicMotion.Result:
+        """统一构造 Result：旧字段 + 结构化 ``code``/``elapsed_s``/``final_pose``。
+
+        所有返回路径都必须经过这里，否则漏填的 ``code`` 会默认成 ``OK=0``，
+        上层会把超时/拒绝误读成成功。
+        """
+        result = BasicMotion.Result()
+        result.success = bool(success)
+        result.message = str(message)
+        result.code = int(code)
+        result.elapsed_s = (0.0 if start_time is None
+                            else max(0.0, time.monotonic() - start_time))
+        result.final_pose = self._now_pose_list()
+        return result
 
     def _wait_duration(self, duration: float) -> bool:
         """限时保持：到时返回 True，被打断返回 False。
@@ -923,11 +1162,14 @@ class BasicMotionNode(Node):
 
     def bmovexyzrz(self, dx: float, dy: float, dz: float, drz: float,
                    timeout: float = 60.0) -> bool:
-        _, t, _ = self.get_state()
-        off = t.body_to_world(dx, dy)
+        # BMOVE is measured-pose relative, matching the action target and the
+        # skill safety predictor. A previous target can be stale after START
+        # or a partially completed action; accumulating from it is unsafe.
+        p, _, _ = self.get_state()
+        off = p.body_to_world(dx, dy)
         return self._step_move_world(
-            t.x + off.x, t.y + off.y, t.z + dz,
-            t.rz + drz, timeout)
+            p.x + off.x, p.y + off.y, p.z + dz,
+            p.rz + drz, timeout)
 
     def bmovexyz(self, dx: float, dy: float, dz: float,
                  timeout: float = 60.0) -> bool:
@@ -974,21 +1216,27 @@ class BasicMotionNode(Node):
 
     def _travel_world(self, x_w: float, y_w: float, z: float = 0.0, rz: float = 0.0,
                       timeout: float = 60.0) -> bool:
-        """直线移动基础函数：先转向目标方向，再沿 body-X 步进前进。"""
-        _, t, _ = self.get_state()
+        """直线移动基础函数：先转向目标方向，再沿 body-X 步进前进。
+
+        IMPORTANT: the heading must be computed from the CURRENT POSE, not from
+        the previous commanded target.  Using the target made a pure vertical
+        BTRAVEL (dx=dy=0, dz!=0) see a stale horizontal error and rotate 180°
+        before diving; that was observed as an "unexplained large turn".
+        """
+        p, _, _ = self.get_state()
         target_x = x_w
         target_y = y_w
         target_z = z
-        dx_w = target_x - t.x
-        dy_w = target_y - t.y
+        dx_w = target_x - p.x
+        dy_w = target_y - p.y
 
         dist_xy = math.sqrt(dx_w**2 + dy_w**2)
         if dist_xy > 0.01:
             target_yaw = math.degrees(math.atan2(dy_w, dx_w))
             self.get_logger().info(
                 f'直线移动 第一阶段(转向): 目标朝向{target_yaw:.1f}°, '
-                f'当前朝向{t.rz:.1f}°')
-            self._step_move_world(t.x, t.y, t.z, target_yaw,
+                f'当前朝向{p.rz:.1f}°')
+            self._step_move_world(p.x, p.y, p.z, target_yaw,
                                   timeout=timeout)
             self.get_logger().info(
                 f'直线移动 第二阶段(前进): 目标=({target_x:.2f}, {target_y:.2f}), '
@@ -1011,6 +1259,12 @@ class BasicMotionNode(Node):
     # ═════════════════════════════════════════════════════════════════════════
 
     def _action_goal_cb(self, goal_request):
+        # 锁存急停期间拒绝一切新运动 goal（第三道防线，见 /basic_motion/estop）。
+        if self._estop_latched:
+            self.get_logger().error(
+                'Action goal REJECTED: estop latched; call '
+                '/basic_motion/clear_estop before sending motion goals')
+            return GoalResponse.REJECT
         # 代号 +1 => 正在执行的命令会在下一次 poll 看到并让位。这里**不**拒绝
         # 新 goal：需求是"新命令赢"（边走边看，看到目标就换命令），拒绝会让旧命令
         # 继续跑完。
@@ -1021,7 +1275,8 @@ class BasicMotionNode(Node):
             f'Action goal received (gen {generation}): '
             f'cmd_type={goal_request.cmd_type}, '
             f'axes="{goal_request.axes}", target={list(goal_request.target)}, '
-            f'timeout={goal_request.timeout:.1f}s')
+            f'timeout={goal_request.timeout:.1f}s, '
+            f'hold_on_timeout={goal_request.hold_on_timeout}')
         return GoalResponse.ACCEPT
 
     def _action_cancel_cb(self, _goal_handle):
@@ -1037,7 +1292,12 @@ class BasicMotionNode(Node):
         跑完 —— 这是"抢占"，不是"排队"。
 
         等待期间若又来了更新的 goal，本命令**直接让位**（不执行），保证最新命令赢。
+
+        ``started`` 是 ``elapsed_s`` 的起点（"从 execute 开始"）。它是**局部变量**：
+        等待锁的命令不能覆盖正在执行命令的起始时刻，所以共享的
+        ``_action_start_time`` 只在真正执行时（拿到锁后）才写。
         """
+        started = time.monotonic()
         with self._goal_lock:
             my_gen = self._goal_generation
 
@@ -1047,6 +1307,7 @@ class BasicMotionNode(Node):
                 if not superseded_while_waiting:
                     self._my_generation = my_gen
                     self._action_goal_handle = goal_handle
+                    self._action_start_time = started
 
             if superseded_while_waiting:
                 # 等锁期间被更新：本命令一次都没执行过，不需要收尾（上一条命令
@@ -1056,13 +1317,11 @@ class BasicMotionNode(Node):
                     f'(gen {my_gen} -> {self._goal_generation}); yielding without '
                     f'executing')
                 goal_handle.abort()
-                result = BasicMotion.Result()
-                result.success = False
-                result.message = "superseded"
-                return result
+                return self._make_result(
+                    BasicMotion.Result.SUPERSEDED, False, "superseded", started)
 
             try:
-                return self._execute_command(goal_handle)
+                return self._execute_command(goal_handle, started)
             finally:
                 # 退出前把共享状态清干净；持锁期间不会有别的命令读到这里
                 with self._goal_lock:
@@ -1070,44 +1329,77 @@ class BasicMotionNode(Node):
                     self._action_goal_handle = None
                     self._action_target = None
                     self._action_continuous = False
+                    self._action_start_time = None
 
-    def _execute_command(self, goal_handle):
-        """执行一条命令（已持有 :attr:`_exec_lock`）。"""
+    def _execute_command(self, goal_handle, start_time: float = None):
+        """执行一条命令（已持有 :attr:`_exec_lock`）。
+
+        ``start_time`` 只用于 ``Result.elapsed_s``；缺省按"现在"算。
+        """
         req = goal_handle.request
+        if start_time is None:
+            start_time = time.monotonic()
 
-        # START: 初始化 odom 原点，不需要任何前置校验
+        # 锁存急停期间，即使 goal 是在 latch 之前被 accept 的（executor 竞态），
+        # 也绝不执行。Result 用 REJECTED，message 说明怎么解除。
+        if self._estop_latched:
+            self.get_logger().error(
+                'Action rejected: estop latched (clear_estop first)')
+            goal_handle.abort()
+            return self._make_result(
+                BasicMotion.Result.REJECTED, False,
+                "estop latched, call /basic_motion/clear_estop first", start_time)
+
+        # START: 初始化 odom 原点。唯一的硬前置是**必须已经收到过一帧位姿**：
+        # 没有它 start() 只能把原点钉在默认 (0,0,0)，之后 odom 就等于 map，
+        # Agent 的目标/安全校验全部错位（GPU 有头模式启动比 nav_sim 慢时实测）。
         if req.cmd_type == BasicMotion.Goal.START:
+            if not self._pose_received:
+                self.get_logger().error(
+                    'Action START rejected: no /zit6/state/pos received yet; '
+                    'refusing to set the odom origin from an unknown pose')
+                goal_handle.abort()
+                return self._make_result(
+                    BasicMotion.Result.NOT_READY, False,
+                    "not_ready: no pose received yet, cannot set odom origin",
+                    start_time)
             self.get_logger().info('Action START: initializing odom origin')
             self.start()
-            result = BasicMotion.Result()
-            result.success = True
-            result.message = "odom origin set"
             goal_handle.succeed()
             self.get_logger().info('Action START: done')
-            return result
+            return self._make_result(
+                BasicMotion.Result.OK, True, "odom origin set", start_time)
 
         # ── 参数校验 ──────────────────────────────────────────
         if len(req.target) < 4:
             self.get_logger().error(
                 f'Action rejected: target needs 4 values [x,y,z,yaw], '
                 f'got {len(req.target)}')
-            result = BasicMotion.Result()
-            result.success = False
-            result.message = f"target needs 4 values [x, y, z, yaw], got {len(req.target)}"
             goal_handle.abort()
-            return result
+            return self._make_result(
+                BasicMotion.Result.INVALID, False,
+                f"target needs 4 values [x, y, z, yaw], got {len(req.target)}",
+                start_time)
 
         if self._origin is None:
             self.get_logger().error(
                 'Action rejected: odom origin not set, send START first')
-            result = BasicMotion.Result()
-            result.success = False
-            result.message = "odom origin not set, call start() first"
             goal_handle.abort()
-            return result
+            return self._make_result(
+                BasicMotion.Result.NOT_READY, False,
+                "odom origin not set, call start() first", start_time)
 
         x, y, z, yaw = req.target
-        timeout = req.timeout if req.timeout > 0 else 60.0
+        timeout = self.effective_timeout(req.timeout)
+        if req.timeout <= 0:
+            self.get_logger().info(
+                f'timeout: 请求={req.timeout:.1f}s (≤0) → 默认 '
+                f'{self.default_timeout_s:.1f}s → 生效 {timeout:.1f}s')
+        elif abs(timeout - req.timeout) > 1e-6:
+            self.get_logger().warning(
+                f'timeout: 请求={req.timeout:.1f}s 超范围 → 钳制到 '
+                f'{timeout:.1f}s (允许区间 [{MIN_TIMEOUT_S:.1f}, '
+                f'{self.max_timeout_s:.1f}]s)')
         p, t, _ = self.get_state()
 
         # 速度/推力类：到期需要"收尾为原地保持"，否则 MCU 会一直执行最后一条
@@ -1180,7 +1472,7 @@ class BasicMotionNode(Node):
                     self._velocity_target['z'], self._velocity_target['rz'])
             vx, vy, vz, vyaw_rate = fuse_target_axes(req.axes, (x, y, z, yaw), prev)
             self._velocity_target = {'x': vx, 'y': vy, 'z': vz, 'rz': vyaw_rate}
-            duration = self.effective_duration(req.duration, req.timeout)
+            duration = self.effective_duration(req.duration, timeout)
             self.get_logger().info(
                 f'动作 {type_name}（{"世界系" if world else "机体系"}）: '
                 f'v=({vx:.3f}, {vy:.3f}, {vz:.3f}) m/s, vyaw={vyaw_rate:.1f}°/s, '
@@ -1201,7 +1493,7 @@ class BasicMotionNode(Node):
                     self._force_target['z'], self._force_target['rz'])
             fx, fy, fz, mz = fuse_target_axes(req.axes, (x, y, z, yaw), prev)
             self._force_target = {'x': fx, 'y': fy, 'z': fz, 'rz': mz}
-            duration = self.effective_duration(req.duration, req.timeout)
+            duration = self.effective_duration(req.duration, timeout)
             self.get_logger().info(
                 f'动作 {type_name}（{"世界系" if world else "机体系"}）: '
                 f'F=({fx:.1f}, {fy:.1f}, {fz:.1f}), Mz={mz:.1f}, '
@@ -1222,32 +1514,31 @@ class BasicMotionNode(Node):
                 f'{p_now.rz:.1f}°) 锁住')
         else:
             self.get_logger().error(f'Action rejected: unknown cmd_type={req.cmd_type}')
-            result = BasicMotion.Result()
-            result.success = False
-            result.message = f"unknown cmd_type: {req.cmd_type}"
             goal_handle.abort()
-            return result
+            return self._make_result(
+                BasicMotion.Result.INVALID, False,
+                f"unknown cmd_type: {req.cmd_type}", start_time)
 
-        result = BasicMotion.Result()
-        result.success = success
         if success:
             if hold_on_success:
                 # 速度/推力**正常到期**也要收尾：MCU 不会自己忘掉最后一条速度目标，
                 # 不收尾就等于"命令结束了但船还在走"。
                 self._hold_current_position()
-                result.message = "duration elapsed"
                 self.get_logger().info(
                     f'Action {type_name}: DONE (到时收尾为原地保持)')
-            else:
-                result.message = ""
-                self.get_logger().info(
-                    f'Action {type_name}: SUCCESS, '
-                    f'final_target=({self._action_target["x"]:.2f}, '
-                    f'{self._action_target["y"]:.2f}, '
-                    f'{self._action_target["z"]:.2f}, '
-                    f'{self._action_target["yaw"]:.1f})')
+                goal_handle.succeed()
+                return self._make_result(
+                    BasicMotion.Result.OK, True, "duration elapsed", start_time)
+            self.get_logger().info(
+                f'Action {type_name}: SUCCESS, '
+                f'final_target=({self._action_target["x"]:.2f}, '
+                f'{self._action_target["y"]:.2f}, '
+                f'{self._action_target["z"]:.2f}, '
+                f'{self._action_target["yaw"]:.1f})')
             goal_handle.succeed()
-        elif self._is_interrupted():
+            return self._make_result(BasicMotion.Result.OK, True, "", start_time)
+
+        if self._is_interrupted():
             # 被打断 —— 显式 cancel 或 被新 goal 抢占。需求："动作被打断的时候
             # 就应该用 position"：把目标设成当前位姿，主动刹住并在原地保持，
             # 而不是让 MCU 继续执行上一条（速度/推力命令下这尤其重要）。
@@ -1256,22 +1547,31 @@ class BasicMotionNode(Node):
             # 的目标下发（新命令拿不到锁），顺序是对的。
             self._hold_current_position()
             if goal_handle.is_cancel_requested:
-                result.message = "cancelled"
-                self.get_logger().info(f'Action {type_name}: CANCELLED (已收尾为原地保持)')
-                goal_handle.canceled()
-            else:
-                result.message = "superseded"
                 self.get_logger().info(
-                    f'Action {type_name}: SUPERSEDED by a newer goal '
-                    f'(已收尾为原地保持)')
-                goal_handle.abort()
-        else:
-            # 超时不是"被打断"：不主动 hold，沿用既有语义（MCU 会继续走向原目标，
-            # 位置模式下达标前一直有效）。改这一点会动到 task_runner 的既有超时行为。
-            result.message = "motion timeout"
-            self.get_logger().error(f'Action {type_name}: TIMEOUT')
+                    f'Action {type_name}: CANCELLED (已收尾为原地保持)')
+                goal_handle.canceled()
+                return self._make_result(
+                    BasicMotion.Result.CANCELLED, False, "cancelled", start_time)
+            self.get_logger().info(
+                f'Action {type_name}: SUPERSEDED by a newer goal '
+                f'(已收尾为原地保持)')
             goal_handle.abort()
-        return result
+            return self._make_result(
+                BasicMotion.Result.SUPERSEDED, False, "superseded", start_time)
+
+        # 超时。**默认（hold_on_timeout=false）不是"被打断"**：不主动 hold，
+        # 沿用既有语义（MCU 会继续走向原目标）。改默认值会动到 task_runner 的
+        # 既有超时行为，所以"超时即停"只能由客户端显式要求。
+        if req.hold_on_timeout:
+            self._hold_current_position()
+            self.get_logger().warning(
+                f'Action {type_name}: TIMEOUT '
+                f'(hold_on_timeout=true → 已收尾为原地保持)')
+        else:
+            self.get_logger().error(f'Action {type_name}: TIMEOUT')
+        goal_handle.abort()
+        return self._make_result(
+            BasicMotion.Result.TIMEOUT, False, "motion timeout", start_time)
 
     def _action_feedback_cb(self):
         # 一次持锁读这几个字段：`_execute_command` 退出时会一起清空，分开读可能拿到
@@ -1281,9 +1581,13 @@ class BasicMotionNode(Node):
             t = self._action_target
             continuous = self._action_continuous
             vt = dict(self._velocity_target)
+            started = self._action_start_time
         if gh is None:
             return
         feedback = BasicMotion.Feedback()
+        # elapsed_s：与 Result.elapsed_s 同一起点（execute 开始）。
+        feedback.elapsed_s = (0.0 if started is None
+                              else max(0.0, time.monotonic() - started))
         with self._state_lock:
             if t is not None:
                 dx = t['x'] - self.pose.x
@@ -1297,13 +1601,25 @@ class BasicMotionNode(Node):
                 feedback.distance_remaining = 0.0
             # 机体实测速度：linear 是 m/s，`vel_body['rz']` 是 **rad/s**，
             # 转成 **度/秒** 以与 target 的约定一致（见 action 文件里的单位说明）。
+            vx = float(self.vel_body.get('x', 0.0))
+            vy = float(self.vel_body.get('y', 0.0))
+            vz = float(self.vel_body.get('z', 0.0))
             feedback.velocity_current = [
-                float(self.vel_body.get('x', 0.0)),
-                float(self.vel_body.get('y', 0.0)),
-                float(self.vel_body.get('z', 0.0)),
+                vx, vy, vz,
                 math.degrees(float(self.vel_body.get('rz', 0.0))),
             ]
             feedback.control_level = int(getattr(self.status, 'control_level', 0))
+        # eta_s：剩余距离 / 实测合速度（机体线速度模长）；速度太小给 -1。
+        # 速度/推力命令没有位置目标 ⇒ ETA 未知，同样 -1（"未知"不是"马上到"）。
+        if t is not None:
+            speed = math.sqrt(vx ** 2 + vy ** 2 + vz ** 2)
+            feedback.eta_s = float(
+                estimate_eta_s(feedback.distance_remaining, speed))
+            feedback.target_active = [float(t['x']), float(t['y']),
+                                      float(t['z']), float(t['yaw'])]
+        else:
+            feedback.eta_s = -1.0
+            feedback.target_active = []
         # 速度目标只在速度命令下有意义；其它命令报全 0（不是"沿用"）。
         feedback.velocity_target = [
             float(vt['x']), float(vt['y']), float(vt['z']), float(vt['rz']),
@@ -1312,7 +1628,15 @@ class BasicMotionNode(Node):
 
 
     def _publish_pose_info(self):
-        """Publish origin, robot pose, and target pose at 30Hz."""
+        """Publish origin, robot pose, and target pose at 30Hz.
+
+        Before the first ``/zit6/state/pos`` arrives the internal pose is a
+        default zero coordinate: publishing it would make upstream nodes treat
+        it as a valid measurement (the agent then calls START and pins the odom
+        origin to (0,0,0)).  Stay silent until a real pose exists.
+        """
+        if not getattr(self, '_pose_received', False):
+            return
         msg = PoseInfo()
         msg.stamp = self._pose_stamp
         with self._state_lock:

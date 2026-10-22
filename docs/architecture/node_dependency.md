@@ -22,13 +22,16 @@
    uv_perception ──▶ uv_msgs           │        （uv_bringup 不引用任何仿真包：I6）
                                        ▼
    uv_sim_bringup ──▶ uv_bringup, uv_sim, uv_control, uv_hm, uv_nav, uv_perception,
-   （仿真预设）        uv_task, stonefish_ros2
+   （仿真预设）        uv_task, uv_agent, stonefish_ros2
    uv_sim ──▶ stonefish_ros2, zit6_interfaces, uv_msgs
    stonefish_ros2 ──▶（tf2, pcl, image_transport, …）
 
    uv_mapping ──▶（rclpy, sensor_msgs, std_msgs, rosbag2_py, rosidl_runtime_py,
                    ament_index_python, numpy, scipy, yaml, matplotlib）
                   **不依赖任何工作区包**（也不被任何预设 include：见 §3）
+
+   uv_agent ──▶ uv_msgs, zit6_interfaces（+ rclpy/std_msgs/std_srvs/sensor_msgs）
+                （可选第 7 层，预设 enable_llm_agent:=false 默认不启动）
 ```
 
 | 包 | 声明的依赖（package.xml，已剔除 ament/rosidl/test） | 工作区 |
@@ -40,10 +43,11 @@
 | `uv_nav` | `rclpy`, `std_msgs`, `uv_msgs` | workspace_auv |
 | `uv_perception` | `rclpy`, `std_msgs`, `sensor_msgs`, `uv_msgs`, `cv_bridge` | workspace_auv |
 | `uv_task` | `rclpy`, `std_msgs`, `uv_msgs`, `zit6_interfaces` | workspace_auv |
+| `uv_agent` | `rclpy`, `std_msgs`, `std_srvs`, `sensor_msgs`, `uv_msgs`, `zit6_interfaces`, `python3-requests`, `python3-yaml`, `python3-opencv`, `python3-numpy`, `cv_bridge` | workspace_auv |
 | `uv_mapping` | `rclpy`, `ament_index_python`, `rosidl_runtime_py`, `sensor_msgs`, `sensor_msgs_py`, `std_msgs`, `rosbag2_py`, `python3-numpy`, `python3-scipy`, `python3-yaml`, `python3-matplotlib` | workspace_auv |
-| `uv_bringup` | `uv_hm`, `uv_control`, `uv_perception`, `uv_nav`, `uv_task`, `ros2launch` | workspace_auv |
+| `uv_bringup` | `uv_hm`, `uv_control`, `uv_perception`, `uv_nav`, `uv_task`, `uv_agent`, `ros2launch` | workspace_auv |
 | `uv_sim` | `rclpy`, `sensor_msgs`, `nav_msgs`, `std_msgs`, `cv_bridge`, `stonefish_ros2`, `zit6_interfaces`, `uv_msgs`, `python3-numpy`, `python3-yaml` | workspace_sim |
-| `uv_sim_bringup` | `uv_bringup`, `uv_control`, `uv_hm`, `uv_nav`, `uv_perception`, `uv_task`, `uv_sim`, `stonefish_ros2`, `ros2launch` | workspace_sim |
+| `uv_sim_bringup` | `uv_bringup`, `uv_control`, `uv_hm`, `uv_nav`, `uv_perception`, `uv_task`, `uv_agent`, `uv_sim`, `stonefish_ros2`, `ros2launch` | workspace_sim |
 | `stonefish_ros2` | `rclcpp`, `std_srvs`, `geometry_msgs`, `nav_msgs`, `visualization_msgs`, `sensor_msgs`, `pcl`, `pcl_conversions`, `image_transport`, `tf2`, `tf2_ros`, `ros2launch` | workspace_sim |
 
 **构建顺序由 colcon 按依赖自动推导**：`uv_msgs`/`zit6_interfaces`（ament_cmake）先构建，
@@ -57,8 +61,9 @@
 | D2 | `uv_perception` 代码 import `cv2`、`numpy`、`ultralytics`，`package.xml` 只声明了 `cv_bridge` | 缺 `python3-opencv`/`python3-numpy`/`ultralytics`；`rosdep install` 装不全 | **已知**（补 `<exec_depend>` 即可） |
 | D3 | ~~`uv_sim` 代码 import `yaml`、`cv2`（经 `cv_bridge` 间接）、`numpy`，`package.xml` 均未声明~~ | — | ✅ **T5 已修**：`uv_sim/package.xml` 补了 `python3-numpy`、`python3-yaml`、`uv_msgs`；`import cv2` 本身是多余的（拼接只用 `cv_bridge` + `numpy.hstack`），已随单体删除。**此行已无「已知」标记**：若缺口复发，校验会直接失败 |
 | D4 | `uv_task` 代码 import `numpy`、`cv2`，未声明 | 同 D2 | **已知**（补 `<exec_depend>`） |
+| D5 | `uv_agent` 代码 import `cv2`（`camera.py` 的 MJPEG 解码/缩放）；manifest 已声明 rosdep 键 `python3-opencv`，但校验器按模块名 `cv2` 比对 | 仅影响校验器识别，不影响实际运行（本机 opencv 已装） | **已知**（`python3-opencv` 已声明；校验器若支持 rosdep 映射即可删） |
 
-> D2–D4 是**登记**，不是本轮修复项：随各包 `package.xml` 的 `<exec_depend>` 补齐即可。
+> D2–D5 是**登记**，不是本轮修复项：随各包 `package.xml` 的 `<exec_depend>` 补齐即可。
 > `check_docs_contract.py --check` 会把这些报成"未声明的依赖"，**只有带「已知」标记的行才豁免**
 > （见 §5 的豁免机制），所以 D1 修掉之后就没有豁免行了。
 
@@ -82,6 +87,9 @@
 | — | `laser_sim` | Stonefish 的 `/auv/laser_scan` | 无输入也能起；收到扫描就发一帧 `/sim/sensor/laser_points`（未命中的射线直接丢弃） |
 | — | `laser_map`（`uv_mapping`，**不在任何预设里**，用手起） | `/sim/sensor/laser_points` + `/zit6/state/pos` | 无位姿时仍计数并告警；`live` 模式要求位姿与条纹时间戳之差 ≤ `max_pose_gap`（超了就不放进地图）。默认 `monitor` 只打印记录期 QA，不发布任何话题 |
 | — | `hw_manager` ⏸ | 真实 MCU（`/zit6/state/zithbt`） | SIL 不启动（`sim_bringup` 不含它）；HIL/REAL 经 `uv_hm/hm_launch.py` 启动，心跳超时进 `DEGRADED` |
+| — | `agent`（`uv_agent`，仅 `enable_llm_agent:=true`） | `/basic_motion/pose_info` + `/skill/execute` server | 启动即等"位姿新鲜 + `skill_server` 就绪"（`startup_timeout_s`，默认 30 s，超时 mission 记 `startup timeout`）；`auto_start:=true` 且 `mission` 非空才开决策循环。**不直接控船**：动作只经 `/skill/execute` |
+| — | `skill_server`（`uv_agent`，仅 `enable_llm_agent:=true`） | `basic_motion` action server + `/basic_motion/pose_info` | 运动技能要求三者同时成立：`actuation_enabled` 为真、odom 原点已设（`start` 技能成功后才 `origin_valid=True`）、位姿年龄 ≤ `pose_max_age_s`；否则 `rejected`/`not_ready` |
+| — | `agent_supervisor`（`uv_agent`，仅 `enable_llm_agent:=true`） | `/agent/heartbeat` + `/basic_motion/{hold,estop,clear_estop}` + `/task/stop` | 从没见过 agent 心跳时不动；`/agent/heartbeat` 老化 > `heartbeat_timeout_s` 才触发一次 FAILSAFE（hold → estop → task stop），然后锁存到 `/agent/resume` |
 
 **`basic_motion` 是单点**：它是唯一动作入口，也是唯一的 `PoseInfo` 发布者。
 它没起来 ⇒ `position`/`navigator`/`task_runner` 全部拿不到位姿。
@@ -105,7 +113,10 @@
 | `vision` | 无检测 ⇒ `position` 无输入 ⇒ 无 `/perception/objects` | 控制闭环、导航（无目标时） |
 | `position` | 无 `/perception/objects` ⇒ `navigator`/`task_runner` 的物体相关任务失能 | 控制闭环、巡线（`line_follower` 直接订阅检测） |
 | `navigator` | 无 `/nav/path`；`task_runner` 的 `navigate` 任务失败 | 其余动作 |
-| `task_runner` | 无 `/task/status`；竞争任务不执行 | 手动发动作 |
+| `task_runner` | 无 `/task/status`；竞争任务不执行；`/task/execute` 无服务端 | 手动发动作 |
+| `agent`（可选栈） | 无 `/agent/heartbeat` ⇒ `agent_supervisor` 在 `heartbeat_timeout_s` 后 FAILSAFE（hold/estop/task stop，**船会停**）；mission 不推进 | 手动动作、感知、导航全部不受影响（agent 不在控制回路里） |
+| `skill_server`（可选栈） | `/skill/execute` 无服务端 ⇒ agent 的每个运动技能超时失败（agent 连续 2 次失败会调 `hold`，3 次停止 mission）；**手动** `basic_motion` 不受影响 | 手动动作、感知、导航 |
+| `agent_supervisor`（可选栈） | 失去第二道防线（`hw_manager`→MCU 的第一道仍在）；agent 心跳照发 | 全部（它只订阅/调用别人） |
 
 ## 5. 校验机制与豁免
 

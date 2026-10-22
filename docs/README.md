@@ -40,7 +40,7 @@
 
 | 文档 | 内容 |
 |---|---|
-| `architecture/system_architecture.md` | 分层、9 个可执行节点、SIL 数据流、两条入口 |
+| `architecture/system_architecture.md` | 分层、18 个可执行节点、SIL 数据流、Agent 支路、各一个入口 |
 | `architecture/sim_real_boundary.md` | SIL/HIL/REAL 边界、话题所有权矩阵、当前范围界定 |
 | `architecture/node_dependency.md` | 包依赖图、**依赖缺口登记**、启动顺序与就绪判据、失效影响面 |
 | `hil_architecture.md` | ⏸ HIL 设计与 micro-ROS 链路（暂不参与验收） |
@@ -54,6 +54,51 @@
 |---|---|
 | `roadmap.md` | 主计划 T1–T7、基线缺陷 B1–B18、验收总表 |
 | `../devlog/` | 开发日志（按日期） |
+
+### Agent（相机-视觉大模型，2026-10-20 起）
+
+计划书、评审材料与四份只读调研（证据附录）。**MVP 已落地（2026-10-20）**：
+`uv_agent` 包（`agent`/`skill_server`/`agent_supervisor`）、`uv_msgs/action/ExecuteSkill`、
+`BasicMotion` 新字段、心跳与三层安全链，SIL 验收；两个系统预设用 `enable_llm_agent`
+（默认 `false`）门控，**真机部署部分仍标 ⏸**。接口冻结单是 `agent/mvp_interfaces.md`，
+接口/参数/依赖分别登记在 `interfaces/`、`node_parameters.md`、`architecture/node_dependency.md`。
+
+| 文档 | 内容 |
+|---|---|
+| `agent/auv_agent_plan.md` | **计划书 V1**：需求/边界、现状基线、架构与设计决策、技能层、图像接入、自生成宏、安全、真机部署、接口改动、里程碑 M0–M6、测试与风险 |
+| `agent/review_brief.md` | **外部审查书**：自包含的现状 + 计划 + 假设/待决问题，供 Gemini 等外部评审使用（§7 为评审问题清单） |
+| `agent/review_response.md` | **对 Gemini 4 评审的回应**（2026-10-20）：逐条采纳/部分采纳/不采纳、5 处机制纠正、修订后的 v1 计划与 top-5 优先级 |
+| `agent/review_response_round2.md` | **第二轮只读审查回应**（2026-10-20）：10 条控制边界缺口的逐条判断（8 条接受、3 条按最小正确范围修正）、落地位置、E2E/测试证据与剩余风险 |
+| `agent/sauvc_2026_mission_prompt.md` | **SAUVC 2026 自主任务提示词迭代记录**：规则依据、去航点/去精确坐标版本、真实 Qwen3.5-9B 在 GPU 有头模式下的试跑结果与失败模式 |
+| `agent/blue_drum_cycle.md` | 蓝桶往返任务、旧训练外观恢复、独立推理过门复核及验证证据 |
+| `agent/gate_detection_recovery.md` | 门柱识别退化、独立图像证据与对齐恢复 |
+| `agent/dashboard.md` | **Agent 可视化面板**：场景俯视图（AUV/门/flare/鼓/target mat）、Agent 提示词、最新输出、工具调用时间线；启动命令与截图 |
+| `agent/prompt_review_2026_10_21.md` | **Agent 架构与提示词第一轮修订**：日志根因、START/map/odom/body 修正、历史记录与 map 坐标契约 |
+| `agent/sauvc_stage_constraints.md` | **SAUVC 阶段约束与赛前先验**：mission_guard 阶段表、survey 误差、执行契约、受约束启动 |
+| `agent/english_prompt_iterations.md` | **英文提示词与实跑迭代**：完整英文 prompt、逐次修复、两种布局的成功 episode 与独立轨迹审计 |
+| `agent/two_layout_gate_validation.md` | **两种布局过门验证**：原布局 + 换位布局的 episode、独立审计与证据路径 |
+| `agent/mvp_interfaces.md` | **MVP 实现接口冻结单**：ExecuteSkill/BasicMotion 字段、`/task/execute`、心跳/安全链、uv_agent 模块与并行分工（实现期文档） |
+| `agent/mvp_status.md` | **MVP 实现状态（2026-10-20）**：交付清单、6 条 E2E 证据（mock / run_task / 在线 HTTP / supervisor / 安全上限拒绝 / START 幂等）、运行方式、真实 key/相机缺口与下一步 |
+| `agent/research/perception.md` | 感知侧事实：图像两条路径（实机只有 MJPEG）、YOLO 类别表冲突、`/perception/objects`、`_align_to_class` 精确语义、标定与风险 |
+| `agent/research/skills.md` | 技能层事实：BasicMotion 11 命令、task_runner 44 任务参数、服务时序、安全状态机、Observation、缺口与 Skill API 建议 |
+| `agent/research/sim_test.md` | 仿真/测试：入口与参数、场景清单、离线回放评测、GUI/视频流、新包接入规则、测试体系、L0–L4 验证工作流 |
+| `agent/research/deployment.md` | 真机部署：AGX Orin/JetPack、内存/延迟估算、推理框架选型、Qwen 模型候选、云端 API、双后端抽象、部署风险 |
+
+### 视觉定位审计（2026-10-21）
+
+一次仿真 run（`sauvc_2026_finals_flare_center.scn`）暴露 `/perception/objects` 误差 7–24 m、
+鬼影贴车、实例数上百。根因是 `position.py` 前视 `optical_to_body` 多转 180°（场景/引擎/录像
+三方对拍）+ 退化的 3D 最小二乘回退绕过视差门限；已修并加"从场景现算对拍"的回归测试。
+
+| 文档 | 内容 |
+|---|---|
+| `agent/vision_audit/README.md` | **总报告**：根因链、真实数据对照（外参改对后三角化 0.03–0.18 m）、修复清单、验证与后续建议 |
+| `agent/vision_audit/cam_convention.md` | 相机光学系：Stonefish 引擎 → `.scn` rpy → `position.py` 矩阵 → 193 个实拍 bbox 的四假设检验 |
+| `agent/vision_audit/pixel_pipeline.md` | 像素空间/分辨率/letterbox/类别 id 审计、down 相机与 `camera_ok`、bbox 中心的高度偏差 |
+| `agent/vision_audit/estimator_bugs.md` | 估计器 D0–D8 缺陷、数值复现、最小补丁与 A/B 实测（旧 30 实例/20.9% 鬼影 → 新 1 实例/0 鬼影） |
+
+> 运行数据（调试日志、报告、记忆）默认落在仓库根 `youlong/`（不在 `docs/` 下，独立 `.gitignore`），
+> 目录约定与文件格式见 `youlong/README.md`；计划书 §11.3 有与代码的对应关系。
 
 ### 包级文档（不在本目录，链接见下）
 

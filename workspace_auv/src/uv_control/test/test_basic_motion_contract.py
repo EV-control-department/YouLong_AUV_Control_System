@@ -25,10 +25,13 @@ import importlib.util
 import math
 import re
 import threading
+import time
 from pathlib import Path
 
 import pytest
 import rclpy
+
+from std_msgs.msg import Float32MultiArray
 
 from uv_msgs.action import BasicMotion
 
@@ -160,6 +163,7 @@ class _FakeGoalHandle:
         self.aborted = False
         self.canceled_flag = False
         self.feedbacks: list = []
+        self.result = None          # execute_callback 的返回值（新字段测试用）
 
     def succeed(self) -> None:
         self.succeeded = True
@@ -298,7 +302,7 @@ def test_interrupted_command_settles_on_a_position_hold(ros_context) -> None:
 
         handle = _FakeGoalHandle(_set_goal((10.0, 0.0, 0.0, 0.0), timeout=8.0))
         worker = threading.Thread(
-            target=lambda: node._action_execute_cb(handle), daemon=True)
+            target=lambda: _run_execute(node, handle), daemon=True)
         worker.start()
         # 等命令真的发出第一条目标
         assert _wait_until(lambda: len(node.pub_setpoint.messages) >= 1), (
@@ -327,6 +331,10 @@ def test_interrupted_command_settles_on_a_position_hold(ros_context) -> None:
         assert node._target.rz == pytest.approx(42.0, abs=1e-6)
 
         assert handle.aborted is True, "a superseded goal must abort, not succeed"
+        assert handle.result is not None, "execute_callback 没有返回 Result"
+        assert handle.result.code == BasicMotion.Result.SUPERSEDED, (
+            "被抢占的 Result.code 必须是 SUPERSEDED")
+        assert handle.result.message == "superseded"
         assert first is not hold
     finally:
         node.destroy_node()
@@ -343,7 +351,7 @@ def test_cancel_also_settles_on_a_hold(ros_context) -> None:
 
         handle = _FakeGoalHandle(_set_goal((10.0, 0.0, 0.0, 0.0), timeout=8.0))
         worker = threading.Thread(
-            target=lambda: node._action_execute_cb(handle), daemon=True)
+            target=lambda: _run_execute(node, handle), daemon=True)
         worker.start()
         assert _wait_until(lambda: len(node.pub_setpoint.messages) >= 1)
         handle.is_cancel_requested = True
@@ -352,6 +360,9 @@ def test_cancel_also_settles_on_a_hold(ros_context) -> None:
         assert len(node.pub_setpoint.messages) >= 2, "cancel published no hold"
         assert node._target.x == pytest.approx(0.5, abs=1e-6)
         assert handle.canceled_flag is True
+        assert handle.result.code == BasicMotion.Result.CANCELLED, (
+            "显式 cancel 的 Result.code 必须是 CANCELLED")
+        assert handle.result.message == "cancelled"
     finally:
         node.destroy_node()
 
@@ -366,21 +377,32 @@ def test_hold_is_the_shared_primitive_for_stay_and_interrupts() -> None:
 # --------------------------------------------------------------------------- #
 # 速度 / 推力 / STAY / duration（第 3、4 期）
 # --------------------------------------------------------------------------- #
-def _goal(cmd_type, target, *, axes="", timeout=0.0, duration=0.0):
+def _goal(cmd_type, target, *, axes="", timeout=0.0, duration=0.0,
+          hold_on_timeout=False):
     goal = BasicMotion.Goal()
     goal.cmd_type = cmd_type
     goal.axes = axes
     goal.target = list(target)
     goal.timeout = float(timeout)
     goal.duration = float(duration)
+    goal.hold_on_timeout = bool(hold_on_timeout)
     return goal
 
 
+def _run_execute(node, handle):
+    """跑一次 execute_callback 并把 Result 存到 handle.result 上。"""
+    handle.result = node._action_execute_cb(handle)
+
+
 def _run_to_completion(node, goal, timeout_s=8.0):
-    """在后台线程跑一条命令，返回 (result, goal_handle)。"""
+    """在后台线程跑一条命令，返回 (node, goal_handle)。
+
+    ``goal_handle.result`` 是 execute_callback 的返回值（结构化 Result），
+    ``goal_handle.succeeded/aborted/canceled_flag`` 是终态。
+    """
     handle = _FakeGoalHandle(goal)
     worker = threading.Thread(
-        target=lambda: node._action_execute_cb(handle), daemon=True)
+        target=lambda: _run_execute(node, handle), daemon=True)
     worker.start()
     worker.join(timeout=timeout_s)
     assert not worker.is_alive(), "命令没有在预期时间内结束"
@@ -471,6 +493,8 @@ def test_velocity_command_ends_with_a_position_hold(ros_context) -> None:
                      duration=0.3)
         _, handle = _run_to_completion(node, goal)
         assert handle.succeeded is True
+        assert handle.result.code == BasicMotion.Result.OK
+        assert handle.result.message == "duration elapsed"
         # 第一条是速度，最后一条必须变成位置保持
         assert (node.pub_setpoint.messages[0].control_key & 0x03) == 1
         last = node.pub_setpoint.messages[-1]
@@ -732,3 +756,477 @@ def test_set_z_is_relative_to_the_start_depth(ros_context) -> None:
             "SET z 不是相对 START 深度 —— 语义又变回去了？")
     finally:
         node.destroy_node()
+
+
+# --------------------------------------------------------------------------- #
+# MVP（2026-10-20）：结构化 Result / timeout 参数 / hold_on_timeout / 心跳 / 收船服务
+# 接口契约：docs/agent/mvp_interfaces.md §2；安全设计：docs/agent/auv_agent_plan.md §9
+# --------------------------------------------------------------------------- #
+def _trigger_pair():
+    """(std_srvs/Trigger.Request(), Response()) —— 服务回调是纯函数式可直调。"""
+    from std_srvs.srv import Trigger
+
+    return Trigger.Request(), Trigger.Response()
+
+
+def test_timeout_parameters_default_and_clamp(ros_context) -> None:
+    """``default_timeout_s``/``max_timeout_s`` 参数 + clamp 规则必须与契约一致。
+
+    契约：``生效值 = clamp(请求>0 ? 请求 : 默认, 1.0, max)``。以前是硬编码
+    60 s、无上限 —— LLM/任务传 ``timeout=1e9`` 会把一条超时命令变成永远不超时。
+    """
+    module = _load_basic_motion()
+    node = _node()
+    try:
+        assert node.default_timeout_s == pytest.approx(module.DEFAULT_TIMEOUT_S)
+        assert node.max_timeout_s == pytest.approx(module.MAX_TIMEOUT_S)
+        assert node.get_parameter('default_timeout_s').value == pytest.approx(60.0)
+        assert node.get_parameter('max_timeout_s').value == pytest.approx(180.0)
+
+        assert node.effective_timeout(0.0) == pytest.approx(60.0)
+        assert node.effective_timeout(-5.0) == pytest.approx(60.0)
+        assert node.effective_timeout(30.0) == pytest.approx(30.0)
+        assert node.effective_timeout(0.2) == pytest.approx(1.0), "下限 1.0 s"
+        assert node.effective_timeout(1e9) == pytest.approx(180.0), "上限 180 s"
+        # 纯函数版（模块级）与节点版必须一致
+        assert module.effective_timeout(0.0, 60.0, 180.0) == pytest.approx(60.0)
+        assert module.effective_timeout(1e9, 60.0, 180.0) == pytest.approx(180.0)
+    finally:
+        node.destroy_node()
+
+
+def test_estimate_eta_helper() -> None:
+    """eta = 剩余距离 / 实测合速度；速度 < 0.01 m/s 或未知给 -1。"""
+    module = _load_basic_motion()
+    assert module.estimate_eta_s(2.0, 0.5) == pytest.approx(4.0)
+    assert module.estimate_eta_s(0.0, 0.5) == pytest.approx(0.0)
+    assert module.estimate_eta_s(2.0, 0.01) == pytest.approx(200.0)
+    assert module.estimate_eta_s(2.0, 0.009) == -1.0
+    assert module.estimate_eta_s(2.0, 0.0) == -1.0
+    assert module.estimate_eta_s(-1.0, 0.5) == -1.0
+
+
+def test_result_code_ok_on_success_and_final_pose(ros_context) -> None:
+    """成功路径：code=OK、message 空、final_pose=结束瞬间的 odom 位姿。"""
+    from uv_control.coordinate import Coordinate
+
+    node = _node()
+    try:
+        node.start()
+        node.pose = Coordinate(x=2.0, y=-1.0, z=0.5, rz=15.0)
+        _, handle = _run_to_completion(
+            node, _goal(BasicMotion.Goal.STAY, (0.0, 0.0, 0.0, 0.0)))
+        result = handle.result
+        assert result.success is True
+        assert result.code == BasicMotion.Result.OK
+        assert result.message == ""
+        assert result.elapsed_s >= 0.0
+        assert list(result.final_pose) == pytest.approx([2.0, -1.0, 0.5, 15.0])
+    finally:
+        node.destroy_node()
+
+
+def test_result_code_not_ready_without_start(ros_context) -> None:
+    """未 START：code=NOT_READY，final_pose 空（无法表达 odom）。"""
+    node = _node()
+    try:
+        _, handle = _run_to_completion(node, _set_goal((1.0, 0.0, 0.0, 0.0)))
+        result = handle.result
+        assert result.success is False
+        assert result.code == BasicMotion.Result.NOT_READY
+        assert result.message == "odom origin not set, call start() first"
+        assert list(result.final_pose) == [], (
+            "原点未知时 final_pose 必须是空数组（不能拿 map 坐标冒充 odom）")
+    finally:
+        node.destroy_node()
+
+
+def test_result_code_invalid_for_short_target_and_unknown_cmd(ros_context) -> None:
+    """target < 4 与未知 cmd_type 都是 INVALID（结构性错误，不等运动）。"""
+    node = _node()
+    try:
+        node.start()
+        _, handle = _run_to_completion(node, _set_goal((1.0, 2.0)))
+        assert handle.result.code == BasicMotion.Result.INVALID
+        assert "target needs 4 values" in handle.result.message
+
+        _, handle = _run_to_completion(node, _goal(99, (0.0, 0.0, 0.0, 0.0)))
+        assert handle.result.code == BasicMotion.Result.INVALID
+        assert "unknown cmd_type" in handle.result.message
+    finally:
+        node.destroy_node()
+
+
+def _timeout_goal(hold_on_timeout: bool):
+    goal = _set_goal((10.0, 0.0, 0.0, 0.0), timeout=1.0)
+    goal.hold_on_timeout = bool(hold_on_timeout)
+    return goal
+
+
+def test_timeout_default_keeps_legacy_behaviour(ros_context) -> None:
+    """``hold_on_timeout=false``（默认）：超时 abort、**不停船**、message 沿用旧串。"""
+    from uv_control.coordinate import Coordinate
+
+    node = _node()
+    try:
+        node.start()
+        node.pose = Coordinate(x=1.0, y=2.0, z=3.0, rz=10.0)
+        _, handle = _run_to_completion(node, _timeout_goal(False), timeout_s=6.0)
+        result = handle.result
+        assert result.success is False
+        assert result.code == BasicMotion.Result.TIMEOUT
+        assert result.message == "motion timeout", "旧 message 字符串必须保留"
+        assert result.elapsed_s == pytest.approx(1.0, abs=0.5), (
+            "elapsed_s 应覆盖整条命令（这里是 1 s 的 timeout）")
+        assert list(result.final_pose) == pytest.approx([1.0, 2.0, 3.0, 10.0])
+        assert len(node.pub_setpoint.messages) == 1, (
+            "默认超时不得新增 hold 指令 —— 那是 task_runner 依赖的旧行为")
+    finally:
+        node.destroy_node()
+
+
+def test_hold_on_timeout_holds_position_then_aborts(ros_context) -> None:
+    """``hold_on_timeout=true``：超时先原地 hold 再 abort，code 仍是 TIMEOUT。"""
+    from uv_control.coordinate import Coordinate
+
+    node = _node()
+    try:
+        node.start()
+        node.pose = Coordinate(x=1.0, y=2.0, z=3.0, rz=10.0)
+        _, handle = _run_to_completion(node, _timeout_goal(True), timeout_s=6.0)
+        result = handle.result
+        assert result.success is False
+        assert result.code == BasicMotion.Result.TIMEOUT
+        assert result.message == "motion timeout", "契约要求 message 保持兼容串"
+        assert handle.aborted is True
+        assert len(node.pub_setpoint.messages) >= 2, "超时后必须补一条 hold"
+        hold = node.pub_setpoint.messages[-1]
+        assert hold.control_key == 0, "hold 必须是位置 setpoint"
+        assert hold.type_mask == 0
+        assert node._target.x == pytest.approx(1.0, abs=1e-6)
+        assert node._target.y == pytest.approx(2.0, abs=1e-6)
+        assert node._target.z == pytest.approx(3.0, abs=1e-6)
+        assert node._target.rz == pytest.approx(10.0, abs=1e-6)
+    finally:
+        node.destroy_node()
+
+
+def test_heartbeat_publishes_incrementing_sequence(ros_context) -> None:
+    """``/basic_motion/heartbeat``：10 Hz、std_msgs/UInt32、seq 自增。"""
+    from std_msgs.msg import UInt32
+
+    module = _load_basic_motion()
+    node = _node()
+    try:
+        assert node.pub_heartbeat.topic_name == '/basic_motion/heartbeat'
+        assert module.HEARTBEAT_PERIOD == pytest.approx(0.1), "契约是 10 Hz"
+        node.pub_heartbeat = _Recorder()
+        node._heartbeat_cb()
+        node._heartbeat_cb()
+        node._heartbeat_cb()
+        messages = node.pub_heartbeat.messages
+        assert [type(m) for m in messages] == [UInt32, UInt32, UInt32]
+        assert [m.data for m in messages] == [1, 2, 3], "序号必须自增"
+    finally:
+        node.destroy_node()
+
+
+def test_estop_service_latches_rejects_and_zeroes_thrust(ros_context) -> None:
+    """/basic_motion/estop：锁存 + 推力归零 + 锁存期间 goal REJECT；幂等。"""
+    from rclpy.action import GoalResponse
+
+    node = _node()
+    try:
+        response = node._estop_srv_cb(*_trigger_pair())
+        assert response.success is True
+        assert node._estop_latched is True
+        assert node.pub_setpoint.messages, "急停没有发出任何 setpoint"
+        for msg in node.pub_setpoint.messages:
+            assert msg.control_key == 0x12, "急停必须是机体系推力 0x12"
+            assert (msg.x, msg.y, msg.z, msg.yaw) == (0.0, 0.0, 0.0, 0.0)
+
+        # 锁存期间新 goal 必须被 REJECT
+        assert node._action_goal_cb(
+            _goal(BasicMotion.Goal.SET, (1.0, 0.0, 0.0, 0.0))) == GoalResponse.REJECT
+
+        # 竞态兜底：goal 在 latch 之前已被 accept，execute 也不能动
+        node.start()
+        _, handle = _run_to_completion(node, _set_goal((1.0, 0.0, 0.0, 0.0)))
+        assert handle.aborted is True
+        assert handle.result.code == BasicMotion.Result.REJECTED
+        assert "estop" in handle.result.message
+
+        # 幂等：再急停一次仍成功，且仍拒绝 goal
+        response = node._estop_srv_cb(*_trigger_pair())
+        assert response.success is True
+        assert node._estop_latched is True
+
+        # clear_estop：分两步构造参数（Python 里 * 展开两个位置参数）
+        request, response = _trigger_pair()
+        response = node._clear_estop_srv_cb(request, response)
+        assert response.success is True
+        assert node._estop_latched is False
+        assert node._action_goal_cb(
+            _goal(BasicMotion.Goal.STAY, (0.0, 0.0, 0.0, 0.0))) == GoalResponse.ACCEPT
+
+        # 未锁存时再清一次也是成功的（幂等）
+        request, response = _trigger_pair()
+        assert node._clear_estop_srv_cb(request, response).success is True
+    finally:
+        node.destroy_node()
+
+
+def test_hold_service_yields_the_running_goal_and_holds(ros_context) -> None:
+    """/basic_motion/hold：让当前命令让位 → 发「目标=当前位姿」；幂等。"""
+    from uv_control.coordinate import Coordinate
+
+    node = _node()
+    try:
+        node.start()
+        node.pose = Coordinate(x=1.5, y=-2.5, z=3.25, rz=42.0)
+        handle = _FakeGoalHandle(_set_goal((10.0, 0.0, 0.0, 0.0), timeout=30.0))
+        worker = threading.Thread(
+            target=lambda: _run_execute(node, handle), daemon=True)
+        worker.start()
+        assert _wait_until(lambda: len(node.pub_setpoint.messages) >= 1), (
+            "命令没有发出第一条目标")
+
+        started = time.monotonic()
+        response = node._hold_srv_cb(*_trigger_pair())
+        elapsed = time.monotonic() - started
+        assert response.success is True
+        worker.join(timeout=6.0)
+        assert not worker.is_alive(), "hold 没有让长命令（30 s）让位"
+        assert elapsed < 3.0, f"hold 太慢（{elapsed:.2f}s）"
+        assert handle.result.code == BasicMotion.Result.SUPERSEDED
+
+        hold = node.pub_setpoint.messages[-1]
+        assert hold.control_key == 0, "hold 必须用位置模式"
+        assert node._target.x == pytest.approx(1.5, abs=1e-6)
+        assert node._target.y == pytest.approx(-2.5, abs=1e-6)
+        assert node._target.z == pytest.approx(3.25, abs=1e-6)
+        assert node._target.rz == pytest.approx(42.0, abs=1e-6)
+
+        # 幂等：没有命令在跑时再调一次，仍成功且仍发一条 hold
+        before = len(node.pub_setpoint.messages)
+        assert node._hold_srv_cb(*_trigger_pair()).success is True
+        assert len(node.pub_setpoint.messages) == before + 1
+    finally:
+        node.destroy_node()
+
+
+def test_feedback_reports_elapsed_eta_and_fused_target(ros_context) -> None:
+    """Feedback 追加字段：elapsed_s / eta_s / target_active（0.5 Hz 定时器）。"""
+    from uv_control.coordinate import Coordinate
+
+    node = _node()
+    try:
+        node.start()
+        node.pose = Coordinate(x=0.0, y=0.0, z=0.0, rz=0.0)
+        node.vel_body = {'x': 0.5, 'y': 0.0, 'z': 0.0,
+                         'rx': 0.0, 'ry': 0.0, 'rz': 0.0}
+        node._action_target = {'x': 2.0, 'y': 0.0, 'z': 0.0, 'yaw': 0.0}
+        node._action_continuous = False
+        handle = _FakeGoalHandle(_goal(BasicMotion.Goal.SET, (2.0, 0.0, 0.0, 0.0)))
+        node._action_goal_handle = handle
+        node._action_start_time = time.monotonic() - 1.5
+
+        node._action_feedback_cb()
+        feedback = handle.feedbacks[-1]
+        assert feedback.elapsed_s == pytest.approx(1.5, abs=0.2)
+        assert feedback.distance_remaining == pytest.approx(2.0)
+        assert feedback.eta_s == pytest.approx(4.0, rel=0.1), (
+            "eta = 剩余距离 2.0 m / 实测合速度 0.5 m/s = 4 s")
+        assert list(feedback.target_active) == pytest.approx([2.0, 0.0, 0.0, 0.0])
+
+        # 实测速度太小 ⇒ eta 未知 -1（不是无穷大）
+        node.vel_body = {'x': 0.0, 'y': 0.0, 'z': 0.0,
+                         'rx': 0.0, 'ry': 0.0, 'rz': 0.0}
+        node._action_feedback_cb()
+        assert handle.feedbacks[-1].eta_s == -1.0
+
+        # 速度命令没有位置目标 ⇒ eta 未知、target_active 空
+        node._action_target = None
+        node._action_continuous = True
+        node._velocity_target = {'x': 0.3, 'y': 0.0, 'z': 0.0, 'rz': 0.0}
+        node._action_feedback_cb()
+        feedback = handle.feedbacks[-1]
+        assert feedback.eta_s == -1.0
+        assert list(feedback.target_active) == []
+    finally:
+        node.destroy_node()
+
+
+def test_estop_interrupts_a_running_command_and_leaves_thrust_zero(ros_context) -> None:
+    """estop 抢 generation 让在飞命令让位，**最后的 setpoint 必须是推力 0**。
+
+    顺序陷阱：让位命令自己会发一条位置 hold（打断收尾），如果 estop 不等它
+    收尾就发零推力，那条 hold 会反过来覆盖急停。所以 estop 必须先等
+    ``_exec_lock`` 再发零推力。
+    """
+    from uv_control.coordinate import Coordinate
+
+    node = _node()
+    try:
+        node.start()
+        node.pose = Coordinate(x=0.0, y=0.0, z=1.0, rz=0.0)
+        handle = _FakeGoalHandle(_set_goal((100.0, 0.0, 0.0, 0.0), timeout=60.0))
+        worker = threading.Thread(
+            target=lambda: _run_execute(node, handle), daemon=True)
+        worker.start()
+        assert _wait_until(lambda: len(node.pub_setpoint.messages) >= 1)
+
+        response = node._estop_srv_cb(*_trigger_pair())
+        assert response.success is True
+        worker.join(timeout=6.0)
+        assert not worker.is_alive(), "estop 没有让在飞的长命令让位"
+        assert handle.result.code == BasicMotion.Result.SUPERSEDED
+
+        last = node.pub_setpoint.messages[-1]
+        assert last.control_key == 0x12, (
+            "estop 的推力归零必须是最后一条 setpoint（不能被让位 hold 覆盖）")
+        assert (last.x, last.y, last.z, last.yaw) == (0.0, 0.0, 0.0, 0.0)
+    finally:
+        node.destroy_node()
+
+
+def test_hold_is_ignored_while_estop_latched(ros_context) -> None:
+    """锁存急停期间 hold 不得发位置 setpoint（否则重新接通位置环、抵消急停）。"""
+    node = _node()
+    try:
+        node.start()
+        assert node._estop_srv_cb(*_trigger_pair()).success is True
+        before = len(node.pub_setpoint.messages)
+
+        response = node._hold_srv_cb(*_trigger_pair())
+        assert response.success is True, "服务本身仍成功（幂等，系统已在更安全状态）"
+        assert "estop" in response.message
+        assert len(node.pub_setpoint.messages) == before, (
+            "锁存急停期间 hold 不能发任何 setpoint")
+    finally:
+        node.destroy_node()
+
+
+# --------------------------------------------------------------------------- #
+# START must not pin the odom origin before the first valid pose (GPU finding)
+# --------------------------------------------------------------------------- #
+def _start_goal():
+    goal = BasicMotion.Goal()
+    goal.cmd_type = BasicMotion.Goal.START
+    return goal
+
+
+def _fake_pos_cb(node, x=5.5, y=-9.5, z=6.2, yaw_deg=0.0):
+    msg = Float32MultiArray()
+    msg.data = [x, y, z, math.radians(yaw_deg)]
+    node._pos_cb(msg)
+
+
+def test_action_start_rejected_before_first_pose(ros_context) -> None:
+    """No /zit6/state/pos yet => START would pin origin to (0,0,0). Refuse."""
+    node = _node()
+    try:
+        handle = _FakeGoalHandle(_start_goal())
+        _run_execute(node, handle)
+
+        assert handle.result.success is False
+        assert handle.result.code == BasicMotion.Result.NOT_READY
+        assert "no pose received" in handle.result.message
+        assert handle.aborted is True
+        assert node._origin is None
+    finally:
+        node.destroy_node()
+
+
+def test_action_start_succeeds_after_first_pose(ros_context) -> None:
+    node = _node()
+    try:
+        _fake_pos_cb(node, x=5.5, y=-9.5, z=6.2)
+        assert node._pose_received is True
+
+        handle = _FakeGoalHandle(_start_goal())
+        _run_execute(node, handle)
+
+        assert handle.result.success is True
+        assert handle.result.code == BasicMotion.Result.OK
+        assert node._origin is not None
+        assert node._origin.x == pytest.approx(5.5)
+        assert node._origin.z == pytest.approx(6.2)
+        # 原点建立后，odom pose 应为 0（而不是继续用 map 坐标）
+        assert node.pose.x == pytest.approx(0.0)
+        assert node.pose.z == pytest.approx(0.0)
+    finally:
+        node.destroy_node()
+
+
+def test_travel_world_uses_current_pose_not_previous_target() -> None:
+    """Pure vertical BTRAVEL must not rotate toward a stale target.
+
+    Regression: BTRAVEL(dx=0,dy=0,dz=0.2) used the previous commanded target
+    for the heading calculation; a small x residual then produced a 180° turn
+    before diving (observed as an unexplained large yaw excursion).
+    """
+    bm = object.__new__(_load_basic_motion().BasicMotionNode)
+
+    class _Pose:
+        x, y, z, rz = 1.0, 2.0, 3.0, 0.0
+
+    class _StaleTarget:
+        x, y, z, rz = 9.0, 9.0, 0.0, 180.0
+
+    class _Log:
+        def info(self, *args, **kwargs):
+            pass
+
+    calls = []
+    bm.get_state = lambda: (_Pose(), _StaleTarget(), None)
+    bm.get_logger = lambda: _Log()
+    bm._step_move_world = lambda *args, **kwargs: calls.append(args) or True
+
+    assert bm._travel_world(1.0, 2.0, 3.5, 0.0, timeout=1.0) is True
+    assert calls, 'expected a depth-only step'
+    # No heading stage: the only call keeps the current pose and yaw 0.
+    assert calls[0][0] == 1.0 and calls[0][1] == 2.0
+    assert calls[0][3] == 0.0, 'pure vertical travel must not turn'
+
+
+def test_horizontal_travel_uses_measured_heading_and_propagates_result():
+    from types import SimpleNamespace
+
+    bm = object.__new__(_load_basic_motion().BasicMotionNode)
+    bm.get_state = lambda: (SimpleNamespace(x=1, y=2, z=0.8, rz=20), None, None)
+    bm.get_logger = lambda: SimpleNamespace(info=lambda *args: None)
+    calls = []
+    bm._step_move_world = lambda *args, **kwargs: calls.append(args) or True
+    assert bm._travel_world(3, 4, 0.8, timeout=1) is True
+    assert len(calls) == 2
+    assert calls[0] == pytest.approx((1, 2, 0.8, 45))
+    assert calls[1] == pytest.approx((3, 4, 0.8, 45))
+
+
+def test_bmove_xyzrz_uses_pose_not_stale_target():
+    module = _load_basic_motion()
+    from types import SimpleNamespace
+    bm = object.__new__(module.BasicMotionNode)
+    pose = module.Coordinate(x=1, y=2, z=.3, rz=90)
+    stale = module.Coordinate(x=10, y=20, z=30, rz=180)
+    bm.get_state = lambda: (pose, stale, None)
+    calls = []
+    bm._step_move_world = lambda *args: calls.append(args) or True
+    assert bm.bmovexyzrz(2, 0, .2, 10, timeout=3)
+    assert calls[0] == pytest.approx((1, 4, .5, 100, 3))
+
+
+def test_restart_origin_rebases_command_target():
+    module = _load_basic_motion()
+    from types import SimpleNamespace
+    bm = object.__new__(module.BasicMotionNode)
+    bm._state_lock = threading.Lock()
+    bm._origin = module.Coordinate(x=10, y=-1, z=.8, rz=13)
+    bm._map_pose = module.Coordinate(x=14, y=1, z=.8, rz=-2)
+    bm.pose = module.Coordinate(x=4, y=1, z=0, rz=-15)
+    bm._target = module.Coordinate(x=4.2, y=1.05, z=0, rz=-15)
+    bm.get_logger = lambda: SimpleNamespace(info=lambda *args: None)
+    bm.start()
+    assert (bm.pose.x, bm.pose.y, bm.pose.z, bm.pose.rz) == (0, 0, 0, 0)
+    assert (bm._target.x, bm._target.y, bm._target.z, bm._target.rz) == (0, 0, 0, 0)

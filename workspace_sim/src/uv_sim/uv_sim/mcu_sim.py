@@ -17,6 +17,14 @@ gain file because it runs no PID.
 The control maths and the setpoint state machine live in
 :mod:`uv_sim.mcu_control` (ROS-free, replayable against
 ``test/data/thrust_golden.json``); this file is only the ROS glue.
+
+Heartbeat safety: unlike the pre-MVP SIL, the simulated MCU can now reproduce the
+real firmware's heartbeat-loss response — ``heartbeat_timeout`` (default ``0.0`` =
+off, keeping the old "always armed" behaviour and the golden fixture untouched)
+makes a stale ``/zit6/cmd/agxhbt`` force a disarm via
+:meth:`McuController.force_disarm`.  ``hw_manager`` stops sending that heartbeat
+when ``basic_motion``'s ``/basic_motion/heartbeat`` goes stale, so the whole
+safety chain is exercisable in SIL.
 """
 
 from __future__ import annotations
@@ -42,6 +50,10 @@ TICK_CYCLE = 60             # LCM of the two gates below (pre-T5 gating kept)
 STATUS_EVERY_N_TICKS = 6    # 10 Hz out of the 60 Hz tick
 THRUST_EVERY_N_TICKS = 2    # 30 Hz
 
+#: Real MCU firmware constant (``SafetyMonitor.hpp`` ``kArmedHeartbeatTimeoutMs``);
+#: only the error message quotes it, the enforced value is the ROS parameter.
+FIRMWARE_HEARTBEAT_TIMEOUT_SECONDS = 1.0
+
 
 class McuSimNode(Node):
     def __init__(self, node_name: str = 'mcu_sim', **kwargs) -> None:
@@ -49,13 +61,21 @@ class McuSimNode(Node):
 
         self.declare_parameter('hil_mode', False)
         self.declare_parameter('pid_config_file', '')
+        # Opt-in MCU heartbeat timeout.  0.0 = disabled (default): plain SIL keeps
+        # the pre-MVP behaviour (permanently armed), which is what the thrust
+        # golden fixture and every existing sim launch rely on.
+        self.declare_parameter('heartbeat_timeout', 0.0)
         self._hil_mode = bool(self.get_parameter('hil_mode').value)
         self._pid_config_file = self.get_parameter('pid_config_file').value
+        self._heartbeat_timeout = float(
+            self.get_parameter('heartbeat_timeout').value)
 
         self._controller = None
         self.thrust = [0.0] * 6
         self._max_thrust = MAX_THRUST_HIL if self._hil_mode else MAX_THRUST_SIL
         self._tick = 0
+        #: Last ``/zit6/cmd/agxhbt`` receive time [s]; ``None`` = never received.
+        self._last_agxhbt_time = None
 
         self.thruster_pub = self.create_publisher(
             Float64MultiArray, '/auv/thrusters_cmd', 10
@@ -120,6 +140,12 @@ class McuSimNode(Node):
             f"{self._pid_config_path or '<built-in defaults>'} "
             f"({len(self._controller.pids)} channels)"
         )
+        if self._heartbeat_timeout > 0.0:
+            self.get_logger().info(
+                "MCU heartbeat watchdog ENABLED: /zit6/cmd/agxhbt older than "
+                f"{self._heartbeat_timeout:g}s → force disarm "
+                f"(real firmware uses {FIRMWARE_HEARTBEAT_TIMEOUT_SECONDS:g}s; "
+                "SIL used to stay armed forever)")
 
     def _now_seconds(self) -> float:
         return self.get_clock().now().nanoseconds * 1e-9
@@ -147,6 +173,9 @@ class McuSimNode(Node):
         self.get_logger().info(f"Light: {name}")
 
     def _agxhbt_cb(self, msg: UInt32) -> None:
+        # Record the receive time for the optional watchdog **before** acting on
+        # the arm request: the heartbeat itself is what keeps the MCU armed.
+        self._last_agxhbt_time = self._now_seconds()
         for message in self._controller.note_heartbeat(msg.data):
             self.get_logger().info(message)
 
@@ -193,9 +222,13 @@ class McuSimNode(Node):
     # ── thruster mixer (xunyun 6-thruster geometry) ─────────────────────────
 
     def _publish_thrust_from_4dof(self, x: float, y: float, z: float, rz: float) -> None:
-        # DISABLED: always armed for now
-        # if not self._armed:
-        #     x = y = z = rz = 0.0
+        # Disarmed ⇒ neutral output.  The real firmware drops setpoints and
+        # publishes thrust 0 unless armed (MicroRosSubscriber/ControlTask); the
+        # pre-MVP SIL skipped that gate because it had no disarm path at all.
+        # With the watchdog off (default) the controller is always armed, so this
+        # guard is a no-op and the recorded SIL behaviour is unchanged.
+        if self._controller is not None and not self._controller.armed:
+            x = y = z = rz = 0.0
         if self._controller is not None:
             self._controller.force_4dof = [x, y, z, rz]
         raw = mix_thruster_forces(x, y, z, rz, max_thrust=self._max_thrust)
@@ -207,10 +240,43 @@ class McuSimNode(Node):
         for index in range(6):
             self.thrust[index] = float(raw[index])
 
+    # ── heartbeat-loss watchdog (opt-in, see heartbeat_timeout) ─────────────
+
+    def _check_heartbeat_timeout(self) -> None:
+        """Disarm the simulated MCU when ``/zit6/cmd/agxhbt`` goes stale.
+
+        Disabled entirely by default (``heartbeat_timeout=0``), and it only
+        starts counting once a heartbeat has actually been received: a SIL
+        launch without ``hw_manager`` never sends one and must keep the
+        pre-MVP "always armed" behaviour instead of disarming on the first tick.
+
+        This is the SIL counterpart of the real firmware's
+        ``SafetyMonitor::check`` (armed + 1 s without heartbeat ⇒ force disarm);
+        ``hw_manager`` is what stops sending when ``basic_motion`` dies, so the
+        two halves together are the safety chain
+        ``basic_motion heartbeat → hw_manager → MCU``.
+        """
+        if self._heartbeat_timeout <= 0.0 or self._last_agxhbt_time is None:
+            return
+        if not self._controller.armed:
+            return
+        age = self._now_seconds() - self._last_agxhbt_time
+        if age <= self._heartbeat_timeout:
+            return
+        for message in self._controller.force_disarm():
+            self.get_logger().error(
+                f"{message} — /zit6/cmd/agxhbt age {age:.2f}s > "
+                f"{self._heartbeat_timeout:.2f}s")
+        # Publish the neutral output immediately; the regular 60 Hz tick keeps
+        # republishing zeros while disarmed.
+        self._publish_thrust_from_4dof(0.0, 0.0, 0.0, 0.0)
+
     # ── control step and status publishing ──────────────────────────────────
 
     def _tick_60hz(self) -> None:
         """60 Hz control tick, with rate-gated status/thrust publishing."""
+        self._check_heartbeat_timeout()
+
         self._tick = (self._tick + 1) % TICK_CYCLE
         if self._tick % STATUS_EVERY_N_TICKS == 0:
             self._publish_state()
@@ -253,7 +319,8 @@ class McuSimNode(Node):
         self.zit6_thr_pub.publish(thr_msg)
 
     def _publish_zithbt(self) -> None:
-        # Always armed -- the heartbeat timeout is disabled (see mcu_control)
+        # Controller heartbeat sequence; arming itself is controlled by
+        # /zit6/cmd/agxhbt (hw_manager) and, optionally, the watchdog above.
         msg = UInt32()
         msg.data = self._controller.next_heartbeat_seq()
         self.zit6_hbt_pub.publish(msg)

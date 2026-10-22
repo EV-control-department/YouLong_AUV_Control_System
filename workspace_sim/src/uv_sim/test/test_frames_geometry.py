@@ -325,23 +325,95 @@ def test_extrinsics_doc_matches_the_scene() -> None:
 # --------------------------------------------------------------------------- #
 # Consumers of the table
 # --------------------------------------------------------------------------- #
-def test_position_py_optical_matrices_still_match_the_documented_convention() -> None:
-    """``position.py`` derives its own rotation matrices; keep them consistent.
+def _position_py_cam_params() -> dict:
+    """Parse ``position.py``'s ``CAM_PARAMS`` without importing it (it needs ROS).
 
-    The file cannot be imported here (it needs ROS messages), so parse the
-    literals.  The front pair uses ``[[0,-1,0],[1,0,0],[0,0,1]]`` as
-    ``optical_to_body`` (the transpose of ``R_c_b``), the down pair uses the
-    yaw-90 variant.  See docs/frames/frame_convention.md.
+    ``CameraParams`` holds ``np.array(...)`` values, not literals, so swap the
+    constructor for a plain list and ``ast.literal_eval`` the dict.  Only the
+    values in the file are read -- nothing is executed.
     """
+    import ast
+    import re
+
     source = (
         REPO_ROOT / "workspace_auv" / "src" / "uv_perception" / "uv_perception" / "position.py"
     ).read_text(encoding="utf-8")
-    assert "np.array([[0, 0, 1], [-1, 0, 0], [0, -1, 0]])" in source, (
-        "front camera optical_to_body changed; update docs/frames/frame_convention.md"
-    )
-    assert "np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]])" in source, (
-        "down camera optical_to_body changed; update docs/frames/frame_convention.md"
-    )
+    match = re.search(r"^CAM_PARAMS = (\{.*?^\})", source, re.S | re.M)
+    assert match, "CAM_PARAMS not found in position.py"
+    literal = match.group(1).replace("np.array([", "[").replace("])", "]")
+    raw = ast.literal_eval(literal)
+    params = {}
+    for name, values in raw.items():
+        params[name] = {
+            key: (np.array(value, dtype=float) if key in ("offset", "optical_to_body")
+                  else value)
+            for key, value in values.items()
+        }
+    return params
+
+
+def test_position_py_camera_geometry_matches_the_scene() -> None:
+    """``position.py``'s hard-coded camera geometry must equal the scene.
+
+    This used to pin source literals (``assert "np.array([...])" in source``),
+    which is why the front ``optical_to_body`` could keep a 180-degree roll
+    for months: the literal was "consistent" with itself and with a doc that
+    copied it.  The front detection pipeline was therefore ray-casting every
+    detection as pixel ``(1-u, 1-v)``.  Derive the matrices from the scene
+    ``<origin rpy>`` instead:
+
+    * Stonefish's camera frame *is* the optical frame (+X right, +Y down,
+      +Z view; ``Camera.cpp::UpdateTransform`` takes ``-column(1)`` as image
+      up and ``OpenGLRealCamera::DrawLDR`` vertical-flips the download), so
+      ``optical_to_body`` (``v_body = M @ v_cam``) is exactly ``R_b_c``,
+      the rotation block of ``T_b_c``.
+    * widths/heights/hfov come from the same ``<specs>``.
+    """
+    scene = _load_tool("derive_extrinsics").derive(SCENE_PATH, "xunyun")
+    sensors = parse_scn_sensors(SCENE_PATH)
+    params = _position_py_cam_params()
+
+    # position.py names its channels after the camera pair; the scene names its
+    # sensors <pair>_cam_<eye>.
+    sensor_names = {
+        "front_left": "front_cam_left",
+        "front_right": "front_cam_right",
+        "down_left": "down_cam_left",
+        "down_right": "down_cam_right",
+    }
+
+    for channel, sensor_name in sensor_names.items():
+        body_to_camera = np.array(
+            scene.transforms[f"T_b_{sensor_name}"]["matrix"], dtype=float)
+        # v_body = optical_to_body @ v_cam  =>  optical_to_body == R_b_c
+        np.testing.assert_allclose(
+            params[channel]["optical_to_body"],
+            body_to_camera[:3, :3],
+            # 1.5708 rad is not exactly pi/2: the scene's own rotation carries
+            # 3.7e-6 residuals, so compare like the other tests in this file.
+            atol=1e-5,
+            err_msg=(
+                f"{channel}: optical_to_body disagrees with the scene's <origin rpy>. "
+                "Update position.py CAM_PARAMS and docs/frames/frame_convention.md"
+            ),
+        )
+        spec = sensors[sensor_name]
+        np.testing.assert_allclose(
+            params[channel]["offset"], spec.xyz, atol=1e-9,
+            err_msg=f"{channel}: offset disagrees with the scene's <origin xyz>")
+        specs = spec.specs
+        assert int(specs["resolution_x"]) == params[channel]["width"], channel
+        assert int(specs["resolution_y"]) == params[channel]["height"], channel
+        assert float(specs["horizontal_fov"]) == pytest.approx(
+            params[channel]["hfov"], abs=1e-9), channel
+
+    # Guard the invariant directly, too: a 180-degree roll about the optical
+    # axis (the old front value) would still satisfy "uses the scene matrix"
+    # only if the scene were remounted upside down -- it is not.
+    rolled = np.diag([1.0, -1.0, -1.0]) @ np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+    assert not np.allclose(params["front_left"]["optical_to_body"], rolled, atol=1e-6), (
+        "front optical_to_body is a 180-degree roll of the scene rotation again; "
+        "see docs/frames/frame_convention.md N4")
 
 
 def test_dvl_lever_arm_tool_reads_the_extrinsics_file() -> None:

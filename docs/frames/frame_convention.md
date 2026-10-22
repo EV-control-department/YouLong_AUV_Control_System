@@ -160,16 +160,25 @@ AQUA-SLAM 的波束矩阵行 = `(-cosβ·cosα, sinβ·cosα, sinα)`，速度�
 
 ## 7. 相机光学系
 
-两套 `optical_to_body`（把光学系的方向映射到机体系，即 `R_c_b` = `T_b_c` 旋转块的转置）：
+两套 `optical_to_body`（把光学系的方向映射到机体系）。`position.py` 做的是
+`v_body = optical_to_body @ v_cam`，所以它就是 `T_b_c` 的旋转块 `R_b_c`；
+`T_c_b` 的旋转块是它的转置 `R_c_b = R_b_c^T`：
 
-| 相机 | `R_c_b`（`position.py` 的 `optical_to_body`） | 含义 |
+| 相机 | `R_b_c`（`position.py` 的 `optical_to_body`） | 含义 |
 |---|---|---|
-| 前视左右 | `[[0,0,1], [-1,0,0], [0,-1,0]]` | 光轴 +z → 机体 +x（前） |
+| 前视左右 | `[[0,0,1], [1,0,0], [0,1,0]]` | 光轴 +z → 机体 +x（前） |
 | 下视左右 | `[[0,-1,0], [1,0,0], [0,0,1]]` | 光轴 +z → 机体 +z（下） |
 
-（列向量含义：前视下 光学 x(右)→机体 +z、光学 y(下)→机体 -x、光学 z(前)→机体 +y；
-两套矩阵都由 `<origin rpy>` 严格导出，`test_frames_geometry.py` 对 `R_b_c` 与 `R_c_b`
-都做了断言。）
+（列向量含义：前视 光学 x(右)→机体 +y、光学 y(下)→机体 +z、光学 z(前)→机体 +x；
+下视 光学 x(右)→机体 +y、光学 y(下)→机体 -x、光学 z(前)→机体 +z。
+两套矩阵都由 `<origin rpy>` 严格导出，`test_frames_geometry.py` 现在**从场景现算**并与
+`position.py` 的数值逐元素对拍——此前该测试只匹配源码字面量，前视矩阵错了半年没被发现。）
+
+**图像方向（为什么光学系 = 传感器系）**：Stonefish `Camera::UpdateTransform` 取传感器系
+第 2 列作视线、**取 -第 1 列作 image up**；`OpenGLRealCamera::DrawLDR` 在 `glGetTexImage`
+前还做了一次 `verticalFlip`。合起来，发布出来的 ROS 图就是标准光学约定：
+u 增大向右（= +X）、v 增大向下（= +Y）。**不要**再给相机图像加翻转，也**不要**把
+`optical_to_body` 写成"图像上下颠倒"的样子——前视曾经就是这样错的（§8 N4）。
 
 场景里对应的 `<origin rpy>`：前视 `1.5708 0 1.5708`、下视 `0 0 1.5708`（弧度）。
 `R_b_c`（本文件 §3 的 `T_b_c` 旋转块）与上表互为转置，二者在
@@ -187,6 +196,7 @@ AQUA-SLAM 的波束矩阵行 = `(-cosβ·cosα, sinβ·cosα, sinα)`，速度�
 | **N1** | 相机 `offset` z 与场景 `<origin>` 曾差 0.2 m | **已决（2026-09-15）**：以代码为准（`position.py`/`line_follower.py`/`arrow_surfacer.py`/`docs/perception.md` 四处一致），场景已改齐为 `0.076`/`0.0645`；数值本身仍未实机复测 |
 | **N2** | AQUA-SLAM 参考检出的 `alpha=1.1780 rad`(67.5°)、`beta=0.7854`(45°)、`Tbc/T_gyro_c/T_dvl_c` 全是 blue_gx5 的，与 XUNYUN 不符 | T6 移植必改（清单见 `extrinsics_reference.md`） |
 | **N3** | 历史上 `alpha` 一词两义（航向 vs 波束仰角） | 已统一：**ψ=航向、θ=离竖直、α=离水平**；`check_dvl_frame.py` 的变量已改名 |
+| **N4** | `position.py` 前视 `optical_to_body` 曾是 `[[0,0,1],[-1,0,0],[0,-1,0]]`，等于在场景导出的 `R_b_c` 上又绕光轴转 180°（每个前视检测被当成像素 `(1-u,1-v)` 反投影），多帧交会因此系统性镜像并产出近距/车后"鬼影" | **已修（2026-10-21）**：改为 `[[0,0,1],[1,0,0],[0,1,0]]`；证据与量化见 `docs/agent/vision_audit/`。同一次改动把 `test_frames_geometry.py` 从"匹配字面量"改成"从场景现算数值对拍" |
 
 ---
 

@@ -1,0 +1,11 @@
+{
+  "name": "example_goto_hold",
+  "version": 1,
+  "description": "示例静态宏：走到 odom (1,0) 再原地保持（v1 宏只能组合既有技能，不能有分支）",
+  "params_schema": {},
+  "steps": [
+    {"skill": "move_to_point", "params": {"x": 1.0, "y": 0.0, "z": 0.0, "yaw": 0.0}, "timeout_s": 30},
+    {"skill": "hold", "params": {}, "timeout_s": 10}
+  ],
+  "provenance": "human"
+}

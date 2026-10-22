@@ -289,5 +289,6 @@
 	<include file="xunyun_fixed.scn">
 		<arg name="robot_name" value="GIRONA500"/>
 		<arg name="robot_position" value="0.70 0.0 0.50"/>
+		<arg name="robot_orientation" value="0.0 0.0 0.0"/>
 	</include>
 </scenario>

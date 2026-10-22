@@ -112,6 +112,8 @@
 | `/zit6/cmd/agxhbt` | `std_msgs/UInt32` | 发布 | `hw_manager` | — | ⏸HIL | `workspace_auv/src/uv_hm/uv_hm/hw_manager.py:create_publisher` | 心跳 + 布防（`1` 正常 / `3` 强制） |
 | `/zit6/cmd/agxhbt` | `std_msgs/UInt32` | 订阅 | — | `mcu_sim` | SIL | `workspace_sim/src/uv_sim/uv_sim/mcu_sim.py:create_subscription` | SIL 下只影响 `arm_mode`（始终布防） |
 | `/zit6/cmd/ins` | `std_msgs/UInt8` | 订阅 | — | `mcu_sim` | SIL | `workspace_sim/src/uv_sim/uv_sim/mcu_sim.py:create_subscription` | `1`=启用 DVL `2`=禁用 `3`=重对准 |
+| `/basic_motion/heartbeat` | `std_msgs/UInt32` | 发布 | `basic_motion` | — | 两者 | `workspace_auv/src/uv_control/uv_control/basic_motion.py:create_publisher` | **MVP 安全链第一道防线**（2026-10-20）：10 Hz，seq 自增；挂在 `MultiThreadedExecutor` 的独立定时器上，`basic_motion` 卡死/退出即停 |
+| `/basic_motion/heartbeat` | `std_msgs/UInt32` | 订阅 | — | `hw_manager` | 两者 | `workspace_auv/src/uv_hm/uv_hm/hw_manager.py:create_subscription` | 运动失效看门狗输入：老化 > `motion_heartbeat_timeout`（默认 1.0 s）且 MCU 布防 ⇒ **停发** `/zit6/cmd/agxhbt`，MCU 1 s 后自动 disarm。**不要**用 `/zit6/cmd/setpoint` 活跃度代替（悬停期间它完全静默） |
 
 ## 4. 状态反馈（MCU 契约；SIL 由 `nav_sim` + `mcu_sim` 扮演）
 
@@ -126,6 +128,7 @@
 | `/zit6/state/pos` | `std_msgs/Float32MultiArray` | 订阅 | — | `basic_motion` | 两者 | `workspace_auv/src/uv_control/uv_control/basic_motion.py:create_subscription` | 兼容 4/6 元素 |
 | `/zit6/state/vel` | `std_msgs/Float32MultiArray` | 发布 | `nav_sim` | — | SIL | `workspace_sim/src/uv_sim/uv_sim/nav_sim.py:create_publisher` | `[vx, vy, vz, vroll, vpitch, vyaw]`，**机体系**；线性部分 = **机体原点**处的速度（odometry twist，**不含** DVL 杆臂，见 §9 的保真差距） |
 | `/zit6/state/vel` | `std_msgs/Float32MultiArray` | 订阅 | — | `basic_motion` | 两者 | `workspace_auv/src/uv_control/uv_control/basic_motion.py:create_subscription` | |
+| `/zit6/state/vel` | `std_msgs/Float32MultiArray` | 订阅 | — | `agent`（`uv_agent`） | 两者 | `workspace_auv/src/uv_agent/uv_agent/agent_node.py:create_subscription` | 进 observation（决策上下文） |
 | `/zit6/state/thr` | `std_msgs/Float32MultiArray` | 发布 | `mcu_sim` | — | SIL | `workspace_sim/src/uv_sim/uv_sim/mcu_sim.py:create_publisher` | 6-DOF 力/力矩（Mx/My 恒 0） |
 | `/zit6/state/thr` | `std_msgs/Float32MultiArray` | 订阅 | — | `hw_manager` | ⏸HIL | `workspace_auv/src/uv_hm/uv_hm/hw_manager.py:create_subscription` | 推力饱和监控 |
 | `/zit6/state/thr` | `std_msgs/Float32MultiArray` | 订阅 | — | `mcu_sim` | ⏸HIL | `workspace_sim/src/uv_sim/uv_sim/mcu_sim.py:create_subscription` | HIL：转发 MCU 力 → `/auv/thrusters_cmd` |
@@ -133,6 +136,8 @@
 | `/zit6/state/status` | `zit6_interfaces/ZitStatus` | 订阅 | — | `basic_motion` | 两者 | `workspace_auv/src/uv_control/uv_control/basic_motion.py:create_subscription` | |
 | `/zit6/state/status` | `zit6_interfaces/ZitStatus` | 订阅 | — | `hw_manager` | ⏸HIL | `workspace_auv/src/uv_hm/uv_hm/hw_manager.py:create_subscription` | |
 | `/zit6/state/status` | `zit6_interfaces/ZitStatus` | 订阅 | — | `task_runner` | 两者 | `workspace_auv/src/uv_task/uv_task/task_runner.py:create_subscription` | |
+| `/zit6/state/status` | `zit6_interfaces/ZitStatus` | 订阅 | — | `agent`（`uv_agent`） | 两者 | `workspace_auv/src/uv_agent/uv_agent/agent_node.py:create_subscription` | 进 observation / 技能前置校验（`arm`/`control_level`） |
+| `/zit6/state/status` | `zit6_interfaces/ZitStatus` | 订阅 | — | `skill_server`（`uv_agent`） | 两者 | `workspace_auv/src/uv_agent/uv_agent/skill_server.py:create_subscription` | 进 observation / 技能前置校验（`arm`/`control_level`） |
 | `/zit6/state/zithbt` | `std_msgs/UInt32` | 发布 | `mcu_sim` | — | SIL | `workspace_sim/src/uv_sim/uv_sim/mcu_sim.py:create_publisher` | 心跳序号 |
 | `/zit6/state/zithbt` | `std_msgs/UInt32` | 订阅 | — | `hw_manager` | ⏸HIL | `workspace_auv/src/uv_hm/uv_hm/hw_manager.py:create_subscription` | 看门狗 |
 
@@ -144,6 +149,8 @@
 | `/basic_motion/pose_info` | `uv_msgs/PoseInfo` | 订阅 | — | `position` | 两者 | `workspace_auv/src/uv_perception/uv_perception/position.py:create_subscription` | 射线原点/姿态 |
 | `/basic_motion/pose_info` | `uv_msgs/PoseInfo` | 订阅 | — | `navigator` | 两者 | `workspace_auv/src/uv_nav/uv_nav/navigator.py:create_subscription` | 规划前的就绪条件 |
 | `/basic_motion/pose_info` | `uv_msgs/PoseInfo` | 订阅 | — | `task_runner` | 两者 | `workspace_auv/src/uv_task/uv_task/task_runner.py:create_subscription` | |
+| `/basic_motion/pose_info` | `uv_msgs/PoseInfo` | 订阅 | — | `agent`（`uv_agent`） | 两者 | `workspace_auv/src/uv_agent/uv_agent/agent_node.py:create_subscription` | agent 观测 / 技能运动前置；`skill_server` 再按 `pose_max_age_s`（默认 0.5 s）判新鲜度 |
+| `/basic_motion/pose_info` | `uv_msgs/PoseInfo` | 订阅 | — | `skill_server`（`uv_agent`） | 两者 | `workspace_auv/src/uv_agent/uv_agent/skill_server.py:create_subscription` | agent 观测 / 技能运动前置；`skill_server` 再按 `pose_max_age_s`（默认 0.5 s）判新鲜度 |
 | `/perception/detection/front_left` | `uv_msgs/DetectionArray` | 发布 | `vision` | — | 两者 | `workspace_auv/src/uv_perception/uv_perception/vision.py:create_publisher` | 4 通道之一（`{ch}` 展开） |
 | `/perception/detection/front_right` | `uv_msgs/DetectionArray` | 发布 | `vision` | — | 两者 | `workspace_auv/src/uv_perception/uv_perception/vision.py:create_publisher` | |
 | `/perception/detection/down_left` | `uv_msgs/DetectionArray` | 发布 | `vision` | — | 两者 | `workspace_auv/src/uv_perception/uv_perception/vision.py:create_publisher` | |
@@ -152,11 +159,18 @@
 | `/perception/detection/front_right` | `uv_msgs/DetectionArray` | 订阅 | — | `position` | 两者 | `workspace_auv/src/uv_perception/uv_perception/position.py:create_subscription` | |
 | `/perception/detection/down_left` | `uv_msgs/DetectionArray` | 订阅 | — | `position` | 两者 | `workspace_auv/src/uv_perception/uv_perception/position.py:create_subscription` | |
 | `/perception/detection/down_right` | `uv_msgs/DetectionArray` | 订阅 | — | `position` | 两者 | `workspace_auv/src/uv_perception/uv_perception/position.py:create_subscription` | |
+| `/perception/detection/front_left` | `uv_msgs/DetectionArray` | 订阅 | — | `agent`（`uv_agent`） | 两者 | `workspace_auv/src/uv_agent/uv_agent/agent_node.py:create_subscription` | 4 通道全部进 observation（`{cam}` f-string 展开） |
+| `/perception/detection/front_right` | `uv_msgs/DetectionArray` | 订阅 | — | `agent`（`uv_agent`） | 两者 | `workspace_auv/src/uv_agent/uv_agent/agent_node.py:create_subscription` | 同上 |
+| `/perception/detection/down_left` | `uv_msgs/DetectionArray` | 订阅 | — | `agent`（`uv_agent`） | 两者 | `workspace_auv/src/uv_agent/uv_agent/agent_node.py:create_subscription` | 同上 |
+| `/perception/detection/down_right` | `uv_msgs/DetectionArray` | 订阅 | — | `agent`（`uv_agent`） | 两者 | `workspace_auv/src/uv_agent/uv_agent/agent_node.py:create_subscription` | 同上 |
 | `/perception/detection/down_left` | `uv_msgs/DetectionArray` | 订阅 | — | `task_runner` | 两者 | `workspace_auv/src/uv_task/uv_task/task_runner.py:create_subscription` | 任务内联检测（`{cam}` 展开，仅下视两路） |
 | `/perception/detection/down_right` | `uv_msgs/DetectionArray` | 订阅 | — | `task_runner` | 两者 | `workspace_auv/src/uv_task/uv_task/task_runner.py:create_subscription` | |
 | `/perception/line/front_left` | `uv_msgs/LineState` | 订阅 | — | `task_runner` | 两者 | `workspace_auv/src/uv_task/uv_task/line_follower.py:create_subscription` | 巡线任务；订阅在 `LineFollower(self, p)` 里建立（`task_runner.py:1011`） |
 | `/perception/line/down_left` | `uv_msgs/LineState` | 订阅 | — | `task_runner` | 两者 | `workspace_auv/src/uv_task/uv_task/line_follower.py:create_subscription` | 同上 |
+| `/perception/line/down_left` | `uv_msgs/LineState` | 订阅 | — | `agent`（`uv_agent`） | 两者 | `workspace_auv/src/uv_agent/uv_agent/agent_node.py:create_subscription` | 进 observation（下视两路；`{cam}` f-string 展开） |
+| `/perception/line/down_right` | `uv_msgs/LineState` | 订阅 | — | `agent`（`uv_agent`） | 两者 | `workspace_auv/src/uv_agent/uv_agent/agent_node.py:create_subscription` | 同上 |
 | `/perception/aruco/ids` | `std_msgs/Int32MultiArray` | 订阅 | — | `task_runner` | 两者 | `workspace_auv/src/uv_task/uv_task/arrow_surfacer.py:create_subscription` | 上浮任务；订阅在 `ArrowSurfacer(self, p)` 里建立（`task_runner.py:1019`） |
+| `/perception/aruco/ids` | `std_msgs/Int32MultiArray` | 订阅 | — | `agent`（`uv_agent`） | 两者 | `workspace_auv/src/uv_agent/uv_agent/agent_node.py:create_subscription` | 进 observation |
 | `/perception/line/front_left` | `uv_msgs/LineState` | 发布 | `vision` | — | 两者 | `workspace_auv/src/uv_perception/uv_perception/vision.py:create_publisher` | 巡线状态（`{ch}` 展开） |
 | `/perception/line/front_right` | `uv_msgs/LineState` | 发布 | `vision` | — | 两者 | `workspace_auv/src/uv_perception/uv_perception/vision.py:create_publisher` | |
 | `/perception/line/down_left` | `uv_msgs/LineState` | 发布 | `vision` | — | 两者 | `workspace_auv/src/uv_perception/uv_perception/vision.py:create_publisher` | |
@@ -165,25 +179,66 @@
 | `/perception/objects` | `uv_msgs/ObjectPositionArray` | 发布 | `position` | — | 两者 | `workspace_auv/src/uv_perception/uv_perception/position.py:create_publisher` | 3D 世界坐标（含 `instance_id`） |
 | `/perception/objects` | `uv_msgs/ObjectPositionArray` | 订阅 | — | `navigator` | 两者 | `workspace_auv/src/uv_nav/uv_nav/navigator.py:create_subscription` | |
 | `/perception/objects` | `uv_msgs/ObjectPositionArray` | 订阅 | — | `task_runner` | 两者 | `workspace_auv/src/uv_task/uv_task/task_runner.py:create_subscription` | |
+| `/perception/objects` | `uv_msgs/ObjectPositionArray` | 订阅 | — | `agent`（`uv_agent`） | 两者 | `workspace_auv/src/uv_agent/uv_agent/agent_node.py:create_subscription` | agent 观测 / `align_to_class`、`approach_object` 技能输入（`skill_server` 侧按年龄过滤） |
+| `/perception/objects` | `uv_msgs/ObjectPositionArray` | 订阅 | — | `skill_server`（`uv_agent`） | 两者 | `workspace_auv/src/uv_agent/uv_agent/skill_server.py:create_subscription` | agent 观测 / `align_to_class`、`approach_object` 技能输入（`skill_server` 侧按年龄过滤） |
 
 ## 6. 任务与导航
 
 | 话题 | 消息类型 | 方向 | 发布者 | 订阅者 | 模式 | 证据 | 说明 |
 |---|---|---|---|---|---|---|---|
 | `/task/status` | `uv_msgs/TaskStatus` | 发布 | `task_runner` | — | 两者 | `workspace_auv/src/uv_task/uv_task/task_runner.py:create_publisher` | 1 Hz，任务进度 |
+| `/task/status` | `uv_msgs/TaskStatus` | 订阅 | — | `agent`（`uv_agent`） | 两者 | `workspace_auv/src/uv_agent/uv_agent/agent_node.py:create_subscription` | agent 观测 / 技能前置（任务列表在跑时 `skill_server` 不抢船） |
+| `/task/status` | `uv_msgs/TaskStatus` | 订阅 | — | `skill_server`（`uv_agent`） | 两者 | `workspace_auv/src/uv_agent/uv_agent/skill_server.py:create_subscription` | agent 观测 / 技能前置（任务列表在跑时 `skill_server` 不抢船） |
 | `/nav/path` | `uv_msgs/WaypointPath` | 发布 | `navigator` | — | 两者 | `workspace_auv/src/uv_nav/uv_nav/navigator.py:create_publisher` | 规划出的航点路径 |
+
+## 6.5 Agent 栈（`uv_agent`，MVP 2026-10-20）
+
+> 可选第 7 层：`agent`（决策）+ `skill_server`（技能执行）+ `agent_supervisor`（看门狗）。
+> 两个系统预设用 `enable_llm_agent` 门控，**默认关**。MVP 当前只在 SIL 验收；
+> 这些接口不依赖仿真，实机（⏸ 未验证）同构。服务/动作名与语义见 §7 与
+> `service_action_contract.md` §11–§13（ExecuteSkill / Trigger 服务 / 三层安全链）。
+>
+> **动态话题（不展开成契约行）**：`agent` 的 `RosImageSource`（`camera.py`，
+> `image_source:=ros` 时）订阅 `/auv/front_cam/stitched` 与 `/auv/down_cam/stitched`
+> （`DEFAULT_TOPICS`，可经 `topics` 配置覆盖）。话题名是**变量**传进
+> `create_subscription` 的，源码级校验只能看到占位符 `<dynamic:topic>`；其字面值就是
+> §2 已登记的两条 stitched 话题，故不重复登记。`image_source` 默认 `none`，实机用
+> `mjpeg`，这两条订阅只在 `ros` 模式下存在。
+
+| 话题 | 消息类型 | 方向 | 发布者 | 订阅者 | 模式 | 证据 | 说明 |
+|---|---|---|---|---|---|---|---|
+| `/agent/heartbeat` | `std_msgs/UInt32` | 发布 | `agent` | — | 两者 | `workspace_auv/src/uv_agent/uv_agent/agent_node.py:create_publisher` | 2 Hz，seq 自增；`agent_supervisor` 用它判断 agent 进程是否活着 |
+| `/agent/heartbeat` | `std_msgs/UInt32` | 订阅 | — | `agent_supervisor` | 两者 | `workspace_auv/src/uv_agent/uv_agent/supervisor.py:create_subscription` | 老化 > `heartbeat_timeout_s`（默认 1.5 s）⇒ FAILSAFE |
+| `/agent/status` | `std_msgs/String` | 发布 | `agent` | — | 两者 | `workspace_auv/src/uv_agent/uv_agent/agent_node.py:create_publisher` | 1 Hz JSON：`mission`（含 `running`/`phase`/`phase_age_s`/`deadline_in_s`/`active_skill`）/`step`/`backend`/`actuation_enabled`/`last_skill`；**freshness/deadline 由 agent 每次发布时重算** |
+| `/agent/status` | `std_msgs/String` | 订阅 | — | `agent_supervisor` | 两者 | `workspace_auv/src/uv_agent/uv_agent/supervisor.py:create_subscription` | mission deadline 过期、技能超客户端 deadline、thinking/acting 阶段卡死 ⇒ FAILSAFE（与心跳互补；进程活着但 mission 线程卡死） |
+| `/agent/actuation_enabled` | `std_msgs/Bool` | 发布 | `agent` | — | 两者 | `workspace_auv/src/uv_agent/uv_agent/agent_node.py:create_publisher` | **latched**（transient local）：agent 侧运动使能门；`/agent/enable`、`/agent/disable` 改它 |
+| `/agent/actuation_enabled` | `std_msgs/Bool` | 订阅 | — | `skill_server` | 两者 | `workspace_auv/src/uv_agent/uv_agent/skill_server.py:create_subscription` | 使能门第二路（与 `/skill/enable`、`/skill/disable` 等价，互相独立） |
+| `/skill/heartbeat` | `std_msgs/UInt32` | 发布 | `skill_server` | — | 两者 | `workspace_auv/src/uv_agent/uv_agent/skill_server.py:create_publisher` | 0.5 Hz；调试/看门狗用（MVP 无消费者） |
+| `/supervisor/status` | `std_msgs/String` | 发布 | `agent_supervisor` | — | 两者 | `workspace_auv/src/uv_agent/uv_agent/supervisor.py:create_publisher` | 失效状态 JSON（`{"failsafe": true, "heartbeat_age_s": …}`）；MVP 无消费者，靠日志排查 |
 
 ## 7. 服务与动作
 
 | 名称 | 类型 | 方向 | 服务端 | 客户端 | 模式 | 证据 | 说明 |
 |---|---|---|---|---|---|---|---|
-| `/basic_motion` | `uv_msgs/action/BasicMotion` | 动作 | `basic_motion` | `task_runner`、`check_dvl_frame.py` | 两者 | `workspace_auv/src/uv_control/uv_control/basic_motion.py:ActionServer` | 唯一运动入口；START 必须先发 |
+| `/basic_motion` | `uv_msgs/action/BasicMotion` | 动作 | `basic_motion` | `task_runner`、`skill_server`、`check_dvl_frame.py` | 两者 | `workspace_auv/src/uv_control/uv_control/basic_motion.py:ActionServer` | 唯一运动入口；START 必须先发。`skill_server` 是 MVP 起新增的第二个 ActionClient（2026-10-20） |
 | `/zit6/get_params` | `zit6_interfaces/srv/GetParams` | 服务 | `mcu_sim` | — | SIL | `workspace_sim/src/uv_sim/uv_sim/mcu_sim.py:create_service` | 返回全部 PID 通道（HIL：MCU 提供 ⏸） |
 | `/zit6/update_params` | `zit6_interfaces/srv/UpdateParams` | 服务 | `mcu_sim` | — | SIL | `workspace_sim/src/uv_sim/uv_sim/mcu_sim.py:create_service` | **只改运行时，不写回 `sim_pid.yaml`** |
 | `/nav/navigate_to` | `uv_msgs/srv/RunTask` | 服务 | `navigator` | — | 两者 | `workspace_auv/src/uv_nav/uv_nav/navigator.py:create_service` | 请求执行导航任务 |
 | `/task/run` | `uv_msgs/srv/RunTask` | 服务 | `task_runner` | — | 两者 | `workspace_auv/src/uv_task/uv_task/task_runner.py:create_service` | 启动任务/任务列表 |
 | `/task/stop` | `std_srvs/srv/Trigger` | 服务 | `task_runner` | — | 两者 | `workspace_auv/src/uv_task/uv_task/task_runner.py:create_service` | 中断当前任务 |
-| `/task/exec` | `uv_msgs/srv/ExecTask` | 服务 | `task_runner` | — | 两者 | `workspace_auv/src/uv_task/uv_task/task_runner.py:create_service` | 单条任务执行（**仅 `debug_mode:=true`**） |
+| `/task/exec` | `uv_msgs/srv/ExecTask` | 服务 | `task_runner` | — | 两者 | `workspace_auv/src/uv_task/uv_task/task_runner.py:create_service` | 单条任务执行（**仅 `debug_mode:=true`**）；与 `/task/execute` 互斥 |
+| `/skill/execute` | `uv_msgs/action/ExecuteSkill` | 动作 | `skill_server` | `agent` | 两者 | `workspace_auv/src/uv_agent/uv_agent/skill_server.py:ActionServer` | **技能执行唯一入口**（Agent 只能经它动船）；字段语义见 `service_action_contract.md` §11（`/task/execute` 同节） |
+| `/task/execute` | `uv_msgs/action/ExecuteSkill` | 动作 | `task_runner` | `agent`、`skill_server` | 两者 | `workspace_auv/src/uv_task/uv_task/task_runner.py:ActionServer` | 阻塞执行单个 `task_map` 任务并回传 `success/message/data_json`；与 `/task/exec`（服务）互斥 |
+| `/basic_motion/hold` | `std_srvs/srv/Trigger` | 服务 | `basic_motion` | `agent_supervisor` | 两者 | `workspace_auv/src/uv_control/uv_control/basic_motion.py:create_service` | 取消当前命令 + 原地保持（幂等）；锁存 estop 期间**忽略** hold（推力已是 0），返回成功并说明 |
+| `/basic_motion/estop` | `std_srvs/srv/Trigger` | 服务 | `basic_motion` | `agent_supervisor` | 两者 | `workspace_auv/src/uv_control/uv_control/basic_motion.py:create_service` | **锁存急停**：让当前命令让位 → 发 `CK_FORCE_BODY` 全 0；锁存期间新 goal 被 REJECT；幂等，解除只能靠 `clear_estop` |
+| `/basic_motion/clear_estop` | `std_srvs/srv/Trigger` | 服务 | `basic_motion` | `agent_supervisor` | 两者 | `workspace_auv/src/uv_control/uv_control/basic_motion.py:create_service` | 清锁存急停；未锁存时也返回成功（幂等） |
+| `/agent/enable` | `std_srvs/srv/Trigger` | 服务 | `agent` | 命令行 / GUI | 两者 | `workspace_auv/src/uv_agent/uv_agent/agent_node.py:create_service` | 打开 agent 侧运动使能门并发布 latched `/agent/actuation_enabled=true`（幂等） |
+| `/agent/disable` | `std_srvs/srv/Trigger` | 服务 | `agent` | 命令行 / GUI | 两者 | `workspace_auv/src/uv_agent/uv_agent/agent_node.py:create_service` | 关闭使能门并发布 `false`（幂等） |
+| `/agent/start` | `std_srvs/srv/Trigger` | 服务 | `agent` | 命令行 / GUI | 两者 | `workspace_auv/src/uv_agent/uv_agent/agent_node.py:create_service` | 启动 mission；要求已 enable 且 `mission` 非空，否则返回失败 |
+| `/agent/estop` | `std_srvs/srv/Trigger` | 服务 | `agent_supervisor` | 命令行 / GUI | 两者 | `workspace_auv/src/uv_agent/uv_agent/supervisor.py:create_service` | 操作员急停：锁存 FAILSAFE，调 `/basic_motion/estop` + `/task/stop` |
+| `/agent/resume` | `std_srvs/srv/Trigger` | 服务 | `agent_supervisor` | 命令行 / GUI | 两者 | `workspace_auv/src/uv_agent/uv_agent/supervisor.py:create_service` | 解除 FAILSAFE：重置心跳计时并调 `/basic_motion/clear_estop` |
+| `/skill/enable` | `std_srvs/srv/Trigger` | 服务 | `skill_server` | `agent`、命令行 | 两者 | `workspace_auv/src/uv_agent/uv_agent/skill_server.py:create_service` | 打开技能执行门（幂等；与 latched Bool 等价） |
+| `/skill/disable` | `std_srvs/srv/Trigger` | 服务 | `skill_server` | `agent`、命令行 | 两者 | `workspace_auv/src/uv_agent/uv_agent/skill_server.py:create_service` | 关闭技能执行门（幂等） |
 
 > **字段语义**（请求/响应每个字段是什么意思、什么条件下失败）不在本表，见
 > `docs/interfaces/service_action_contract.md`（T3b 建立，含引擎自带服务的登记与
