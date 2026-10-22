@@ -65,6 +65,7 @@ from uv_agent.observation import (ObservationConfig, build_observation,
                                   pose_state_from_pose_info,
                                   task_state_from_task_status, track_object_updates)
 from uv_agent.policy import PolicyConfig, decide, decision_to_record
+from uv_agent.phase_execution import PhaseExecution, CATALOG as PHASE_CATALOG, PHASES as LOCAL_PHASES, eligible as phase_eligible
 from uv_agent.prompts import PROMPT_VERSION
 from uv_agent.mission_guard import GUARDED_SKILLS, MissionGuard, motion_policy, map_pose
 from uv_agent.runtime_data import iso_now, resolve_writable_data_root
@@ -207,7 +208,7 @@ class AgentNode(Node):
 
         # ---- backend / camera / skill client -----------------------------
         self._backend = self._make_backend()
-        self._gate_review_backend = (review_backend(self._backend)
+        self._gate_review_backend = (review_backend(self._backend, (self._mission_profile or {}).get("gate_review"))
             if ((self._mission_profile or {}).get('gate_review') or {}).get('enabled') else None)
         self._blue_review_backend = (blue_review_backend(self._backend)
             if ((self._mission_profile or {}).get('blue_review') or {}).get('enabled') else None)
@@ -218,6 +219,9 @@ class AgentNode(Node):
         self._catalog = build_catalog(available_only=True)
         if self._mission_profile:
             self._catalog = [s for s in self._catalog if s["name"] in GUARDED_SKILLS]
+        self._fast_execution = bool((self._mission_profile or {}).get('execution', {}).get('phase_skills'))
+        if self._fast_execution:
+            self._catalog.append(PHASE_CATALOG)
         self._policy_cfg = PolicyConfig.from_mapping(self._backend_cfg.get("policy", {}))
         self._skill_client = ActionClient(self, ExecuteSkill, 'skill/execute')
         # Direct safety clients: used by /agent/disable and the mission
@@ -873,7 +877,9 @@ class AgentNode(Node):
 
         wait_limit = float(budget) + 15.0
         if remaining is not None:
-            wait_limit = min(wait_limit, remaining + 5.0)
+            # Motion is cancelled at the absolute deadline; terminal-state
+            # cleanup has its own allowance AFTER cancellation.
+            wait_limit = min(wait_limit, max(0., deadline - time.monotonic()))
         self._active_skill_handle = handle
         self._active_skill_name = skill
         self._skill_deadline = time.monotonic() + wait_limit
@@ -979,6 +985,7 @@ class AgentNode(Node):
                                 'elapsed_s': 0.0}
             self.get_logger().info('mission bootstrap: start completed')
             history = []
+            phase_execution = PhaseExecution()
             max_steps = self._max_steps
             deadline = time.monotonic() + float(self._mission_timeout_s)
             self._mission_deadline = deadline
@@ -1016,13 +1023,20 @@ class AgentNode(Node):
                     # Contact events and completed retreats are available before inference.
                     # Gate/drum visual transitions still wait for the current image assessment.
                     obs['mission_guard'] = (self._guard.update(obs)
-                        if isinstance(self._guard,FlareSequence) and self._guard.mode.startswith('flare_')
+                        if ((isinstance(self._guard,FlareSequence) and self._guard.mode.startswith('flare_'))
+                            or (self._fast_execution and self._guard.phase in LOCAL_PHASES))
                         else self._guard._context(obs))
+                execution_cfg = (self._mission_profile or {}).get('execution', {})
+                obs['compact_context'] = bool(execution_cfg.get('compact_context'))
+                obs['phase_execution_available'] = bool(self._fast_execution and phase_eligible(obs))
+                if obs['phase_execution_available']:
+                    obs['mission_guard']['allowed_skills'] = list(obs['mission_guard'].get('allowed_skills', [])) + ['execute_phase']
+                local_proposal = phase_execution.next(obs, self._guard) if phase_execution.remaining else None
                 gate_review = None
                 review_image = None
                 if (self._guard and self._gate_review_backend
                         and self._guard.review_eligible(obs)
-                        and deadline-time.monotonic() > 135):
+                        and deadline-time.monotonic() > self._gate_review_backend.config.timeout_s + 15):
                     self._set_phase('acting')
                     held = self._call_skill('hold', {}, timeout_s=8.)
                     if held.get('success') and not self._abort.is_set():
@@ -1047,9 +1061,25 @@ class AgentNode(Node):
                         if getattr(self._camera, 'name', '') == 'ros':
                             obs['model_image_layout'] = 'single_left'
                         obs['primary_vision'] = True
+                        obs['compact_context'] = bool(execution_cfg.get('compact_context'))
+                        obs['phase_execution_available'] = False
                         obs['mission_guard'] = self._guard._context(obs)
                         self._set_phase('thinking')
-                proposed,blue_review = self._decide_with_blue_review(obs,history,images)
+                macro_choice = None
+                if local_proposal is not None:
+                    proposed, blue_review = local_proposal, None
+                else:
+                    proposed,blue_review = self._decide_with_blue_review(obs,history,images)
+                inference_proposal = proposed
+                if proposed.skill == 'execute_phase':
+                    macro_choice = proposed.to_dict()
+                    accepted = self._fast_execution and phase_execution.arm(proposed.params.get('phase'), obs)
+                    from dataclasses import replace
+                    replacement = phase_execution.next(obs, self._guard) if accepted else None
+                    proposed = replace(proposed, skill=replacement.skill if replacement else 'hold',
+                                       params=dict(replacement.params) if replacement else {},
+                                       thought=proposed.thought)
+                local_substep = bool(local_proposal is not None or (macro_choice and phase_execution.remaining))
                 decision, guard_reason = proposed, ''
                 schema_recovery = (proposed.kind == 'safe_hold' and
                                    proposed.reason.startswith('invalid_output:'))
@@ -1078,7 +1108,13 @@ class AgentNode(Node):
                         fresh_obs['visual_assessment']['blue_drum']['source']='focused_vlm'
                     obs['visual_assessment'] = fresh_obs['visual_assessment']
                     fresh_obs['mission_guard'] = self._guard.update(fresh_obs)
-                    decision, guard_reason = self._guard.enforce(proposed, fresh_obs)
+                    if local_substep and not phase_execution.valid(fresh_obs, self._guard):
+                        from dataclasses import replace
+                        phase_execution.clear()
+                        decision = replace(proposed, kind='action', skill='hold', params={})
+                        guard_reason = 'Phase authorization changed after the final fresh observation; hold and return to the model.'
+                    else:
+                        decision, guard_reason = self._guard.enforce(proposed, fresh_obs)
                     if schema_recovery:
                         from dataclasses import replace
                         decision=replace(proposed,kind='action',skill='hold',params={})
@@ -1099,6 +1135,11 @@ class AgentNode(Node):
                            'model_images': [dict(role=role, **image_digest(data))
                                             for role, data in zip(('front', 'down'), images or [])],
                            'proposed_decision': proposed.to_dict(),
+                           'macro_choice': macro_choice, 'local_substep': local_substep,
+                           'inference': {'called': local_proposal is None,
+                                         'latency_ms': inference_proposal.latency_ms, 'usage': inference_proposal.usage,
+                                         'model': inference_proposal.model, 'backend': inference_proposal.backend,
+                                         'attempts': inference_proposal.attempts},
                            'guard_override': guard_reason,
                            'execution_observation': (fresh_obs if use_guard else obs)})
                 if blue_review is not None:
@@ -1161,13 +1202,18 @@ class AgentNode(Node):
                 if skill_name == 'remember':
                     res = self._remember(params)
                 else:
-                    res = self._call_skill(skill_name, params, deadline=deadline)
+                    action_deadline = min(deadline, phase_execution.deadline) if local_substep and phase_execution.remaining else deadline
+                    res = self._call_skill(skill_name, params, deadline=action_deadline)
+                    if local_substep and res.get('message') == 'deadline exhausted' and time.monotonic() < deadline:
+                        res = dict(res, message='phase execution budget exhausted')
                 self._last_skill = {
                     'name': skill_name, 'ok': bool(res.get('success')),
                     'message': str(res.get('message', '')),
                     'elapsed_s': round(time.monotonic() - started, 2),
                 }
                 record['skill_result'] = res
+                if local_substep and phase_execution.remaining:
+                    phase_execution.record_result(res)
                 if self._guard:
                     self._guard.record_result(decision, res)
                 logger.log_decision(record)

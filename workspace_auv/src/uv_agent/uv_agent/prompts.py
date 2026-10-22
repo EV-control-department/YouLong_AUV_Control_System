@@ -17,6 +17,8 @@ import base64
 import json
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
+from .compact_context import compact_observation, ROUTE_PROMPT
+
 __all__ = [
     "SYSTEM_PROMPT",
     "PROMPT_VERSION",
@@ -497,13 +499,28 @@ def build_messages(
     system_text = render_system_prompt(catalog, extra_system)
 
     obs = _observation_for_prompt(observation)
+    compact = bool(observation.get('compact_context'))
+    phase = (observation.get('mission_guard') or {}).get('phase')
+    route_context = compact and phase not in ('align', 'verify', 'blue_hover', 'flare_approach')
+    if compact:
+        obs = compact_observation(obs)
+    if route_context:
+        system_text = ROUTE_PROMPT + '\nAvailable skills:\n' + render_skill_catalog(catalog)
+        if extra_system:
+            system_text += '\n' + str(extra_system)
+    if compact:
+        system_text += ('\nEXECUTIVE SKILL: When phase_execution_available=true, prefer '
+                        'execute_phase with phase equal to mission_guard.phase for a clear stable '
+                        'route. It delegates up to four freshly checked local actions / 60 seconds '
+                        'and returns on phase/round/direction/origin/recovery change or failure. '
+                        'It cannot authorize visual gate entry, blind blue alignment, or flare contact.')
     try:
         obs_text = json.dumps(obs, ensure_ascii=False, separators=(",", ":"),
                               default=str)
     except Exception:  # noqa: BLE001 - never fail a decision on a bad dict
         obs_text = str(obs)
     user_text = "Current observation (JSON):\n" + obs_text
-    if observation.get('primary_vision'):
+    if observation.get('primary_vision') and not route_context:
         user_text += """
 PRIMARY VISUAL AUTHORITY: Inspect the attached images yourself. YOLO labels and
 boxes are fallible hints, not a veto. An obvious blue drum with no YOLO box still
@@ -575,6 +592,14 @@ when your current assessment is applied. Do not copy its visual uncertainty.
     if history_text:
         user_text += "\n" + history_text
     user_text += "\n\nReturn ONE complete JSON decision with thought, skill and params, or thought and final. In primary_vision align/verify/blue_hover include perception with the action. Never return thought alone."
+
+    if compact and observation.get('phase_execution_available'):
+        user_text += ('\nCURRENT EXECUTIVE OBJECTIVE (supersedes historical phase names): '
+                      + str(phase) + '. For the clear checked route choose '
+                      + json.dumps({'thought': 'Execute the current checked phase route.',
+                                    'skill': 'execute_phase', 'params': {'phase': phase}})
+                      + '. If a concrete current blocker prevents this, choose hold and name it. '
+                        'Do not repeat an earlier phase from history.\n')
 
     image_urls = _normalize_images(images)
     if image_urls:

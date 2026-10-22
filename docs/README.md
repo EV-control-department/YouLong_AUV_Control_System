@@ -167,3 +167,6 @@
 - [困难场景记录](agent/hard_scene_3615778749.md)
 - [分割模型训练](agent/sauvc_segmentation_training.md)
 - [定位几何质量](agent/vision_audit/localization_quality.md)
+
+- [十分钟完整流程的日志分析与Astra咨询](agent/ten_minute_execution_plan.md)
+- [Astra加速架构审阅](agent/ten_minute_astra_review.md)

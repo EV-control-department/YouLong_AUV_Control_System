@@ -78,3 +78,18 @@ def test_regular_fresh_second_frame_does_not_trigger_slow_escalation():
     guard.update(o)
     assert guard.aligned_frames==1
     assert not guard.review_eligible(o)
+
+
+def test_fast_review_is_bounded_without_changing_entry_evidence_or_primary():
+    for kind in ('online', 'local'):
+        primary=OpenAIBackend(BackendConfig(kind=kind,extra_body={
+            'enable_thinking':True,'thinking_budget':512,
+            'chat_template_kwargs':{'enable_thinking':True}},max_tokens=128))
+        reviewer=review_backend(primary,dict(enable_thinking=False,timeout_s=15,max_tokens=512))
+        extra=reviewer.config.extra_body
+        assert reviewer.config.timeout_s==15 and reviewer.config.max_tokens==512
+        assert reviewer.config.max_retries==0 and 'thinking_budget' not in extra
+        assert extra['chat_template_kwargs']['enable_thinking'] is False if kind=='local' else extra['enable_thinking'] is False
+        assert primary.config.extra_body['thinking_budget']==512
+        output=go();output['corridor_clear']=False
+        with pytest.raises(ValueError):parse_review(json.dumps(output))

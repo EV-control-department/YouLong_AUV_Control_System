@@ -1,0 +1,73 @@
+{
+  "buckets": {
+    "before_observation_s": 565.300253868103,
+    "decision_dispatch_s": 675.3841214179993,
+    "skill_wall_s": 616.3598804473877,
+    "gate_review_s": 557.6345,
+    "observation_other_s": 7.665753868103025
+  },
+  "skills": {
+    "move_body": {
+      "calls": 39,
+      "total_s": 413.47,
+      "median_s": 9.05
+    },
+    "turn_body": {
+      "calls": 19,
+      "total_s": 57.94,
+      "median_s": 0.87
+    },
+    "wait": {
+      "calls": 7,
+      "total_s": 2.21,
+      "median_s": 0.31
+    },
+    "hold": {
+      "calls": 6,
+      "total_s": 0.33,
+      "median_s": 0.05
+    },
+    "travel_world": {
+      "calls": 4,
+      "total_s": 85.2,
+      "median_s": 20.24
+    },
+    "align_to_class": {
+      "calls": 2,
+      "total_s": 21.7,
+      "median_s": 10.85
+    },
+    "look_at_point": {
+      "calls": 6,
+      "total_s": 24.84,
+      "median_s": 2.78
+    },
+    "bump_flare": {
+      "calls": 3,
+      "total_s": 10.67,
+      "median_s": 2.36
+    }
+  },
+  "stage_s": {
+    "dive": 10.747255802154541,
+    "transit": 76.87599992752075,
+    "acquire": 101.15700006484985,
+    "align": 635.7810001373291,
+    "cross": 277.5869996547699,
+    "blue_hover": 223.91799998283386,
+    "turn_to_return": 44.62400007247925,
+    "return_departure": 104.84800004959106,
+    "turn_to_forward": 73.12199997901917,
+    "flare_approach": 187.49100017547607,
+    "flare_retreat": 109.83299994468689,
+    "complete": 11.059999942779541
+  },
+  "prompt_tokens": {
+    "min": 10826,
+    "median": 11440.0,
+    "max": 12000
+  },
+  "backend_latency_rows": 56,
+  "guard_overrides": 59,
+  "row_count": 87
+}

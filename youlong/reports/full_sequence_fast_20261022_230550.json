@@ -1,0 +1,248 @@
+{
+  "run": "youlong/runs/20261022_230550_147568",
+  "episode": "youlong/episodes/2026-10-22T23-06-03_mission",
+  "final": true,
+  "final_decision": {
+    "status": "success",
+    "report": "Gate/drum cycle and blue-red-yellow flare contacts verified. Ball dislodgement was not scored."
+  },
+  "elapsed_s": 865.51,
+  "phase": "complete",
+  "gate_traversals": 4,
+  "blue_hover_checkpoints": 2,
+  "flare_completed": [
+    "blue",
+    "red",
+    "yellow"
+  ],
+  "steps": 59,
+  "actions": 58,
+  "model_calls": 55,
+  "macro_choices": 16,
+  "executed_macro_entries": 16,
+  "local_continuations": 4,
+  "model_latency_s": 277.77,
+  "guard_overrides": 31,
+  "skills": {
+    "move_body": {
+      "calls": 32,
+      "wall_s": 385.38897585868835
+    },
+    "turn_body": {
+      "calls": 7,
+      "wall_s": 50.34189581871033
+    },
+    "wait": {
+      "calls": 3,
+      "wall_s": 0.965862512588501
+    },
+    "hold": {
+      "calls": 3,
+      "wall_s": 0.10770535469055176
+    },
+    "travel_world": {
+      "calls": 2,
+      "wall_s": 81.10037112236023
+    },
+    "align_to_class": {
+      "calls": 2,
+      "wall_s": 22.10027575492859
+    },
+    "look_at_point": {
+      "calls": 6,
+      "wall_s": 17.91893720626831
+    },
+    "bump_flare": {
+      "calls": 3,
+      "wall_s": 6.775924205780029
+    }
+  },
+  "alignments": [
+    {
+      "success": true,
+      "code": "ALIGNED",
+      "steps": 200,
+      "updates": 200,
+      "requested_updates": 200,
+      "measurement_frames": 151,
+      "completion_basis": "target_updates",
+      "filtered_target_xy": [
+        23.353396343700236,
+        -4.641792520263481
+      ],
+      "travelled_m": 0.687,
+      "elapsed_s": 11.435
+    },
+    {
+      "success": true,
+      "code": "ALIGNED",
+      "steps": 200,
+      "updates": 200,
+      "requested_updates": 200,
+      "measurement_frames": 157,
+      "completion_basis": "target_updates",
+      "filtered_target_xy": [
+        23.359687164829975,
+        -4.637626328756403
+      ],
+      "travelled_m": 0.592,
+      "elapsed_s": 10.629
+    }
+  ],
+  "contacts": [
+    {
+      "id": 1,
+      "t": 1792682273.365234,
+      "color": "blue",
+      "body": "pole",
+      "force_n": 115.822
+    },
+    {
+      "id": 2,
+      "t": 1792682322.527437,
+      "color": "red",
+      "body": "pole",
+      "force_n": 160.982
+    },
+    {
+      "id": 3,
+      "t": 1792682404.1898167,
+      "color": "yellow",
+      "body": "ball",
+      "force_n": 0.952
+    }
+  ],
+  "failures": [],
+  "gate_reviews": [
+    {
+      "version": "2026-10-21.1",
+      "ok": true,
+      "decision": "go",
+      "reason": "The visual evidence confirms a clear, aligned approach to the gate. The red post is correctly on the left and the green post on the right for the forward leg. The path is clear of obstacles, satisfying the conditions for entry.",
+      "model": "Qwen/Qwen3.5-9B",
+      "latency_ms": 9877.9,
+      "usage": {
+        "prompt_tokens": 2610,
+        "completion_tokens": 198,
+        "total_tokens": 2808
+      },
+      "image_sha256": "d27fc6fbb755e3033b6de3e4af209b6f80c6fe2193ce688d19469c7d19e9aa2b",
+      "reasoning_requested": false,
+      "reasoning_returned": false,
+      "certainty": "high",
+      "opening_visible": true,
+      "both_boundaries_visible": true,
+      "correct_approach": true,
+      "aligned": true,
+      "corridor_clear": true,
+      "obstruction_visible": false,
+      "view": "left",
+      "post_centers": [
+        0.23,
+        0.77
+      ],
+      "evidence": "Clear forward view of the gate opening with red post on left and green post on right. The path is unobstructed, and the AUV is aligned with the corridor.",
+      "accepted": true
+    },
+    {
+      "version": "2026-10-21.1",
+      "ok": true,
+      "decision": "go",
+      "reason": "The visual evidence confirms a clear, aligned opening with both boundaries visible. The program's hesitation due to missing paired-frame evidence is overridden by the high certainty of the visible gate structure and clear path.",
+      "model": "Qwen/Qwen3.5-9B",
+      "latency_ms": 5132.3,
+      "usage": {
+        "prompt_tokens": 2511,
+        "completion_tokens": 189,
+        "total_tokens": 2700
+      },
+      "image_sha256": "1ff381978de9a89c364dcc933e129d3866dd0752329743551ca5897d86925962",
+      "reasoning_requested": false,
+      "reasoning_returned": false,
+      "certainty": "high",
+      "opening_visible": true,
+      "both_boundaries_visible": true,
+      "correct_approach": true,
+      "aligned": true,
+      "corridor_clear": true,
+      "obstruction_visible": false,
+      "view": "left",
+      "post_centers": [
+        0.16,
+        0.84
+      ],
+      "evidence": "Clear view of the gate opening with green post on left and red post on right. The path is unobstructed and the AUV is aligned for forward movement.",
+      "accepted": true
+    }
+  ],
+  "gate_milestones": [
+    {
+      "count": 1,
+      "step": 11,
+      "map_pose": [
+        18.52117705872836,
+        0.012616252422550739,
+        0.776,
+        0.46000000000000796
+      ],
+      "prior_cross_step": 10,
+      "prior_cross_success": true,
+      "entry_authority": "vlm_gate_review"
+    },
+    {
+      "count": 2,
+      "step": 23,
+      "map_pose": [
+        13.378874399691309,
+        -0.06053675749828361,
+        0.731,
+        177.95
+      ],
+      "prior_cross_step": 22,
+      "prior_cross_success": true,
+      "entry_authority": "vlm_gate_review"
+    },
+    {
+      "count": 3,
+      "step": 27,
+      "map_pose": [
+        18.56992383196245,
+        -0.056562878095724564,
+        0.768,
+        -0.7800000000000011
+      ],
+      "prior_cross_step": 26,
+      "prior_cross_success": true,
+      "entry_authority": "paired_visual_frames"
+    },
+    {
+      "count": 4,
+      "step": 37,
+      "map_pose": [
+        13.475159639169277,
+        0.01711086100138911,
+        0.766,
+        177.39
+      ],
+      "prior_cross_step": 36,
+      "prior_cross_success": true,
+      "entry_authority": "paired_visual_frames"
+    }
+  ],
+  "final_hold_verified": true,
+  "audit": {
+    "all_required_checkpoints_verified": true,
+    "baseline_commit": "d01ff4d",
+    "baseline_elapsed_s": 1857.1,
+    "reduction_percent": 53.4,
+    "within_900_s": true,
+    "within_600_s": false,
+    "same_online_model": "Qwen/Qwen3.5-9B",
+    "complete_successful_samples": 1,
+    "diagnostic_partial_runs": 3,
+    "payload_release_verified": false,
+    "ball_dislodgement_verified": false,
+    "physics_rate_steps_per_s": 100,
+    "measured_realtime_factor": null
+  }
+}

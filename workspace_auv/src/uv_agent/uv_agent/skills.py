@@ -1042,7 +1042,7 @@ class SkillExecutor:
                         target[2]-oz,pose[3]]
             try:self._safety_check(pose,target,'xyz',origin_provider)
             except SkillError as exc:return SkillResult(False,f'rejected: {exc}')
-            t=min(max(20.,self._estimate(BasicMotion.Goal.WTRAVEL,pose,target)),120.)
+            t=min(max(20.,self._estimate(BasicMotion.Goal.WTRAVEL,pose,target)),120.,timeout_s)
             monitor=make_pose_monitor(self.limits,pose_provider,origin_provider)
             return self._execute_basic(BasicMotion.Goal.WTRAVEL,target,t,cancel,
                                        label='travel_world',monitor=monitor)
@@ -1073,7 +1073,7 @@ class SkillExecutor:
                 self._safety_check(pose, target, 'rz', origin_provider)
             except SkillError as exc:
                 return SkillResult(False, f'rejected: {exc}')
-            t = min(max(8.0, abs(dyaw) * 0.35 + 3.0), 45.0)
+            t = min(max(8.0, abs(dyaw) * 0.35 + 3.0), 45.0, timeout_s)
             monitor = make_pose_monitor(self.limits, pose_provider, origin_provider)
             return self._execute_basic(BasicMotion.Goal.SET, target, t, cancel,
                                        axes='rz', label='turn_body',
@@ -1131,7 +1131,7 @@ class SkillExecutor:
                 self._safety_check(pose, target, 'rz', origin_provider)
             except SkillError as exc:
                 return SkillResult(False, f'rejected: {exc}')
-            t = min(max(10.0, abs(delta_yaw) * 0.35 + 4.0), 45.0)
+            t = min(max(10.0, abs(delta_yaw) * 0.35 + 4.0), 45.0, timeout_s)
             monitor = make_pose_monitor(self.limits, pose_provider, origin_provider)
             result = self._execute_basic(BasicMotion.Goal.SET, target, t, cancel,
                                         axes='rz', label='look_at_gate',
@@ -1174,7 +1174,7 @@ class SkillExecutor:
                 self._safety_check(pose, target, 'rz', origin_provider)
             except SkillError as exc:
                 return SkillResult(False, f'rejected: {exc}')
-            t = min(max(10.0, abs(delta_yaw) * 0.35 + 4.0), 80.0)
+            t = min(max(10.0, abs(delta_yaw) * 0.35 + 4.0), 80.0, timeout_s)
             monitor = make_pose_monitor(self.limits, pose_provider, origin_provider)
             return self._execute_basic(BasicMotion.Goal.SET, target, t, cancel,
                                        axes='rz', label='look_at_point',
@@ -1215,7 +1215,7 @@ class SkillExecutor:
             except SkillError as exc:
                 return SkillResult(False, f'rejected: {exc}')
             d = math.sqrt(p['dx'] ** 2 + p['dy'] ** 2 + p['dz'] ** 2)
-            t = min(max(SKILL_SPECS[name].timeout_s, 10.0 + d * 8.0), 120.0)
+            t = min(max(SKILL_SPECS[name].timeout_s, 10.0 + d * 8.0), 120.0, timeout_s)
             return self._execute_basic(BasicMotion.Goal.BMOVE, target, t, cancel,
                                        label=name, monitor=monitor)
         return SkillResult(False, f'rejected: skill {name} not executable')
