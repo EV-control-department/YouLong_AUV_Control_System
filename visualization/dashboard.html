@@ -31,6 +31,8 @@
     padding:3px 10px;color:var(--muted);white-space:nowrap;font-size:12px;
   }
   .pill b{color:var(--fg);font-weight:600}
+  #hardwareLamp{display:inline-block;width:15px;height:15px;border-radius:50%;background:#394653;vertical-align:middle;margin-right:6px;border:1px solid #60717e}
+  #pIndicator{max-width:290px;overflow:hidden;text-overflow:ellipsis}
   .pill.good{border-color:#2f5f45;color:var(--green)}
   .pill.warn{border-color:#6b5320;color:var(--yellow)}
   .pill.bad{border-color:#6b2a2a;color:var(--red)}
@@ -119,6 +121,7 @@
   <h1>游龙 · Agent 决策监控</h1>
   <div class="sub" id="episode">等待 episode…</div>
   <div class="pills">
+    <div class="pill" id="pIndicator" title="hw_manager 输出的灯光指令；硬件没有灯色回读"><span id="hardwareLamp"></span><span id="indicatorLabel">指示灯 · 等待状态</span></div>
     <div class="pill" id="pMode">source <b>—</b></div>
     <div class="pill" id="pBackend">backend <b>—</b></div>
     <div class="pill" id="pPhase">phase <b>—</b></div>
@@ -428,6 +431,32 @@
     return s.length > n ? s.slice(0,n-1)+"…" : s;
   }
 
+  let liveIndicator=null, indicatorReceived=0;
+  function renderIndicator(state){
+    liveIndicator=state.indicator||{};indicatorReceived=performance.now();
+    const fresh=liveIndicator.connected===true;
+    $("indicatorLabel").textContent=fresh ? `指示灯 · ${liveIndicator.label||"未知"} · ${liveIndicator.pattern||""}` : "指示灯 · 状态失联";
+    $("pIndicator").title=fresh ? `${liveIndicator.reason||""}；hw_manager 输出指令（非硬件灯色回读）` : "尚未收到硬件管理节点的最新灯态";
+    paintIndicator();
+  }
+  function paintIndicator(){
+    const i=liveIndicator||{}, dt=(performance.now()-indicatorReceived)/1000;
+    let code=null;
+    if(i.connected===true && Number(i.age_s)+dt<=1.5){
+      const segments=Array.isArray(i.segments)?i.segments:[];
+      const period=segments.reduce((sum,s)=>sum+(Number(s[0])||0),0);
+      if(period>0 && segments.every(s=>Number(s[0])>0 && [0,1,2,3].includes(s[1]))){
+        let phase=((Number(i.phase_elapsed_s)||0)+(Number(i.age_s)||0)+dt)%period;
+        for(const [duration,color] of segments){if(phase<duration){code=color;break;}phase-=duration;}
+      }else code=i.color;
+    }else if(liveIndicator){$("indicatorLabel").textContent="指示灯 · 状态失联";}
+    const colors={0:"#16202a",1:"#ff4242",2:"#42ed82",3:"#ffd136"};
+    const color=colors[code]||"#394653";
+    $("hardwareLamp").style.background=color;
+    $("hardwareLamp").style.boxShadow=code ? `0 0 13px ${color}` : "none";
+  }
+  setInterval(paintIndicator,50);
+
   function renderStatus(state){
     const st = state.status || {};
     const mission = st.mission || {};
@@ -563,6 +592,7 @@
         lastEpisode = state.episode; trail = [];
       }
       renderStatus(state);
+      renderIndicator(state);
       renderPrompt(state);
       renderLatest(state);
       renderMemory(state);

@@ -1,0 +1,95 @@
+{
+  "episode": "2026-10-22T18-22-08_mission",
+  "verified": "200 acknowledged continuous target updates followed directly by successful turn; no intervening hold or extra image confirmation",
+  "records": [
+    {
+      "mission_step": 17,
+      "ts": "2026-10-22T18:26:59.570+08:00",
+      "parsed_action": {
+        "skill": "align_to_class",
+        "params": {
+          "class": "blue_drump",
+          "camera": "down_left",
+          "timeout_s": 60.0
+        }
+      },
+      "skill_result": {
+        "success": true,
+        "message": "ALIGNED",
+        "data": {
+          "success": true,
+          "code": "ALIGNED",
+          "steps": 200,
+          "updates": 200,
+          "requested_updates": 200,
+          "measurement_frames": 103,
+          "completion_basis": "target_updates",
+          "filtered_target_xy": [
+            23.35445829065953,
+            -4.7110868795786205
+          ],
+          "travelled_m": 0.782,
+          "elapsed_s": 10.913
+        }
+      },
+      "guard_override": ""
+    },
+    {
+      "mission_step": 18,
+      "ts": "2026-10-22T18:27:14.643+08:00",
+      "parsed_action": {
+        "skill": "turn_body",
+        "params": {
+          "dyaw": -137.3
+        }
+      },
+      "skill_result": {
+        "success": true,
+        "message": "",
+        "data": {
+          "success": true,
+          "message": "",
+          "elapsed_s": 9.702446937561035,
+          "code": 0,
+          "final_pose": [
+            23.360563278198242,
+            -4.717710494995117,
+            0.14919282495975494,
+            -176.58209228515625
+          ]
+        }
+      },
+      "guard_override": ""
+    },
+    {
+      "mission_step": 19,
+      "ts": "2026-10-22T18:27:50.605+08:00",
+      "parsed_action": {
+        "skill": "move_body",
+        "params": {
+          "dx": 2.84,
+          "dy": -3.489,
+          "dz": 0.006,
+          "dyaw": 0
+        }
+      },
+      "skill_result": {
+        "success": true,
+        "message": "",
+        "data": {
+          "success": true,
+          "message": "",
+          "elapsed_s": 32.395042419433594,
+          "code": 0,
+          "final_pose": [
+            20.73947525024414,
+            -1.210398554801941,
+            0.1608944982290268,
+            178.00143432617188
+          ]
+        }
+      },
+      "guard_override": "turn not allowed in this phase"
+    }
+  ]
+}

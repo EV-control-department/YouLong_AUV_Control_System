@@ -188,6 +188,19 @@ SKILL_SPECS: dict[str, SkillSpec] = {
                      "min": -180.0, "max": 180.0},
         },
         motion=True, timeout_s=60.0),
+    "bump_flare": SkillSpec(
+        "bump_flare", "Contact the currently authorized colored flare using a bounded map target; hold immediately on actual simulator contact. Does not certify a ball drop.",
+        {"class":{"type":"str","required":True,"enum":["blue_stick","red_stick","yellow_stick"]},
+         "x":{"type":"number","required":True},"y":{"type":"number","required":True},
+         "z":{"type":"number","required":True},"permit_id":{"type":"str","default":""}},
+        motion=True,timeout_s=15.),
+    "travel_world": SkillSpec(
+        "travel_world", "Travel to an absolute map or odom position using WTRAVEL: turn toward the route, then translate. Never interpret the target as a body increment.",
+        {"x":{"type":"number","required":True},
+         "y":{"type":"number","required":True},
+         "z":{"type":"number","required":True},
+         "frame":{"type":"str","default":"map","enum":["map","odom"]}},
+        motion=True, timeout_s=90.0),
     "travel_body": SkillSpec(
         "travel_body",
         "机体系直线移动（BTRAVEL）：先转向行进方向、再直线走；dx 前、dy 右、dz 下。"
@@ -236,16 +249,12 @@ SKILL_SPECS: dict[str, SkillSpec] = {
         },
         motion=True, timeout_s=180.0),
     "align_to_class": SkillSpec(
-        "align_to_class", "对准某个类别的物体（委托 task_runner 的 align_class 任务）",
-        {
-            "class": {"type": "str", "required": True},
-            "instance": {"type": "int", "required": False, "default": 0},
-            "target_distance_m": {"type": "number", "required": False, "min": 0.0,
-                                  "max": 2.0},
-            "timeout_s": {"type": "number", "required": False, "default": 0.0},
-        },
-        motion=True, timeout_s=40.0, available=False,
-        unavailable_reason='task_runner 尚未注册 align_class（v1.5）'),
+        "align_to_class", "Track a confirmed blue drum with 200 continuous stereo-based position target updates. Does not wait for each target to be reached or require exact pixel centring. Success directly accepts the drum checkpoint.",
+        {"class":{"type":"str","required":True,"enum":["blue_drump"]},
+         "camera":{"type":"str","default":"down_left","enum":["down_left"]},
+         "timeout_s":{"type":"number","default":60.,"min":10.,"max":90.},
+         "permit_id":{"type":"str","default":"","internal":True}},
+        motion=True, timeout_s=90.0),
     "approach_object": SkillSpec(
         "approach_object", "接近距 AUV 最近的某类物体，并在 target_distance_m 处停住"
                            "（只做 SET 粗接近）",
@@ -262,7 +271,7 @@ SKILL_SPECS: dict[str, SkillSpec] = {
         {
             "dyaw": {"type": "number", "required": True, "min": -180.0, "max": 180.0},
         },
-        motion=True, timeout_s=20.0),
+        motion=True, timeout_s=60.0),
     "look_at_gate": SkillSpec(
         "look_at_gate",
         "转向门柱/门中点：优先使用 position 给出的 gate_red_stick / gate_green_stick，"
@@ -274,15 +283,15 @@ SKILL_SPECS: dict[str, SkillSpec] = {
         motion=True, timeout_s=20.0),
     "look_at_point": SkillSpec(
         "look_at_point",
-        "原地转向一个目标坐标（不改变 x/y/z），用于“看向 position 节点给出的物体”或"
-        "“先对准门中心”；frame='odom' 用里程计坐标，frame='map' 用 position 的世界坐标",
+        "Look toward an absolute point without translation. map uses surveyed/object map coordinates; odom is relative to START. allow_behind requires an explicitly authorized phase target, such as gate look-back or measured flare aiming.",
         {
             "x": {"type": "number", "required": True},
             "y": {"type": "number", "required": True},
             "frame": {"type": "str", "required": False, "default": "odom",
                       "enum": ["odom", "map"]},
+            "allow_behind":{"type":"bool","default":False},
         },
-        motion=True, timeout_s=20.0),
+        motion=True, timeout_s=80.0),
     "remember": SkillSpec(
         "remember",
         "Store a note or estimated map object position without moving the vehicle. "
@@ -394,15 +403,14 @@ def build_catalog(available_only: bool = True) -> list[dict]:
     """Return a JSON-serializable skill catalog for the system prompt.
 
     ``available_only`` is the production default: skills whose backend is not
-    implemented yet must not be advertised to the model (round-2 review: showing
-    ``align_to_class`` / ``get_snapshot`` teaches the model to call skills that
-    can only fail).
+    implemented yet must not be advertised to the model. Alignment is available
+    with a host-issued visual permit; get_snapshot still has no camera backend.
     """
     out = []
     for spec in SKILL_SPECS.values():
         if available_only and not spec.available:
             continue
-        params = copy.deepcopy(spec.params)
+        params = {k:copy.deepcopy(v) for k,v in spec.params.items() if not v.get("internal")}
         if spec.name == 'run_task':
             params['name']['enum'] = list(ALLOWED_TASK_NAMES)
             params['name']['desc'] = '允许的 task 名（白名单）'
@@ -492,6 +500,8 @@ def validate_skill_params(name: str, params: dict) -> dict:
                 raise SkillError(f"{pname}={val} < min {pspec['min']}")
             if "max" in pspec and val > pspec["max"]:
                 raise SkillError(f"{pname}={val} > max {pspec['max']}")
+        elif ptype == "bool":
+            if type(val) is not bool:raise SkillError(f"param {pname} must be bool")
         elif ptype == "int":
             if isinstance(val, bool) or not isinstance(val, int):
                 raise SkillError(f"param {pname} must be int")
@@ -844,13 +854,14 @@ class SkillExecutor:
         return True, '', wrapped.result if wrapped is not None else None
 
     def _basic_goal(self, cmd_type: int, target, timeout_s: float, *,
-                    axes: str = '', duration: float = 0.0):
+                    axes: str = '', duration: float = 0.0,update_only: bool = False):
         goal = BasicMotion.Goal()
         goal.cmd_type = cmd_type
         goal.axes = axes
         goal.target = [float(v) for v in target]
         goal.timeout = float(timeout_s)
         goal.duration = float(duration)
+        goal.update_only=bool(update_only)
         try:
             goal.hold_on_timeout = True      # added by MVP interface
         except AttributeError:               # older uv_msgs
@@ -859,8 +870,8 @@ class SkillExecutor:
 
     def _execute_basic(self, cmd_type: int, target, timeout_s: float,
                        cancel: Optional[threading.Event], *,
-                       axes: str = '', label: str = '', monitor=None):
-        goal = self._basic_goal(cmd_type, target, timeout_s, axes=axes)
+                       axes: str = '', label: str = '', monitor=None,update_only=False):
+        goal = self._basic_goal(cmd_type, target, timeout_s, axes=axes,update_only=update_only)
         ok, why, result = self._call_action(self.basic, goal, timeout_s, cancel,
                                             monitor=monitor)
         if not ok:
@@ -913,6 +924,60 @@ class SkillExecutor:
             self.node.get_logger().error(f'skill {name} exception: {exc}')
             return SkillResult(False, f'failed:{type(exc).__name__}:{exc}')
 
+    def _bump_flare(self,p,timeout_s,cancel,pose_provider,origin_provider):
+        permits=getattr(self,'flare_permit_provider',None)
+        contacts=getattr(self,'flare_contact_provider',None)
+        permit=permits(p) if permits else None
+        if not permit or contacts is None:return SkillResult(False,'fresh flare permit required')
+        current=_as_pose(pose_provider() if pose_provider else None)
+        origin=_as_pose(origin_provider() if origin_provider else None)
+        if current is None or origin is None:return SkillResult(False,'fresh pose/origin required')
+        a=math.radians(origin[3]);dx=p['x']-origin[0];dy=p['y']-origin[1]
+        target=(math.cos(a)*dx+math.sin(a)*dy,-math.sin(a)*dx+math.cos(a)*dy,p['z']-origin[2],current[3])
+        self._safety_check(current,target,'xyz',origin_provider)
+        began=time.time()
+        result=self._execute_basic(BasicMotion.Goal.SET,target,2.,cancel,
+                                   axes='xyzrz',label='bump_flare',update_only=True)
+        if not result.success:
+            self.hold_now();return result
+        deadline=time.monotonic()+min(timeout_s,15.)
+        monitor=make_pose_monitor(self.limits,pose_provider,origin_provider)
+        try:
+            while time.monotonic()<deadline:
+                if cancel is not None and cancel.is_set():return SkillResult(False,'cancelled')
+                reason=monitor() if monitor else None
+                if reason:return SkillResult(False,reason)
+                event=contacts(p['class'],began)
+                if event:return SkillResult(True,'CONTACT',{'contact':event,'ball_drop_verified':False})
+                time.sleep(.025)
+            return SkillResult(False,'NO_CONTACT',{'ball_drop_verified':False})
+        finally:self.hold_now()
+
+    def _align_to_class(self,p,timeout_s,cancel,pose_provider,origin_provider):
+        from uv_task.alignment import align_down
+        permits=getattr(self,'alignment_permit_provider',None)
+        targets=getattr(self,'alignment_target_provider',None)
+        permit=permits(p) if permits else None
+        if not permit or targets is None:
+            return SkillResult(False,'not_ready: fresh confirmed down-view permit required',{'code':'NO_VISUAL_PERMIT'})
+        current=_as_pose(pose_provider() if pose_provider else None)
+        origin=_as_pose(origin_provider() if origin_provider else None)
+        if current is None or origin is None:return SkillResult(False,'not_ready: fresh pose/origin required')
+        depth=float(permit['depth_m'])-origin[2]
+        def checked(cur,target):
+            try:self._safety_check(cur,target,'xyz',origin_provider)
+            except SkillError as exc:return str(exc)
+            checker=getattr(self,'alignment_path_check',None)
+            return checker(cur,target,permit) if checker else 'alignment path checker unavailable'
+        def move(target,remaining):
+            return self._execute_basic(BasicMotion.Goal.SET,target,min(remaining,2.),cancel,
+                                       axes='xyzrz',label='align_to_class',update_only=True).success
+        data=align_down(lambda:targets(p,permit),pose_provider,move,self.hold_now,
+                        cancelled=lambda:cancel is not None and cancel.is_set(),
+                        check_target=checked,timeout_s=min(timeout_s,p['timeout_s']),
+                        updates=200,depth=depth)
+        return SkillResult(data['success'],data['code'],data)
+
     def _safety_check(self, current, target, axes="", origin_provider=None):
         origin_z = None
         if origin_provider is not None:
@@ -957,11 +1022,30 @@ class SkillExecutor:
             return self._run_macro(p, timeout_s, cancel, pose_provider,
                                    objects_provider, camera_provider, depth,
                                    origin_provider)
+        if name == 'bump_flare':
+            return self._bump_flare(p,timeout_s,cancel,pose_provider,origin_provider)
         if name == 'align_to_class':
-            return SkillResult(False, 'not_ready: align_class not implemented')
+            return self._align_to_class(p,timeout_s,cancel,pose_provider,origin_provider)
         if name == 'approach_object':
             return self._approach_object(p, timeout_s, cancel, pose_provider,
                                          objects_provider, origin_provider)
+        if name == 'travel_world':
+            pose = _as_pose(pose_provider() if pose_provider else None)
+            if pose is None:return SkillResult(False,'not_ready: no fresh pose')
+            target=[p['x'],p['y'],p['z'],pose[3]]
+            if p.get('frame','map')=='map':
+                origin=_as_pose(origin_provider() if origin_provider else None)
+                if origin is None:return SkillResult(False,'not_ready: no valid odom origin')
+                ox,oy,oz,oyaw=origin;a=math.radians(oyaw)
+                dx,dy=target[0]-ox,target[1]-oy
+                target=[math.cos(a)*dx+math.sin(a)*dy,-math.sin(a)*dx+math.cos(a)*dy,
+                        target[2]-oz,pose[3]]
+            try:self._safety_check(pose,target,'xyz',origin_provider)
+            except SkillError as exc:return SkillResult(False,f'rejected: {exc}')
+            t=min(max(20.,self._estimate(BasicMotion.Goal.WTRAVEL,pose,target)),120.)
+            monitor=make_pose_monitor(self.limits,pose_provider,origin_provider)
+            return self._execute_basic(BasicMotion.Goal.WTRAVEL,target,t,cancel,
+                                       label='travel_world',monitor=monitor)
         if name == 'travel_body':
             pose = _as_pose(pose_provider() if pose_provider else None)
             if pose is None:
@@ -1081,7 +1165,7 @@ class SkillExecutor:
             # A position estimate behind the AUV is almost always stale/false
             # (e.g. a near false object while the gate is 16 m ahead).  Refuse
             # to spin 180 deg toward it; make the agent search forward instead.
-            if abs(delta_yaw) > 110.0:
+            if abs(delta_yaw) > 110.0 and not p.get('allow_behind', False):
                 return SkillResult(
                     False,
                     f'rejected: target behind AUV ({delta_yaw:.0f} deg); '
@@ -1090,7 +1174,7 @@ class SkillExecutor:
                 self._safety_check(pose, target, 'rz', origin_provider)
             except SkillError as exc:
                 return SkillResult(False, f'rejected: {exc}')
-            t = min(max(10.0, abs(delta_yaw) * 0.35 + 4.0), 45.0)
+            t = min(max(10.0, abs(delta_yaw) * 0.35 + 4.0), 80.0)
             monitor = make_pose_monitor(self.limits, pose_provider, origin_provider)
             return self._execute_basic(BasicMotion.Goal.SET, target, t, cancel,
                                        axes='rz', label='look_at_point',

@@ -58,7 +58,7 @@
 - yellow_flag / blue_stick / red_stick 等：当作“可能有细长柱状障碍物”，先侧向绕开；不确定时降低速度并扫描，不要撞。
 - 任何一个检测的 bbox 在画面中很大（近距离）时，先 nudge_body/travel_body 侧移，不要直冲。
 
-【position 3D 的边界】position 的 20° 视差门限意味着：**远处目标可能完全没有 objects**，这是正常的，不代表没有目标；远处请用 YOLO detections、门在 x≈16 的规则和 look_at_point 的方向信息，不要因为没有 objects 就停船。只有近距离/横向基线足够时才出现可靠 3D 坐标。
+【position 3D 的边界】position 的 5° 视差门限意味着：**远处目标可能完全没有 objects**，这是正常的，不代表没有目标；远处请用 YOLO detections、门在 x≈16 的规则和 look_at_point 的方向信息，不要因为没有 objects 就停船。只有近距离/横向基线足够时才出现可靠 3D 坐标。
 
 【look_at_point 的使用边界】只对**前方**目标使用 look_at_point（目标与当前航向夹角 <90°）；如果 objects 估计在身后/距离 <1 m，视为旧估计或误检，直接忽略并继续向前搜索，不要转身 180°，否则会朝反方向开走。
 

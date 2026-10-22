@@ -1230,3 +1230,84 @@ def test_restart_origin_rebases_command_target():
     bm.start()
     assert (bm.pose.x, bm.pose.y, bm.pose.z, bm.pose.rz) == (0, 0, 0, 0)
     assert (bm._target.x, bm._target.y, bm._target.z, bm._target.rz) == (0, 0, 0, 0)
+
+
+def test_world_travel_does_not_translate_after_failed_heading_stage():
+    from types import SimpleNamespace
+    bm=object.__new__(_load_basic_motion().BasicMotionNode)
+    bm.get_state=lambda:(SimpleNamespace(x=1,y=2,z=.2,rz=0),None,None)
+    bm.get_logger=lambda:SimpleNamespace(info=lambda *args:None)
+    calls=[]
+    bm._step_move_world=lambda *args,**kwargs:calls.append((args,kwargs)) or False
+    assert bm._travel_world(3,4,.2,timeout=10) is False
+    assert len(calls)==1 and calls[0][0][:3]==(1,2,.2)
+
+
+def test_world_travel_shares_one_deadline_between_turn_and_translation(monkeypatch):
+    from types import SimpleNamespace
+    module=_load_basic_motion();bm=object.__new__(module.BasicMotionNode)
+    bm.get_state=lambda:(SimpleNamespace(x=1,y=2,z=.2,rz=0),None,None)
+    bm.get_logger=lambda:SimpleNamespace(info=lambda *args:None)
+    ticks=iter([100.,106.]);monkeypatch.setattr(module.time,'monotonic',lambda:next(ticks))
+    calls=[];bm._step_move_world=lambda *args,**kwargs:calls.append(kwargs['timeout']) or True
+    assert bm._travel_world(3,4,.2,timeout=10) is True
+    assert calls==[10,4]
+
+
+def test_travel_intermediate_yaw_step_uses_shortest_angle_across_180(monkeypatch):
+    from types import SimpleNamespace
+    module=_load_basic_motion();bm=object.__new__(module.BasicMotionNode)
+    p=module.Coordinate(x=0,y=0,z=.2,rz=179)
+    bm.get_state=lambda:(p,p,None)
+    bm.get_logger=lambda:SimpleNamespace(info=lambda *a:None,warning=lambda *a:None)
+    bm._is_interrupted=lambda:False
+    bm._odom_to_body=lambda world:p.to_local_frame(world)
+    bm._calc_step_size=lambda angle:.25
+    monkeypatch.setattr(module.rclpy,'ok',lambda:True)
+    captured={}
+    class StopAfterStep(Exception):pass
+    def capture(**kwargs):
+        captured.update(kwargs)
+        raise StopAfterStep
+    bm.set_step=capture
+    with pytest.raises(StopAfterStep):bm._step_move_world(-1,-.01,.2,-179,timeout=5)
+    assert 0<captured['dyaw_deg']<=2
+
+
+def test_shallow_depth_goal_does_not_succeed_seven_centimetres_early(monkeypatch):
+    from types import SimpleNamespace
+    module=_load_basic_motion()
+    errors=iter([.07,.04,.02]);seen=[]
+    def error(_):
+        value=next(errors);seen.append(value)
+        return SimpleNamespace(x=0,y=0,z=value,rz=0)
+    node=SimpleNamespace(_target=None,_is_interrupted=lambda:False,_odom_to_body=error,
+                         get_logger=lambda:SimpleNamespace(info=lambda *a:None,warning=lambda *a:None))
+    monkeypatch.setattr(module.rclpy,'ok',lambda:True)
+    monkeypatch.setattr(module.time,'sleep',lambda _:None)
+    assert module.BasicMotionNode._wait_reached(node,timeout=1)
+    assert seen==[.07,.04,.02]
+
+
+def test_update_only_sets_new_position_before_previous_target_is_reached(ros_context):
+    node=_node()
+    try:
+        node.start()
+        for target in ((1.,0.,.2,0.),(1.5,.2,.2,0.),(2.,.3,.2,0.)):
+            goal=_set_goal(target);goal.update_only=True
+            _,handle=_run_to_completion(node,goal,timeout_s=1.)
+            assert handle.result.success
+            assert node._target.x==pytest.approx(target[0])
+        assert node.pose.x==0.  # No motion feedback was needed to update targets.
+        assert len(node.pub_setpoint.messages)==3
+    finally:node.destroy_node()
+
+
+def test_update_only_is_rejected_for_non_set_commands(ros_context):
+    node=_node()
+    try:
+        node.start();goal=_goal(BasicMotion.Goal.BMOVE,(1.,0.,0.,0.));goal.update_only=True
+        _,handle=_run_to_completion(node,goal,timeout_s=1.)
+        assert not handle.result.success and handle.result.code==BasicMotion.Result.INVALID
+        assert not node.pub_setpoint.messages
+    finally:node.destroy_node()

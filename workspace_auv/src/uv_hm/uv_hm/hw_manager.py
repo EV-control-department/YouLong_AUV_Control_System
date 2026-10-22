@@ -14,10 +14,14 @@ Responsibilities:
 """
 
 import threading
+import json
+import time
 
 import rclpy
 from rclpy.node import Node
-from std_msgs.msg import Float32MultiArray, UInt32
+from std_msgs.msg import Float32MultiArray, UInt32, UInt8, String
+from uv_msgs.msg import TaskStatus
+from uv_hm.indicator import Indicator
 
 from zit6_interfaces.msg import ZitStatus
 
@@ -78,6 +82,7 @@ class HwManagerNode(Node):
         #: this [s]; <=0 disables the watchdog (keeps the old behaviour of
         #: always sending, useful when basic_motion predates the heartbeat).
         self.declare_parameter('motion_heartbeat_timeout', 1.0)
+        self.declare_parameter('indicator_enabled',True)
 
         # ── Internal state ───────────────────────────────────────
         self._status_lock = threading.Lock()
@@ -121,6 +126,18 @@ class HwManagerNode(Node):
         # ── Timers ───────────────────────────────────────────────
         self._summary_timer = self.create_timer(1.0, self._summary_cb)
 
+        self._indicator=Indicator()
+        self._indicator_mcu_at=None
+        self._indicator_last_color=None;self._indicator_last_publish=0.
+        self._light_pub=self.create_publisher(UInt8,'/zit6/cmd/light',10)
+        self._indicator_status_pub=self.create_publisher(String,'/hw/indicator_status',10)
+        self._indicator_status_at=0.
+        self.create_subscription(String,'/agent/status',self._agent_indicator_cb,10)
+        self.create_subscription(String,'/supervisor/status',self._supervisor_indicator_cb,10)
+        self.create_subscription(UInt32,'/agent/heartbeat',lambda _:self._indicator.heartbeat(time.monotonic()),10)
+        self.create_subscription(UInt8,'/indicator/task_light',self._legacy_light_cb,10)
+        self.create_subscription(TaskStatus,'/task/status',self._indicator_task_cb,10)
+        self.create_timer(.05,self._indicator_tick)
         self.get_logger().info('HW Manager started')
         self.get_logger().info(
             f'  heartbeat_rate={hb_rate} Hz, '
@@ -133,6 +150,46 @@ class HwManagerNode(Node):
             f'  motion_heartbeat_timeout={motion_timeout}s '
             f'({"disabled" if motion_timeout <= 0 else "basic_motion heartbeat gates the MCU heartbeat"})')
         self._startup_phase = self.PHASE_WAITING_INS
+
+    def _agent_indicator_cb(self,msg):
+        try:self._indicator.agent_status(json.loads(msg.data),time.monotonic())
+        except (ValueError,TypeError):pass
+
+    def _supervisor_indicator_cb(self,msg):
+        try:
+            data=json.loads(msg.data)
+            if type(data.get('failsafe')) is bool:
+                self._indicator.supervisor_fault=str(data.get('reason','agent failsafe')) if data['failsafe'] else ''
+        except (ValueError,TypeError,AttributeError):pass
+
+    def _legacy_light_cb(self,msg):
+        if msg.data in (0,1,2,3):self._indicator.legacy=int(msg.data)
+
+    def _indicator_task_cb(self,msg):
+        self._indicator.task_busy=msg.status in (TaskStatus.STATUS_RUNNING,TaskStatus.STATUS_PAUSED)
+
+    def _indicator_tick(self):
+        if not self.get_parameter('indicator_enabled').value:return
+        now=time.monotonic();fault=''
+        with self._status_lock:
+            s=self._mcu_status
+            if self._indicator_mcu_at is not None:
+                if now-self._indicator_mcu_at>float(self.get_parameter('watchdog_timeout').value):fault='MCU status lost'
+                elif s.error_flags:fault=f'MCU error 0x{s.error_flags:X}'
+                elif 0<s.battery_voltage<float(self.get_parameter('battery_low_threshold').value):fault='battery low'
+            if self._motion_hb_suppressed:fault='basic_motion heartbeat lost'
+        state=self._indicator.tick(now,fault)
+        if state['color']!=self._indicator_last_color or now-self._indicator_last_publish>=1.:
+            self._light_pub.publish(UInt8(data=state['color']))
+            self._indicator_last_color=state['color'];self._indicator_last_publish=now
+        if now-self._indicator_status_at>=.5:
+            self._indicator_status_pub.publish(String(data=json.dumps(state)))
+            self._indicator_status_at=now
+
+    def destroy_node(self):
+        if hasattr(self,'_light_pub') and self.get_parameter('indicator_enabled').value:
+            self._light_pub.publish(UInt8(data=0))
+        return super().destroy_node()
 
     # ── Heartbeat ────────────────────────────────────────────────
 
@@ -207,6 +264,7 @@ class HwManagerNode(Node):
         with self._status_lock:
             old_phase = self._startup_phase
             self._mcu_status = msg
+            self._indicator_mcu_at=time.monotonic()
             self._last_status_time = self.get_clock().now()
 
             # Detect unexpected disarm

@@ -620,6 +620,10 @@ def build_observation(
         "mcu": _build_mcu(state.get("mcu"), current, cfg),
         "task": _build_task(state.get("task")),
         "objects": _build_objects(state.get("objects"), current, cfg),
+        **({"flare_contacts": state["flare_contacts"]}
+           if isinstance(state.get("flare_contacts"), Mapping)
+           and 0 <= current-float(state["flare_contacts"].get("stamp",0)) <= 1. else {}),
+        **({"camera_poses": state["camera_poses"]} if isinstance(state.get("camera_poses"),Mapping) else {}),
         "detection_stamps": {
             str(camera): _round(payload.get("stamp"), 6)
             for camera, payload in _map(state.get("detections")).items()

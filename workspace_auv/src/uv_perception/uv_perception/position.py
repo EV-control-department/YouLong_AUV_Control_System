@@ -73,10 +73,10 @@ CAM_PARAMS = {
 
 MIN_BASELINE = 0.1  # minimum baseline between ray origins (meters)
 MIN_PAIR_BASELINE = 0.08  # minimum 3D baseline for a valid triangulation pair
-MIN_PARALLAX_DEG = 20.0  # smaller parallax => depth is ill-conditioned; reject pair
-# With a 0.1 m stereo baseline, 20 deg only holds within ~0.29 m; farther objects
-# need AUV lateral motion (0.3-0.4 m gives ~20 deg only within ~1 m).  This is
-# deliberate: better no 3D estimate than a confidently wrong near-biased one.
+MIN_PARALLAX_DEG = 5.0  # configurable minimum angular separation for depth recovery
+# With a 0.1 m stereo baseline, 5 deg holds only within about 1.15 m.
+# More distant targets still need translation to increase effective baseline;
+# geometry quality, forward-ray and innovation checks remain independent.
 MAX_DISTANCE = 50.0  # maximum object distance (meters)
 MIN_RAYS_FOR_INTERSECTION = 3
 
@@ -158,6 +158,7 @@ class PositionNode(Node):
             'red_stick': 'front', 'blue_stick': 'front',
             'yellow_flag': 'front', 'yellow_stick': 'front',
             'red_drump': 'down', 'blue_drump': 'down',
+            'pinger': 'down',
         }
 
         # Robot pose (NED)
@@ -217,7 +218,11 @@ class PositionNode(Node):
         names = set(self._class_names.values())
         self._multi_instance_classes = set(MULTI_INSTANCE_CLASSES)
         if {'red_drump', 'gate_red_stick'} <= names:
-            self._multi_instance_classes = {4}      # SAUVC: only red drums repeat
+            self._multi_instance_classes = {4}      # SAUVC red drums, plus optional ball class below
+            for class_id, name in self._class_names.items():
+                if name == 'golf_ball':
+                    self._multi_instance_classes.add(class_id)
+                    self._max_instances_per_class.setdefault(class_id, 3)
         raw_multi = os.environ.get('AUV_MULTI_INSTANCE_CLASSES_JSON', '').strip()
         if raw_multi:
             try:
@@ -464,6 +469,8 @@ class PositionNode(Node):
         Rays are grouped by (class_id, camera_pair) where camera_pair is 'front' or 'down'
         so left and right channels of the same stereo pair contribute to the same queue.
         """
+        if not self._pose_received:
+            return
         cp = self._cam_params[camera]
         fx, fy = cp['fx'], cp['fy']
         cx, cy = cp['cx'], cp['cy']

@@ -101,6 +101,7 @@ def generate_launch_description():
                     'laser_attenuation_c')},
                 when='enable_mcu'),
         include('uv_control', 'control_launch.py', when='enable_motion'),
+        include('uv_hm','hm_launch.py',arguments={'enable_agent':'false'},when='enable_motion'),
         include('uv_perception', 'perception_launch.py',
                 arguments={
                     'sim_mode': 'true',

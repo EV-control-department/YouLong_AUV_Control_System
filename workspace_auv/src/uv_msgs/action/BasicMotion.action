@@ -33,6 +33,7 @@ float32 duration     # 秒，仅速度/推力类使用：>0 保持该命令这�
 # ── 以下为追加字段（MVP 2026-10-20，契约见 docs/agent/mvp_interfaces.md §2）──
 # 旧字段语义不变；追加字段默认值 = 旧行为。
 bool hold_on_timeout # true: 超时先原地 hold 再 abort；false=现行为（超时不停船）
+bool update_only     # 仅 SET：写入位置目标后立即成功返回，不等到位；用于连续视觉闭环。
 ---
 # Result
 bool success

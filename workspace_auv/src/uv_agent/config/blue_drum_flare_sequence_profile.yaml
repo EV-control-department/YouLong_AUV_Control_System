@@ -1,0 +1,125 @@
+name: rescue_blue_drum_cycle_detailed_segmentation
+rulebook: https://sauvc.org/rulebook/
+rulebook_version: 6.1.0
+class_names:
+  0: blue_drump
+  1: blue_stick
+  2: gate_green_stick
+  3: gate_red_stick
+  4: red_drump
+  5: red_stick
+  6: yellow_flag
+  7: yellow_stick
+  8: golf_ball
+  9: start_frame
+  10: pinger
+survey:
+  source: static_prelaunch_rounded_detailed_arena_survey
+  frame: map
+  pool:
+    x_min: 0.0
+    x_max: 25.0
+    y_min: -8.0
+    y_max: 8.0
+    bottom_z: 1.2
+    depth_error_m: 0.1
+  gate:
+    x: 16.0
+    y: 0.0
+    x_error_m: 1.5
+    y_error_m: 1.0
+    width_m: 1.5
+    opening_height_m: 1.0
+  target_area:
+    x: 24.0
+    y: -5.0
+    error_m: 2.0
+  obstacles:
+  - name: orange_flare
+    x: 6.0
+    y: -1.0
+    radius_m: 0.15
+    error_m: 1.0
+  - name: blue_flare
+    x: 11.0
+    y: -1.0
+    radius_m: 0.15
+    error_m: 1.0
+  - name: red_flare
+    x: 14.0
+    y: -2.0
+    radius_m: 0.15
+    error_m: 1.0
+  - name: yellow_flare
+    x: 12.0
+    y: 4.0
+    radius_m: 0.15
+    error_m: 1.0
+vehicle:
+  half_length_m: 0.6
+  radius_m: 0.25
+  half_height_m: 0.15
+mission:
+  flare_sequence:
+    front_stereo_filter_alpha: 0.25
+    order: [blue, red, yellow]
+    contact_depth_m: 0.72
+  alignment:
+    hfov_deg: 87.19
+    camera_offset_z_m: 0.23
+  agent_selects_distance: true
+  search_command_depth_tolerance_m: 0.15
+  cross_command_depth_tolerance_m: 0.06
+  cross_centerline_tolerance_m: 0.18
+  motion_policy:
+    enabled: true
+    world_travel_max_m: 4.5
+    turn_max_deg: 180.0
+    turn_finish_tolerance_deg: 6.0
+    transit_boundary_overlap_m: 0.75
+    clear_gate_in_one_route: true
+    parallel_blue_review: true
+    camera_settle_max_s: 0.6
+  crossing_completion: entry_permit_and_odometry
+  passage_exit_offset_m: 1.0
+  max_translation_m:
+    dive: 1.0
+    transit: 4.5
+    acquire: 4.0
+    align: 0.65
+    cross: 4.5
+    observe: 4.5
+  search_depth_m: 0.75
+  crossing_depth_m: 0.78
+  blue_hover_depth_m: 0.2
+  require_full_drum_view: false
+  transit_end_x: 10.0
+  bypass_y: 1.5
+  staging_x: 13.0
+  observation_min_x: 20.0
+  max_observation_x: 24.2
+  recovery:
+    enabled: true
+    max_attempts_per_stage: 2
+    stall_steps: 6
+    invalid_output_retries: 4
+    verify_lookback: true
+    extra_steps:
+      verify: 24
+  stage_steps:
+    dive: 4
+    transit: 16
+    acquire: 30
+    align: 10
+    cross: 16
+    verify: 4
+    observe: 10
+    complete: 3
+task: blue_drum_flare_sequence
+gate_review:
+  enabled: true
+  trigger_after_steps: 2
+  max_calls: 2
+
+blue_review:
+  enabled: true

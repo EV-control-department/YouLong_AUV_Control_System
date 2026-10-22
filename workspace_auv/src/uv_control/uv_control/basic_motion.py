@@ -213,7 +213,7 @@ def fuse_target_axes(axes: str, value, previous) -> tuple:
 # ═════════════════════════════════════════════════════════════════════════════
 TOL_X = 0.1     # X 轴容差 (米)
 TOL_Y = 0.1     # Y 轴容差 (米)
-TOL_Z = 0.1     # Z 轴容差 (米)
+TOL_Z = 0.025   # Depth must converge within 2.5cm before a shallow-view goal succeeds.
 TOL_RZ = 5.0    # Yaw 轴容差 (度)
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -1040,7 +1040,7 @@ class BasicMotionNode(Node):
             step_along = base_step * math.exp(-LATERAL_LAMBDA * abs(e_lateral))
 
             dz_total = target_z - p.z
-            drz_total = target_yaw_degree - p.rz
+            drz_total = wrap_deg(target_yaw_degree - p.rz)
             steps_remaining = max(1, math.ceil(dist_xy / base_step))
 
             step_z = dz_total / steps_remaining
@@ -1223,6 +1223,7 @@ class BasicMotionNode(Node):
         BTRAVEL (dx=dy=0, dz!=0) see a stale horizontal error and rotate 180°
         before diving; that was observed as an "unexplained large turn".
         """
+        deadline = time.monotonic() + max(0.0, float(timeout))
         p, _, _ = self.get_state()
         target_x = x_w
         target_y = y_w
@@ -1236,14 +1237,17 @@ class BasicMotionNode(Node):
             self.get_logger().info(
                 f'直线移动 第一阶段(转向): 目标朝向{target_yaw:.1f}°, '
                 f'当前朝向{p.rz:.1f}°')
-            self._step_move_world(p.x, p.y, p.z, target_yaw,
-                                  timeout=timeout)
+            turned = self._step_move_world(p.x, p.y, p.z, target_yaw,
+                                            timeout=timeout)
+            remaining = deadline-time.monotonic()
+            if not turned or remaining <= 0:
+                return False
             self.get_logger().info(
                 f'直线移动 第二阶段(前进): 目标=({target_x:.2f}, {target_y:.2f}), '
                 f'距离={dist_xy:.2f}m')
             return self._step_move_world(
                 target_x, target_y, target_z, target_yaw,
-                timeout=timeout)
+                timeout=remaining)
         else:
             self.get_logger().info(
                 f'直线移动: 距离过短({dist_xy:.3f}m), 直发深度/偏航')
@@ -1390,6 +1394,10 @@ class BasicMotionNode(Node):
                 "odom origin not set, call start() first", start_time)
 
         x, y, z, yaw = req.target
+        if req.update_only and req.cmd_type != BasicMotion.Goal.SET:
+            goal_handle.abort()
+            return self._make_result(BasicMotion.Result.INVALID,False,
+                                     'update_only requires SET',start_time)
         timeout = self.effective_timeout(req.timeout)
         if req.timeout <= 0:
             self.get_logger().info(
@@ -1429,7 +1437,11 @@ class BasicMotionNode(Node):
             tx, ty, tz, tyaw = fuse_target_axes(
                 req.axes, (x, y, z, yaw), (t.x, t.y, t.z, t.rz))
             self._action_target = {'x': tx, 'y': ty, 'z': tz, 'yaw': tyaw}
-            success = self.setxyzrz(tx, ty, tz, tyaw, timeout=timeout)
+            if req.update_only:
+                self.set_world(tx,ty,tz,tyaw)
+                success=True
+            else:
+                success = self.setxyzrz(tx, ty, tz, tyaw, timeout=timeout)
 
         elif req.cmd_type == BasicMotion.Goal.WMOVE:
             tx, ty, tz, trz = fuse_target_axes(

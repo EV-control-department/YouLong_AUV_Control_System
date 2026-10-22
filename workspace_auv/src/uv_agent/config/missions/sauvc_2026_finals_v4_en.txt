@@ -47,7 +47,7 @@ PERCEPTION AND RELIABILITY
 - If two or more estimates of the same class conflict (in SAUVC every class except red_drump has exactly one physical object), the estimate has not converged: translate sideways to create parallax, wait, then remember a new estimate.
 - Use remember to store an estimated object position/notes. Memory in the next observation is an estimate, not truth.
 
-POSITION 3D LIMITS: with min_parallax_deg=20, far targets may have NO objects entry at all. That is normal, not evidence that nothing exists. At range use YOLO detections, the gate-at-x=16 rule, and look_at_point bearing; do not stop just because objects is empty. Reliable 3D coordinates appear only up close or after enough lateral baseline.
+POSITION 3D LIMITS: with min_parallax_deg=5, far targets may have NO objects entry at all. That is normal, not evidence that nothing exists. At range use YOLO detections, the gate-at-x=16 rule, and look_at_point bearing; do not stop just because objects is empty. Reliable 3D coordinates appear only up close or after enough lateral baseline.
 
 LOOK_AT_POINT LIMIT: only look at a target AHEAD (bearing within about 90 deg of current heading). If an objects estimate is behind the AUV or closer than 1 m, treat it as stale/false: ignore it and continue searching forward. Never spin 180 deg toward a near false estimate, or you will drive away from the gate.
 

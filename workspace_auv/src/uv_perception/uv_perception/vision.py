@@ -35,6 +35,7 @@ from rclpy.node import Node
 from sensor_msgs.msg import Image
 from std_msgs.msg import Header, Int32MultiArray, String
 from uv_perception.gate_evidence import image_gate_evidence
+from uv_perception.segmentation_geometry import class_name, instance_geometry
 
 from uv_msgs.msg import Detection, DetectionArray, LineState
 
@@ -65,7 +66,6 @@ DOWN_CAMERA_RESOLUTION = (1920, 1080)   # width, height (实机实测 3840x1080 
 FRONT_CAPTURE_RESOLUTION = (2560, 960)
 DOWN_CAPTURE_RESOLUTION = (3840, 1080)
 
-PIPE_CLASS_ID = 3                # 实机模型: pipe=3
 MAX_RED_DRUMS = 3  # physical scene has exactly three red drums
 PIPE_CONFIDENCE = 0.7            # pipe 单独的高置信度阈值 (巡线目标需可靠)
 
@@ -89,8 +89,8 @@ CONFIDENCE = 0.55
 
 ENABLE_UNDISTORT = True              # 是否执行相机去畸变
 ENABLE_GORTC = True                 # 启动 go2rtc 转发客户端视频
-GORTC_HTTP_PORT = 1984               # go2rtc 对外 HTTP/WebRTC API 端口
-VISION_MJPEG_PORT = 8090             # vision 提供给 go2rtc 的本地 MJPEG 端口
+GORTC_HTTP_PORT = int(os.environ.get('YOULONG_GORTC_HTTP_PORT', '1984'))
+VISION_MJPEG_PORT = int(os.environ.get('YOULONG_MJPEG_PORT', '8090'))
 GORTC_EXECUTABLE = 'go2rtc'
 STREAM_ANNOTATED = True              # 通过 go2rtc 额外提供带检测框的视频
 
@@ -408,6 +408,7 @@ class VisionNode(Node):
             self._active_channels.add(f'{cam}_right')
         self.pub_det = {}
         self.pub_gate_evidence = self.create_publisher(String, '/perception/gate_evidence', 10)
+        self.pub_instance_geometry = self.create_publisher(String, '/perception/instance_geometry', 10)
         self.pub_line = {}
         for ch in sorted(self._active_channels):
             self.pub_det[ch] = self.create_publisher(DetectionArray, f'/perception/detection/{ch}', 10)
@@ -649,9 +650,9 @@ class VisionNode(Node):
                 try:
                     self._red_drum_ids = {
                         int(k) for k, v in dict(names).items()
-                        if str(v) == 'red_drump'} or {4}
+                        if str(v) == 'red_drump'}
                 except Exception:
-                    self._red_drum_ids = {4}
+                    self._red_drum_ids = set()
                 self.get_logger().info(
                     f'vision red_drump ids={sorted(self._red_drum_ids)}, '
                     f'max per frame={MAX_RED_DRUMS}')
@@ -914,8 +915,8 @@ class VisionNode(Node):
                 det = Detection()
                 det.class_id = int(boxes.cls[i])
                 det.confidence = float(boxes.conf[i])
-                # pipe 单独高置信度阈值 — 低置信度 pipe 丢弃,避免误检
-                if det.class_id == PIPE_CLASS_ID and det.confidence < PIPE_CONFIDENCE:
+                name = class_name(self._model.names, det.class_id)
+                if name == 'pipe' and det.confidence < PIPE_CONFIDENCE:
                     continue
                 x1, y1, x2, y2 = boxes.xyxy[i].tolist()
                 det.bbox_x1 = x1
@@ -924,19 +925,25 @@ class VisionNode(Node):
                 det.bbox_y2 = y2
                 det.pixel_x = (x1 + x2) / 2.0
                 det.pixel_y = (y1 + y2) / 2.0
-                det_array.detections.append(det)
-
-                if det.class_id == 3 and masks is not None and len(masks.xy) > i:
+                poly = None
+                if masks is not None and len(masks.xy) > i:
                     poly = masks.xy[i].astype(np.float32)
-                    polygons.append(poly)
-                    
+                    if len(poly) < 3:
+                        poly = None
+                if poly is not None:
+                    geometry = instance_geometry(poly, name, cv_img.shape, (x1, y1, x2, y2))
+                    if geometry:
+                        det.pixel_x, det.pixel_y = geometry['pixel']
+                        debug_info.setdefault('instances', []).append(dict(
+                            geometry, class_id=det.class_id, confidence=det.confidence))
+                det_array.detections.append(det)
+                polygons.append(poly)
+                if name == 'pipe' and poly is not None:
                     # 寻找面积最大的 pipe contour 作为主导巡线目标
                     area = cv2.contourArea(poly)
                     if area > max_pipe_area and area >= self._line_contour_min_area:
                         max_pipe_area = area
                         best_pipe_poly = poly
-                else:
-                    polygons.append(None)
 
         # ── 管道状态数学提取及 Kalman 滤波 (迁移自仿真) ──
         height, width = cv_img.shape[:2]
@@ -999,6 +1006,10 @@ class VisionNode(Node):
             line_state.heading_error_deg = float(filtered_heading)
             line_state.area_ratio = float(max_pipe_area / (height * width))
 
+        self.pub_instance_geometry.publish(String(data=json.dumps({
+            'camera': camera_name,
+            'stamp': header.stamp.sec + header.stamp.nanosec*1e-9,
+            'instances': debug_info.get('instances', [])})))
         return det_array, polygons, line_state, debug_info
 
     def _draw_boxes(self, cv_img, det_array: DetectionArray, polygons: list, line_state: LineState, debug_info: dict):
@@ -1010,22 +1021,26 @@ class VisionNode(Node):
         for i, det in enumerate(det_array.detections):
             x1, y1 = int(det.bbox_x1), int(det.bbox_y1)
             x2, y2 = int(det.bbox_x2), int(det.bbox_y2)
-            color = (0, 165, 255) if det.class_id == 3 else (0, 255, 0)
+            name = class_name(self._model.names, det.class_id)
+            color = (0, 165, 255) if name == 'pipe' else (0, 255, 0)
 
-            if det.class_id == 3 and polygons and i < len(polygons) and polygons[i] is not None:
+            if polygons and i < len(polygons) and polygons[i] is not None:
                 poly = polygons[i].astype(np.int32)
                 cv2.fillPoly(overlay, [poly], color)
                 cv2.polylines(annotated, [poly], isClosed=True, color=color, thickness=2)
             else:
                 cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 2)
 
-            label = f'{det.class_id}:{det.confidence:.2f}'
+            label = f'{name}:{det.confidence:.2f}'
             cv2.putText(annotated, label, (x1, max(y1 - 5, 10)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
 
         cv2.addWeighted(overlay, 0.4, annotated, 0.6, 0, annotated)
 
         # ── 绘制巡线状态 (迁移自仿真) ──
         cv2.line(annotated, (width // 2, 0), (width // 2, height), (255, 255, 255), 1)
+        names = self._model.names
+        if 'pipe' not in (names.values() if isinstance(names, dict) else names):
+            return annotated
         
         if line_state.detected:
             if 'box_pts' in debug_info:

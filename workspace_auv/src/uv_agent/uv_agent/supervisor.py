@@ -200,6 +200,7 @@ class AgentSupervisorNode(Node):
         self._agent_status = None
         self._agent_status_at = None
         self._call('basic_motion/clear_estop', 'operator-resume')
+        self.pub_status.publish(String(data=json.dumps({'failsafe':False,'reason':'operator resume'})))
         resp.success = True
         resp.message = 'resume requested (clear_estop called)'
         self.get_logger().warning('/agent/resume called by operator')

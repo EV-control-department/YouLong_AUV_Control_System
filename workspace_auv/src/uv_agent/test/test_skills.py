@@ -20,12 +20,12 @@ def test_catalog_is_json_serializable_and_hides_unavailable_skills():
     names = {entry["name"] for entry in catalog}
     assert {"start", "move_to_point", "move_body", "nudge_body", "hold",
             "wait", "run_task", "run_macro", "approach_object"} <= names
-    # align_to_class (no task_runner handler) / get_snapshot (no server-side
-    # camera provider) are declared but hidden until their backends exist.
-    assert "align_to_class" not in names
+    # The bounded alignment backend is available; get_snapshot still has no
+    # server-side camera provider and remains hidden.
+    assert "align_to_class" in names
     assert "get_snapshot" not in names
     full = {entry["name"]: entry for entry in build_catalog(available_only=False)}
-    assert full["align_to_class"]["available"] is False
+    assert full["align_to_class"]["available"] is True
     assert full["get_snapshot"]["available"] is False
     json.dumps(catalog)
     json.dumps(build_catalog(available_only=False))

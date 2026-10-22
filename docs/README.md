@@ -158,3 +158,12 @@
 | 4 | ~~`sim_bridge` 参数与话题归属按 T5 的新结构改写~~ | ✅ T5（拆成 7 节点，见 `node_parameters.md` §仿真节点与 `topic_contract.md` §1） |
 | 5 | 实机外参的实测复测（`frames/extrinsics_reference.md` §2 中「未验证」的行） | ⏸ 待硬件 |
 | 6 | `node_dependency.md` §2 的 D2/D4 依赖缺口（D1/D3 已修） | 随包补齐 |
+
+## Agent 仿真补充文档
+
+- [动作距离策略](agent/action_distance_policy.md)
+- [门口布局净空](agent/clear_gate_layout.md)
+- [顺序撞杆及前视双目瞄准](agent/flare_sequence.md)
+- [困难场景记录](agent/hard_scene_3615778749.md)
+- [分割模型训练](agent/sauvc_segmentation_training.md)
+- [定位几何质量](agent/vision_audit/localization_quality.md)

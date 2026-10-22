@@ -487,3 +487,13 @@ task_runner 通过同样的 ActionClient 接口调用 basic_motion。JSON 任务
    注意这与 `zit6_interfaces/ZitSetpoint.type_mask` **极性相反**（那里 1=忽略该轴）。
 5. **yaw 单位**：始终是**度**，不是弧度
 6. **MultiThreadedExecutor**：basic_motion 内部使用多线程执行器，action 回调在独立线程运行
+
+
+## 连续位置目标更新（2026-10-22）
+
+`BasicMotion.Goal` 在现有字段之后追加 `bool update_only`，默认 `false`，
+旧 SET 仍等待到位。仅 `cmd_type=SET` 可设为 `true`：按 `axes` 融合目标，调用
+同一 `set_world` / ZIT6 单写者出口后立即成功返回，成功含义是“目标已更新”，
+不是“位置已到达”。新的视觉目标可在机器人仍追踪上一目标时继续写入。
+其它运动类型使用该字段会返回 INVALID。急停、原点检查和命令抢占仍生效。
+`align_to_class` 用该接口完成200次更新，并由自身结果向阶段协调器报告对准完成。

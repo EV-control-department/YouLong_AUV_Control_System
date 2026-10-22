@@ -8,7 +8,7 @@ import math
 from .mission_guard import map_pose, wrap
 
 
-def bind_assessment(perception, images, observed, fresh):
+def bind_assessment(perception, images, observed, fresh, *, allow_clipped_overhead=False):
     result = {'source': 'primary_vlm', 'gate': None, 'blue_drum': None}
     try:
         a, b = map_pose(observed), map_pose(fresh)
@@ -18,6 +18,8 @@ def bind_assessment(perception, images, observed, fresh):
             return result
     except (KeyError, ValueError, TypeError):
         return result
+    result['frame_ids'] = {role: hashlib.sha256(data).hexdigest()
+                           for role, data in zip(('front', 'down'), images or [])}
     for name, prefix, index in [('gate', 'front', 0), ('blue_drum', 'down', 1)]:
         raw = perception.get(name) if isinstance(perception, dict) else None
         if not isinstance(raw, dict) or len(images or []) <= index:
@@ -37,7 +39,10 @@ def bind_assessment(perception, images, observed, fresh):
         if name == 'gate':
             entry['opening_clear'] = raw.get('opening_clear') is True
         else:
-            entry['overhead'] = raw.get('overhead') is True
+            entry['clipped'] = raw.get('clipped') is True
+            entry['edge'] = raw.get('edge') if raw.get('edge') in ('top','bottom','left','right') else 'none'
+            entry['clipped_center_supported'] = (allow_clipped_overhead and raw.get('center_supported') is True)
+            entry['overhead'] = raw.get('overhead') is True and (not entry['clipped'] or entry['clipped_center_supported'])
         result[name] = entry
     return result
 

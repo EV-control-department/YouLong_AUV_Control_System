@@ -1,3 +1,48 @@
+# 当前指示灯链路（2026-10-22）
+
+`hw_manager` 是 `/zit6/cmd/light` 唯一写入者，统一生成 Agent 灯语并仲裁硬件告警。
+Agent 只发布既有 `/agent/status` 和心跳，不直接操作灯。`task_runner` 的旧点灯接口
+转为 `/indicator/task_light` 请求，只有 Agent 未运行且没有更高优先级告警时显示。
+MCU 错误、状态丢失、运动心跳丢失优先；Agent 心跳/状态丢失 3秒和 supervisor
+FAILSAFE 显示异常。正常任务完成灯保持，直到新任务或其它所有者接管。
+
+| 灯语 | 含义 |
+|---|---|
+| 黄常亮 | 启动准备 |
+| 黄绿交替慢闪 | 转移/掉头 |
+| 黄慢闪 | 搜索目标 |
+| 绿慢闪 | 已确认目标，正在对准 |
+| 绿常亮 | 穿门/作业执行 |
+| 黄双闪 | 等待模型决策或视觉复核 |
+| 红黄交替慢闪 | 有界恢复 |
+| 绿双闪 | 整个任务成功 |
+| 红快闪 | 任务异常、Agent 心跳丢失或 FAILSAFE |
+| 红常亮 | 硬件告警 |
+
+硬件管理节点按20Hz生成颜色字节，至少每秒重发一次。
+`/hw/indicator_status` 给面板提供节奏分段和相位；面板按这些分段显示，
+1.5秒没有新状态就显示失联灰灯，不继续播放旧状态。灯态是输出指令，硬件无灯色回读。
+Stonefish 使用 AUV 顶部后方白色灯座和三个分离的可切换彩色发光点（同位置的原生光源网格会互相遮挡）；
+`indicator_sim` 将同一灯色字节转为三个 SetBool 开关，旧颜色熄灭后再开新颜色，
+快速变化合并为最新请求；`/sim/indicator_status` 提供仿真应用结果。
+灯具只用于图形仿真，默认精细场景引用 `xunyun_down_clearance_indicator.scn`；
+无图形控制测试继续用原 AUV。灯座中心为机体系 `(-0.12, 0, -0.105)m`，
+三个光源位于 `(-0.12, {-0.027, 0, 0.027}, -0.13)m`，半径1cm。
+
+启动仍使用 `./start.sh --restart`。`uv_sim/bridge_launch.py` 自动启动
+`indicator_sim`，无需单独发灯光指令。接线为：
+
+`hw_manager → /zit6/cmd/light (UInt8) → indicator_sim → /auv/indicator/{red,green,yellow} (SetBool) → Stonefish`
+
+取值为0灭、1红、2绿、3黄。转发节点先熄灭旧颜色，收到回执后才打开新颜色；
+快速指令仅保留最新目标。服务失败或2秒无回执会记录错误，并至少等待0.5秒再重试。
+`/sim/indicator_status` 的 `command/applied/connected/error` 用于核对引擎回执，
+`applied` 不确定时为 `null`，不把仅收到消息当作已经点亮。
+
+以下为旧任务灯语兼容规范；物理输出已迁移到 hw_manager，旧任务只产生灯请求。
+
+---
+
 # 状态指示灯设计规范（task_runner）
 
 > **本文件是状态指示灯的语义与灯语唯一事实源。**

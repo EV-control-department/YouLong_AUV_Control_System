@@ -6,8 +6,9 @@ count, capped by `max_history`, and does not count independent measurements.
 
 The new `localization_quality` is an **uncalibrated engineering score**, not the
 probability that the point is correct, a confidence interval, or a metric error
-bound. The existing triangulation acceptance gates, including 20° minimum
-parallax, are unchanged. A 2D detection without sufficient depth evidence still
+bound. The quality score does not bypass triangulation acceptance gates. The configurable
+minimum parallax default was reduced from 20° to 5° on 2026-10-22 to improve
+availability; both pairwise and least-squares branches use the same threshold. A 2D detection without sufficient depth evidence still
 does not create an `ObjectPosition`.
 
 ## Fields

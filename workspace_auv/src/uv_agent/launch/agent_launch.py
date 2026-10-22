@@ -66,6 +66,7 @@ def generate_launch_description():
                 'actuation_enabled': LaunchConfiguration('actuation_enabled'),
                 'safety_config': ParameterValue(LaunchConfiguration('safety_config'),
                                                 value_type=str),
+                'mission_profile': ParameterValue(LaunchConfiguration('mission_profile'),value_type=str),
                 'max_goal_timeout_s': 180.0,
                 'pose_max_age_s': 0.5,
                 'macro_dir': os.path.join(share, 'skills'),

@@ -89,3 +89,41 @@ def test_high_yolo_scores_do_not_override_explicit_negative_model_verdict():
     v=verdict();v['gate']['visible']=False;v['blue_drum']['visible']=False
     o['visual_assessment']=bind_assessment(v,[b'front',b'down'],o,o)
     assert front_pair(o) is None and BlueDrumCycle._blue_view(o) is None
+
+
+def test_post_crossing_images_are_distinct_and_need_an_explicit_visual_verdict():
+    from uv_agent.mission_guard import MissionGuard
+    guard=MissionGuard(profile());guard.phase='verify'
+    guard.cross_started=True;guard.cross_valid=True
+    o=obs();o['pose'].update(x=guard.exit_x+.2,z=1.05)
+    assert guard._new_frame(dict(o,visual_assessment=bind_assessment({},[b'frame_only'],o,o)))
+    clear={'gate':dict(visible=False,view='front_left',certainty='high')}
+    for frame in [b'fresh1', b'fresh1']:
+        o['visual_assessment']=bind_assessment(clear,[frame],o,o)
+        guard.update(o)
+    assert guard.exit_frames==1 and not guard.gate_passed
+    o['visual_assessment']=bind_assessment(clear,[b'fresh2'],o,o)
+    guard.update(o)
+    assert guard.gate_passed and guard.phase=='observe'
+
+
+def test_exit_coordinate_alone_still_cannot_prove_a_crossing():
+    from uv_agent.mission_guard import MissionGuard
+    guard=MissionGuard(profile());guard.phase='verify'
+    o=obs();o['pose'].update(x=guard.exit_x+.2,z=1.05)
+    for frame in [b'fresh1',b'fresh2']:
+        o['visual_assessment']=bind_assessment({},[frame],o,o);guard.update(o)
+    assert not guard.gate_passed
+
+
+def test_front_sighting_cannot_satisfy_down_only_perception_contract():
+    import json
+    from test_policy import StubBackend,ok
+    from uv_agent.policy import decide
+    o=obs();o['mission_guard']={'phase':'blue_hover'}
+    wrong=verdict();wrong['blue_drum']['view']='front_left'
+    right=verdict();right['blue_drum']['visible']=False;right['blue_drum']['overhead']=False
+    def output(v):return json.dumps(dict(thought='Inspect both labelled cameras',skill='wait',params={'duration_s':.3},perception=v))
+    backend=StubBackend([ok(output(wrong)),ok(output(right))])
+    decision=decide(backend,o,None,images=[b'front',b'down'])
+    assert len(backend.calls)==2 and decision.perception['blue_drum']['visible'] is False

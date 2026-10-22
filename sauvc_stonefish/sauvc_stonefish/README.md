@@ -26,6 +26,19 @@ ros2 launch sauvc_stonefish arena.launch.py scene:=drop_test
 
 默认物理频率 240 Hz，可用 `simulation_rate:=240.0` 调整。实际接入 AUV 后，要结合艇速、细杆尺寸与碰撞穿透情况确认步长。ROS 2 界面启动文件沿用官方节点的六个位置参数，没有自行猜测另一套参数接口。
 
+## 本仓库的 YOLO11n-seg 识别入口
+
+本仓库新增了自动采集、实例分割标注、训练与 AUV 仿真识别脚本，详见
+[`scripts/sauvc_dataset/README.md`](../../scripts/sauvc_dataset/README.md)。
+完成训练后，在仓库根目录执行：
+
+```bash
+bash scripts/sauvc_dataset/run_sim.sh
+```
+
+此入口组合精细场地与现有 AUV，使用避免机身遮挡的下视相机；
+红、绿门柱分别识别，全部道具显示实例 mask。它不启动自主任务。
+
 ## 接入自己的机器人
 
 默认入口只加载场地，**没有替你编造 AUV 模型或传感器配置**。场地文件已经拆分：

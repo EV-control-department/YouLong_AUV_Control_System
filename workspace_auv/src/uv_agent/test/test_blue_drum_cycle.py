@@ -33,11 +33,17 @@ def test_complete_three_crossings_two_hover_route_in_closed_loop():
         if decision.skill=='move_body':
             a=math.radians(yaw);dx,dy=params.get('dx',0),params.get('dy',0)
             x+=math.cos(a)*dx-math.sin(a)*dy;y+=math.sin(a)*dx+math.cos(a)*dy;z+=params.get('dz',0)
+        elif decision.skill=='travel_world':
+            yaw=math.degrees(math.atan2(params['y']-y,params['x']-x))
+            x,y,z=params['x'],params['y'],params['z']
+        elif decision.skill=='look_at_point':yaw=math.degrees(math.atan2(params['y']-y,params['x']-x))
         elif decision.skill=='turn_body':yaw=wrap(yaw+params['dyaw'])
         guard.record_result(decision,{'success':True})
         last={'name':decision.skill,'ok':True}
     else:raise AssertionError(trace[-12:])
     assert guard.traversals==3 and guard.deliveries==2
+    assert not any(phase=='verify' for _,phase,*_ in trace)
+    assert frame<140
     assert any(mode=='turn_to_return' for mode,*_ in trace)
     assert any(mode=='turn_to_forward' for mode,*_ in trace)
 

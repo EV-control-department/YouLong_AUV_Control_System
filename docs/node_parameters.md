@@ -40,6 +40,8 @@ T3a 只做**不随 T4/T5 变化**的部分；涉及 launch 结构与 `sim_bridge
 |---|---|---|---|---|
 | `stonefish_simulator` | `stonefish_ros2` | workspace_sim | C++ | GPU 渲染仿真器（需 X Display / `xvfb-run`） |
 | `stonefish_simulator_nogpu` | `stonefish_ros2` | workspace_sim | C++ | 无头模式仿真器（**拒绝含相机的场景**，见 `workspace_sim/stonefish_notes.md`） |
+| `indicator_sim` | `uv_sim` | workspace_sim | `uv_sim/indicator_sim.py` | 状态灯仿真转发 |
+| `flare_contact_sim` | `uv_sim` | workspace_sim | `uv_sim/flare_contact_sim.py` | 顺序撞杆的真实接触事件转发 |
 | `odom_sim` | **`uv_sim`** | **workspace_sim** | `src/uv_sim/uv_sim/odom_sim.py` | 转发 `/auv/odometry` → `/sim/sensor/odom` |
 | `imu_sim` | **`uv_sim`** | **workspace_sim** | `src/uv_sim/uv_sim/imu_sim.py` | 转发 `/auv/imu` → `/sim/sensor/imu` |
 | `dvl_sim` | **`uv_sim`** | **workspace_sim** | `src/uv_sim/uv_sim/dvl_sim.py` | DVL 适配（AQUA-SLAM）：`/auv/dvl` → `/sim/sensor/dvl` + 合成 4 波束 |
@@ -203,10 +205,11 @@ T3a 只做**不随 T4/T5 变化**的部分；涉及 launch 结构与 `sim_bridge
 
 | 参数 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
+| `down_camera_offset_z` | float | `0.0645` | 下视射线原点的机体系 z 外参；底部净空变体传 0.23 |
 | `max_history` | int | `30` | 每条射线历史最大保留数量 |
 | `angle_match_threshold` | float | `10.0` | 多实例关联的角度匹配阈值（度），夹角小于此值视为同一实例。**2026-10-21 从 50° 改小**：三只红鼓在 3–10 m 处张角 25–47°，50° 无法区分它们，而恰好落在射线上的鬼影（cos≈1）会把射线抢走；10° 在 >2.7 m 时低于鼓间距、又高于 bbox 抖动 |
 | `max_instances_json` | str | `{"4": 3}` | 每个类别的实例数上限（JSON `{class_id: cap}`）；超出后不再新建实例，匹配不上的射线直接丢弃。SAUVC 场景只有红鼓有 3 只，其余 1 只；修复前一次 run 累积了 610 个红鼓实例 |
-| `min_parallax_deg` | float | `20.0` | 射线对最小视差角；低于此值不接受为有效交会。0.1 m 立体基线在 16 m 处视差仅 0.36°，0.5° 仍会把远物估近；20° 要求近距离或明显横向基线，宁可没有估计也不发布错估计 |
+| `min_parallax_deg` | float | `5.0` | 射线对及多射线后备求解的最小视差角。由20°放宽到5°以增加可用定位；10cm物理基线在约1.15m处才有5°视差，更远仍需平移增大有效基线；几何质量不因此等同于精度保证 |
 | `class_names_json` | str | `` | 可选 JSON `{class_id: name}` 映射；必须与加载的 YOLO 模型 `names` 顺序一致（SAUVC: `SAUVC_sim52.pt` 8 类） |
 
 编译期常量（非 ROS 参数）：`MIN_BASELINE=0.1m`、`MAX_DISTANCE=50m`、EMA 平滑系数 `alpha=0.3`。
@@ -224,9 +227,17 @@ foot point 必须 `0 < t < MAX_DISTANCE`（此前 cond ≤ 1e5、无前向约束
 > 参数读写）现在住在 ROS-free 的 `uv_sim/mcu_control.py` + `uv_sim/mixer.py` 里，
 > 由 `test/data/thrust_golden.json` 做数值回归（拆分前后逐位一致）。
 
+### indicator_sim 节点参数
+
+不声明 ROS 参数；由硬件管理节点的灯指令驱动。
+
+### flare_contact_sim 节点参数
+
+不声明 ROS 参数；只转发仿真碰撞事件。
+
 ### 无参数节点
 
-`odom_sim` / `imu_sim` / `dvl_sim` / `pressure_sim` / `camera_relay`（除下表 `log_rates`）
+`indicator_sim` / `flare_contact_sim` / `odom_sim` / `imu_sim` / `dvl_sim` / `pressure_sim` / `camera_relay`（除下表 `log_rates`）
 不声明 ROS 参数；它们只做「引擎话题 → `/sim/sensor/*` / `/auv/*_cam/*`」的转发与类型适配。
 `dvl_sim` 的波束几何来自 `uv_sim/geometry.py` 的常量（与场景 `<specs beam_angle>` 由
 `test_scene_sensors.py` / `derive_extrinsics.py --check` 对拍），不是运行时可调参数 ——
@@ -306,6 +317,7 @@ foot point 必须 `0 < t < MAX_DISTANCE`（此前 cond ≤ 1e5、无前向约束
 
 | 参数 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
+| `indicator_enabled` | bool | `true` | 硬件管理节点统一仲裁并发布状态指示灯 |
 | `heartbeat_rate` | float | `8.0` | 向 `/zit6/cmd/agxhbt` 发布心跳的频率（Hz） |
 | `watchdog_timeout` | float | `7.0` | 心跳/状态超时阈值（秒），超时进入 DEGRADED |
 | `arm_mode` | int | `1` | 心跳携带的布防值：`1`=正常布防，`3`=强制布防 |
@@ -322,6 +334,7 @@ foot point 必须 `0 < t < MAX_DISTANCE`（此前 cond ≤ 1e5、无前向约束
 | `debug_mode` | bool | `false` | 调试模式（输出更详细日志） |
 | `down_image_width` | float | `1280.0` | 下视图像宽度，用于像素→角度换算 |
 | `down_image_height` | float | `960.0` | 下视图像高度 |
+| `align_camera_offset_z` | float | `0.0645` | 连续双目对准使用的下视相机 z 外参；仿真变体需使用实际值 |
 | `align_ema_alpha` | float | `0.08` | 对准控制的 EMA 平滑系数（越小越平滑、越滞后） |
 
 ---
@@ -401,6 +414,7 @@ MVP 之前 `basic_motion` 不声明任何 ROS 参数（timeout 60 s、无上限�
 | `task_stop_service` | string | `/task/stop` | FAILSAFE 停任务列表服务名 |
 | `mission_grace_s` | float | `5.0` | `/agent/status` 里 `mission.deadline_in_s` 低于 `-该值` ⇒ FAILSAFE（mission 线程卡死/超期时节点心跳仍在，必须靠状态判定） |
 | `skill_grace_s` | float | `5.0` | 当前技能 `active_skill.deadline_in_s` 低于 `-该值` ⇒ FAILSAFE（客户端等待上限已过仍未终态） |
+| `reviewing_stall_s` | float | `135.0` | 专用视觉审查阶段的最长停滞时间 [s] |
 | `thinking_stall_s` | float | `40.0` | `mission.phase=thinking` 持续超过该值 ⇒ FAILSAFE（默认在线模型 20 s 超时 + 余量） |
 | `acting_stall_s` | float | `200.0` | `mission.phase=acting` 持续超过该值 ⇒ FAILSAFE（兜底，正常情况下 `max_goal_timeout_s + 20` 先触发） |
 
@@ -582,6 +596,11 @@ ros2 run uv_mapping map_replay --bag /tmp/survey/bag --out /tmp/survey/map \
 
 | 参数 | 默认值 | 说明 |
 |---|---|---|
+| `down_camera_offset_z` | `0.0645` | 下视相机 z 外参，透传 position |
+
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
 | `sim_mode` | `false` | `true`: 订阅 Stonefish 相机话题 `/auv/*_cam/stitched`；`false`: V4L2 直采（下发给 vision 节点） |
 | `model_path` | 空 | YOLO `.pt` 权重；空 = 依次找 `~/YouLong_AUV_Control_System/workspace_auv/src/datas/` 与仓库内两处。**找不到时只打一条 warn、检测静默为空**（GPU 验收前务必确认） |
 | `enable_gortc` | `true` | 启动 go2rtc 视频转发；无桌面/无 go2rtc 的验收跑建议 `false` |
@@ -611,6 +630,11 @@ ros2 launch uv_sim bridge_launch.py laser_attenuation_c:=0.2   # 浑水线激光
 ```
 
 ### sim_bringup.py（包 `uv_sim_bringup`，SIL）
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `perception_down_camera_offset_z` | `0.0645` | 仿真下视相机 z 外参，透传感知启动文件 |
+
 
 | 参数 | 默认值 | 说明 |
 |---|---|---|

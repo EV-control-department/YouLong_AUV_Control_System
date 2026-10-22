@@ -10,7 +10,7 @@ case "${1:-}" in
     echo 'Usage: ./start.sh [--restart|--stop]'
     echo 'Starts the hard SAUVC simulation, perception, online agent and dashboard.'
     echo 'Ctrl+C stops every process from this run. --stop clears this project stack in the selected ROS domain; --restart replaces it.'
-    echo 'Overrides: YOULONG_ROS_DOMAIN_ID (44), PORT (8099), DISPLAY (:1), SCENARIO, MISSION_PROFILE, MISSION_FILE.'
+    echo 'Overrides: YOULONG_ROS_DOMAIN_ID (44), PORT (8099), DISPLAY (:1), SCENARIO, MODEL_PATH, MISSION_PROFILE, MISSION_FILE.'
     exit 0 ;;
   --restart) RESTART=true ;;
   --stop) STOP=true ;;
@@ -19,9 +19,15 @@ case "${1:-}" in
 esac
 # The user's .bashrc exports domain42; keep this entry isolated unless explicitly overridden.
 export ROS_DOMAIN_ID="${YOULONG_ROS_DOMAIN_ID:-44}" PORT="${PORT:-8099}" DISPLAY="${DISPLAY:-:1}"
-export SCENARIO="${SCENARIO:-sauvc_2026_finals_training_appearance_3615778749.scn}"
-export SCENE="$REPO/workspace_sim/src/stonefish_ros2/Data/$SCENARIO"
-export MISSION_PROFILE="${MISSION_PROFILE:-$REPO/workspace_auv/src/uv_agent/config/blue_drum_cycle_profile.yaml}"
+if [[ -z "${SCENARIO:-}" ]]; then
+  export SCENARIO="$(python3 scripts/sauvc_dataset/prepare_runtime.py)"
+fi
+case "$SCENARIO" in
+  /*) export SCENE="$SCENARIO" ;;
+  *) export SCENE="$REPO/workspace_sim/src/stonefish_ros2/Data/$SCENARIO" ;;
+esac
+export MODEL_PATH="${MODEL_PATH:-$REPO/workspace_auv/src/datas/SAUVC_yolo11n_seg.pt}"
+export MISSION_PROFILE="${MISSION_PROFILE:-$REPO/workspace_auv/src/uv_agent/config/blue_drum_cycle_detailed_profile.yaml}"
 export MISSION_FILE="${MISSION_FILE:-$REPO/workspace_auv/src/uv_agent/config/missions/rescue_blue_drum_cycle_en.txt}"
 
 if "$STOP"; then
@@ -30,7 +36,7 @@ fi
 
 if "$RESTART"; then
   test -n "${AGENT_LLM_API_KEY:-}" || { echo '缺少 AGENT_LLM_API_KEY，请从已加载系统密钥的终端启动。' >&2; exit 2; }
-  for file in "$SCENE" "$MISSION_PROFILE" "$MISSION_FILE"; do
+  for file in "$MODEL_PATH" "$SCENE" "$MISSION_PROFILE" "$MISSION_FILE"; do
     test -f "$file" || { echo "Missing: $file" >&2; exit 2; }
   done
   python3 scripts/agent_e2e/stop_processes.py --repo "$REPO" --domain "$ROS_DOMAIN_ID"
@@ -50,7 +56,7 @@ then
   exit 0
 fi
 test -n "${AGENT_LLM_API_KEY:-}" || { echo '缺少 AGENT_LLM_API_KEY，请从已加载系统密钥的终端启动。' >&2; exit 2; }
-for file in "$SCENE" "$MISSION_PROFILE" "$MISSION_FILE" /opt/ros/jazzy/setup.bash workspace_auv/install/setup.bash workspace_sim/install/setup.bash; do
+for file in "$MODEL_PATH" "$SCENE" "$MISSION_PROFILE" "$MISSION_FILE" /opt/ros/jazzy/setup.bash workspace_auv/install/setup.bash workspace_sim/install/setup.bash; do
   test -f "$file" || { echo "Missing: $file" >&2; exit 2; }
 done
 command -v setsid >/dev/null
@@ -60,8 +66,8 @@ export ROS_LOG_DIR="$RUN_DIR/ros"
 export YOULONG_RUN_ID="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
 printf '%s\n' "$YOULONG_RUN_ID" >"$RUN_DIR/run_token.txt"
 printf '%s\n' "$ROS_DOMAIN_ID" >"$RUN_DIR/ros_domain.txt"
-export SAFETY_CONFIG="${SAFETY_CONFIG:-$REPO/workspace_auv/src/uv_agent/config/safety_limits_blue_drum_cycle.yaml}"
-export MAX_STEPS="${MAX_STEPS:-200}" MISSION_TIMEOUT_S="${MISSION_TIMEOUT_S:-2400}"
+export SAFETY_CONFIG="${SAFETY_CONFIG:-$REPO/workspace_auv/src/uv_agent/config/safety_limits_blue_drum_cycle_detailed.yaml}"
+export MAX_STEPS="${MAX_STEPS:-400}" MISSION_TIMEOUT_S="${MISSION_TIMEOUT_S:-2400}"
 PIDS=()
 cleanup() {
   trap - EXIT

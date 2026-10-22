@@ -39,7 +39,7 @@ CHECKER = REPO_ROOT / "scripts" / "check_docs_contract.py"
 #: ``LaserScan`` -> stripe-points adapter, added after T5).
 EXPECTED_NODES = {
     "odom_sim", "imu_sim", "dvl_sim", "pressure_sim",
-    "nav_sim", "mcu_sim", "camera_relay", "laser_sim",
+    "nav_sim", "mcu_sim", "camera_relay", "laser_sim", "indicator_sim", "flare_contact_sim",
 }
 
 #: A5-2: the only endpoints the split may add -- the owned sensor namespace.
@@ -51,7 +51,21 @@ EXPECTED_NODES = {
 #: It is not literally "only the sensor namespace" -- the line laser and T8's
 #: mapper were added later -- which is why the test is named after the property
 #: (additions are deliberate) rather than after the namespace.
-EXPECTED_ADDED_ENDPOINTS = {    ("/sim/sensor/odom", "发布", "nav_msgs.msg.Odometry"),
+EXPECTED_ADDED_ENDPOINTS = {
+    ("/agent/flare_permit", "发布", "std_msgs.msg.String"),
+    ("/agent/flare_permit", "订阅", "std_msgs.msg.String"),
+    ("/sim/flare_contacts", "发布", "std_msgs.msg.String"),
+    ("/sim/flare_contacts", "订阅", "std_msgs.msg.String"),
+    ("/perception/gate_evidence", "发布", "std_msgs.msg.String"),
+    ("/perception/gate_evidence", "订阅", "std_msgs.msg.String"),
+    ("/perception/instance_geometry", "发布", "std_msgs.msg.String"),    ("/agent/alignment_permit", "发布", "std_msgs.msg.String"),
+    ("/agent/alignment_permit", "订阅", "std_msgs.msg.String"),
+    ("/indicator/task_light", "发布", "std_msgs.msg.UInt8"),
+    ("/indicator/task_light", "订阅", "std_msgs.msg.UInt8"),
+    ("/hw/indicator_status", "发布", "std_msgs.msg.String"),
+    ("/sim/indicator_status", "发布", "std_msgs.msg.String"),
+    ("/supervisor/status", "订阅", "std_msgs.msg.String"),
+    ("/sim/sensor/odom", "发布", "nav_msgs.msg.Odometry"),
     ("/sim/sensor/odom", "订阅", "nav_msgs.msg.Odometry"),
     ("/sim/sensor/imu", "发布", "sensor_msgs.msg.Imu"),
     ("/sim/sensor/imu", "订阅", "sensor_msgs.msg.Imu"),

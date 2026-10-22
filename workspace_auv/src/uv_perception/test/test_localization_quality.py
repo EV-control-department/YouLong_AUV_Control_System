@@ -118,3 +118,18 @@ def test_cached_publication_preserves_actual_measurement_stamp():
     fill(obj, data)
     assert (obj.last_observed.sec, obj.last_observed.nanosec) == (123, 456)
     assert obj.localization_quality == data['localization_quality']
+
+
+def test_five_degree_solver_accepts_useful_small_parallax_but_rejects_near_parallel():
+    # 0.8 m transverse baseline at 5 m gives 9.15 degrees: valid at 5, invalid at 20.
+    wide=[ray((0,y,0)) for y in (-.4,0,.4)]
+    narrow=[ray((0,y,0)) for y in (-.1,0,.1)]  # 2.29 degrees
+    for minimum,expected in ((5.,True),(20.,False)):
+        node=SimpleNamespace(_min_parallax_deg=minimum,
+                             _pair_rejected_baseline=0,_pair_rejected_parallax=0)
+        node._intersect_rays_3d=lambda rays:method('_intersect_rays_3d')(node,rays)
+        for solver in ('_intersect_rays_pairwise','_intersect_rays_3d'):
+            result=method(solver)(node,wide)
+            if expected:assert result==pytest.approx((5,0,0))
+            else:assert result is None
+            assert method(solver)(node,narrow) is None

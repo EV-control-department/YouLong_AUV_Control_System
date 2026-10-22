@@ -37,6 +37,8 @@ setup(
             'mcu_sim = uv_sim.mcu_sim:main',
             'camera_relay = uv_sim.camera_relay:main',
             'laser_sim = uv_sim.laser_sim:main',
+            'flare_contact_sim = uv_sim.flare_contact_sim:main',
+            'indicator_sim = uv_sim.indicator_sim:main',
         ],
     },
 )

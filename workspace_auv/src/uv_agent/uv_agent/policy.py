@@ -261,14 +261,16 @@ def decide(
         parsed = parse_llm_output(result.text, catalog)
         if isinstance(parsed, Action) and observation.get('primary_vision'):
             phase = observation.get('mission_guard', {}).get('phase')
-            required = 'blue_drum' if phase == 'blue_hover' else 'gate' if phase == 'align' else None
+            required = 'blue_drum' if phase == 'blue_hover' else 'gate' if phase in ('align','verify') else None
             v = parsed.perception.get(required) if required else None
             if required and (not isinstance(v, dict) or type(v.get('visible')) is not bool
-                             or v.get('certainty') not in ('high', 'medium', 'low')):
+                             or v.get('certainty') not in ('high', 'medium', 'low')
+                             or (required=='blue_drum' and v.get('view') not in ('down_left','down_right'))
+                             or (required=='blue_drum' and v.get('visible') is True and type(v.get('overhead')) is not bool)):
                 parsed = Invalid('Required perception.'+required+
                     ': inspect the attached image; include visible boolean, certainty, view, '
-                    'and measured center (blue_drum) or post_centers/opening_clear (gate) '
-                    'WITH thought, skill and params in one JSON object.')
+                    'and measured center plus overhead BOOLEAN (blue_drum), or post_centers/opening_clear (gate) '
+                    'WITH thought, skill and params in one JSON object. blue_drum is DOWN view only; use visible=false when down is empty even if front sees a drum.')
         if isinstance(parsed, Action):
             return Decision(
                 kind=ACTION, skill=parsed.skill, params=dict(parsed.params),

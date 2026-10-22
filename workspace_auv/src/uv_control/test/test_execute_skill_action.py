@@ -92,12 +92,14 @@ def _field_line(name: str, lines) -> int:
     raise AssertionError(f"字段 {name} 不在这一段里")
 
 
-def test_basic_motion_goal_appends_only_hold_on_timeout() -> None:
-    """Goal 旧字段顺序不变，``hold_on_timeout`` 追加在末尾。"""
+def test_basic_motion_goal_preserves_fields_and_appends_update_only() -> None:
+    """Goal 旧字段顺序不变，新字段只追加，默认仍等待到位。"""
     goal = _sections()[0]
     assert list(BasicMotion.Goal.get_fields_and_field_types()) == [
-        'cmd_type', 'axes', 'target', 'timeout', 'duration', 'hold_on_timeout',
+        'cmd_type', 'axes', 'target', 'timeout', 'duration', 'hold_on_timeout', 'update_only',
     ], "Goal 只能追加字段，旧字段顺序不能动"
+    assert BasicMotion.Goal().update_only is False
+    assert _field_line("hold_on_timeout", goal) < _field_line("update_only", goal)
     assert BasicMotion.Goal().hold_on_timeout is False, (
         "默认 False = 旧行为（超时不停船）")
     assert _field_line("duration", goal) < _field_line("hold_on_timeout", goal)

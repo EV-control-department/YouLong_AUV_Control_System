@@ -1,0 +1,51 @@
+{
+  "scope": "single recorded first-gate segment; not full mission benchmark",
+  "episodes": [
+    {
+      "episode": "2026-10-22T16-47-17_mission",
+      "first_gate_recorded_step": 15,
+      "first_gate_recorded_at": "2026-10-22T16:51:23.966+08:00",
+      "first_gate_recorded_elapsed_s": 246.4,
+      "parallel_review_samples": []
+    },
+    {
+      "episode": "2026-10-22T17-48-01_mission",
+      "first_gate_recorded_step": 11,
+      "first_gate_recorded_at": "2026-10-22T17:51:08.245+08:00",
+      "first_gate_recorded_elapsed_s": 187.1,
+      "parallel_review_samples": [
+        {
+          "step": 18,
+          "review_latency_ms": 5163.8,
+          "primary_latency_ms": 5332.6
+        },
+        {
+          "step": 19,
+          "review_latency_ms": 6013.6,
+          "primary_latency_ms": null
+        },
+        {
+          "step": 20,
+          "review_latency_ms": 4315.2,
+          "primary_latency_ms": 7079.6
+        },
+        {
+          "step": 21,
+          "review_latency_ms": 4007.9,
+          "primary_latency_ms": 5943.5
+        },
+        {
+          "step": 22,
+          "review_latency_ms": 5966.7,
+          "primary_latency_ms": 6317.9
+        },
+        {
+          "step": 23,
+          "review_latency_ms": 4246.4,
+          "primary_latency_ms": null
+        }
+      ]
+    }
+  ],
+  "parallel_timing_note": "The applied decision can omit primary latency after a guard override; null denotes unavailable, not a zero-duration request."
+}

@@ -70,6 +70,8 @@ class Hub:
         self.started = time.time()
         self.pose: Optional[dict] = None
         self.agent_status: dict = {}
+        self.indicator_status: dict = {}
+        self.indicator_at = None
         self.heartbeat_at: Optional[float] = None
         self.objects: list[dict] = []
         self.episode: str = ""
@@ -95,6 +97,9 @@ class Hub:
             heartbeat_age = (None if self.heartbeat_at is None
                              else round(now - self.heartbeat_at, 2))
             total = self.decisions_total
+            indicator=dict(self.indicator_status)
+            indicator_age=None if self.indicator_at is None else max(0.,now-self.indicator_at)
+            indicator.update(age_s=indicator_age,connected=indicator_age is not None and indicator_age<=1.5)
 
         pose_out: dict = {}
         if pose:
@@ -125,6 +130,7 @@ class Hub:
             "backend": meta.get("backend") or status.get("backend") or {},
             "status": status,
             "heartbeat_age_s": heartbeat_age,
+            "indicator":indicator,
             "actuation_enabled": status.get("actuation_enabled"),
             "pose": pose_out,
             "objects": objects,
@@ -306,6 +312,7 @@ if ROS_AVAILABLE:
                                  durability=DurabilityPolicy.TRANSIENT_LOCAL)
             self.create_subscription(PoseInfo, "/basic_motion/pose_info",
                                      self._pose_cb, 10)
+            self.create_subscription(String,"/hw/indicator_status",self._indicator_cb,10)
             self.create_subscription(String, "/agent/status",
                                      self._status_cb, 10)
             self.create_subscription(ObjectPositionArray, "/perception/objects",
@@ -316,6 +323,15 @@ if ROS_AVAILABLE:
                                      self._supervisor_cb, 10)
             self.get_logger().info(
                 f"agent_dashboard ready: scene={hub.scene.get('source')}")
+
+        def _indicator_cb(self,msg):
+            try:
+                value=json.loads(msg.data)
+                if not isinstance(value,dict):return
+            except (ValueError,TypeError):return
+            with self.hub.lock:
+                self.hub.indicator_status=value
+                self.hub.indicator_at=time.monotonic()
 
         def _pose_cb(self, msg: PoseInfo):
             with self.hub.lock:

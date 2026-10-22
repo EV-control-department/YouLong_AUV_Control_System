@@ -27,8 +27,10 @@ from __future__ import annotations
 import json
 import math
 import os
+from collections import deque
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Optional
 
@@ -49,6 +51,9 @@ from zit6_interfaces.msg import ZitStatus
 from uv_agent.backend import NullBackend, make_backend
 from uv_agent.gate_review import classify_gate, review_backend
 from uv_agent.visual_assessment import bind_assessment
+from uv_agent.blue_review import classify_blue, review_backend as blue_review_backend
+from uv_agent.alignment_gate import make_permit
+from uv_agent.flare_sequence import FlareSequence
 from uv_agent.blue_drum_cycle import BlueDrumCycle
 from uv_agent.camera import make_camera, resize_jpeg
 from uv_agent.episode_log import EpisodeLogger, build_meta, image_digest
@@ -61,7 +66,7 @@ from uv_agent.observation import (ObservationConfig, build_observation,
                                   task_state_from_task_status, track_object_updates)
 from uv_agent.policy import PolicyConfig, decide, decision_to_record
 from uv_agent.prompts import PROMPT_VERSION
-from uv_agent.mission_guard import GUARDED_SKILLS, MissionGuard
+from uv_agent.mission_guard import GUARDED_SKILLS, MissionGuard, motion_policy, map_pose
 from uv_agent.runtime_data import iso_now, resolve_writable_data_root
 from uv_agent.skills import SafetyLimits, build_catalog
 
@@ -126,6 +131,7 @@ class AgentNode(Node):
             self.get_parameter('actuation_enabled').get_parameter_value().bool_value)
         self._lock = threading.Lock()
         self._state = {}
+        self._front_pose_history=deque(maxlen=240)
         self._last_images = {}
         self._mission_thread = None
         self._mission_running = False
@@ -203,11 +209,16 @@ class AgentNode(Node):
         self._backend = self._make_backend()
         self._gate_review_backend = (review_backend(self._backend)
             if ((self._mission_profile or {}).get('gate_review') or {}).get('enabled') else None)
+        self._blue_review_backend = (blue_review_backend(self._backend)
+            if ((self._mission_profile or {}).get('blue_review') or {}).get('enabled') else None)
         self._camera = self._make_camera()
+        self.pub_flare_permit=self.create_publisher(String,'/agent/flare_permit',10)
+        self.create_subscription(String,'/sim/flare_contacts',self._flare_contacts_cb,10)
+        self.pub_alignment_permit=self.create_publisher(String,'/agent/alignment_permit',10)
         self._catalog = build_catalog(available_only=True)
         if self._mission_profile:
             self._catalog = [s for s in self._catalog if s["name"] in GUARDED_SKILLS]
-        self._policy_cfg = PolicyConfig()
+        self._policy_cfg = PolicyConfig.from_mapping(self._backend_cfg.get("policy", {}))
         self._skill_client = ActionClient(self, ExecuteSkill, 'skill/execute')
         # Direct safety clients: used by /agent/disable and the mission
         # watchdog (round-2 findings 3/4).  They only ever call the *safe*
@@ -353,6 +364,7 @@ class AgentNode(Node):
         pose['recv_epoch'] = time.time()
         with self._lock:
             self._state['pose'] = pose
+            if pose.get('stamp') is not None:self._front_pose_history.append(dict(pose))
 
     def _vel_cb(self, msg: Float32MultiArray):
         data = list(msg.data) + [0.0] * 4
@@ -380,6 +392,12 @@ class AgentNode(Node):
         with self._lock:
             self._state['objects'] = track_object_updates(
                 entries, self._object_seen, now_epoch, now_mono)
+
+    def _flare_contacts_cb(self,msg):
+        try:
+            data=json.loads(msg.data)
+            with self._lock:self._state['flare_contacts']=data
+        except (ValueError,TypeError):return
 
     def _gate_evidence_cb(self, msg: String):
         try:
@@ -699,6 +717,16 @@ class AgentNode(Node):
     def _snapshot_state(self) -> dict:
         with self._lock:
             state = dict(self._state)
+            history=list(getattr(self,'_front_pose_history',[]))
+        camera_poses={}
+        for camera in ('front_left','front_right'):
+            stamp=(state.get('detections',{}).get(camera) or {}).get('stamp')
+            if stamp is not None and history:
+                nearest=min(history,key=lambda p:abs(p['stamp']-stamp))
+                if abs(nearest['stamp']-stamp)<=.1:
+                    xyz=map_pose({'pose':nearest})
+                    camera_poses[camera]=[*(round(v,3) for v in xyz[:3]),round(nearest.get('roll',0),2),round(nearest.get('pitch',0),2),round(xyz[3],2)]
+        if camera_poses:state['camera_poses']=camera_poses
         state['mission'] = {
             'id': 'mvp',
             'goal': str(self.get_parameter('mission').value or ''),
@@ -725,6 +753,39 @@ class AgentNode(Node):
             state['image_size'] = sizes()
         return state
 
+    def _settle_for_blue_camera(self, deadline):
+        """Let the position target settle before measuring; preserve successful targets."""
+        if (not isinstance(self._guard,BlueDrumCycle) or self._guard.mode!='blue_hover'
+                or self._guard.recovery_hold
+                or self._last_skill.get('name') not in ('move_body','nudge_body','travel_world','turn_body','align_to_class')):
+            return None
+        initial=build_observation(self._snapshot_state(),now=time.time(),config=self._observation_cfg)
+        if self._guard._clearance_pending(initial):return None
+        self._set_phase('acting')
+        started=time.monotonic()
+        # A successful position action already holds its requested target.
+        # STAY here would replace that target with an early, shallow pose.
+        target_preserved=self._last_skill.get('ok') is True
+        if not target_preserved:
+            result=self._call_skill('hold',{},timeout_s=5.,deadline=deadline)
+            if not result.get('success'):return dict(result,settled=False)
+        previous=None;stable=0
+        settle_limit=float(motion_policy(self._guard.cfg).get('camera_settle_max_s',1.5))
+        while not self._abort.is_set() and time.monotonic()<min(deadline,started+settle_limit):
+            current=build_observation(self._snapshot_state(),now=time.time(),config=self._observation_cfg)
+            p=current.get('pose',{})
+            try:
+                point=tuple(float(p[k]) for k in ('x','y','z','yaw'))
+                if p.get('valid') and (p.get('stamp_age_s') or 0)<=.5:
+                    if previous and math.dist(point[:3],previous[:3])<=.025 and abs((point[3]-previous[3]+180)%360-180)<=.5:
+                        stable+=1
+                    else:stable=0
+                    previous=point
+                if stable>=2:break
+            except (KeyError,TypeError,ValueError):stable=0
+            time.sleep(.1)
+        return {'success':True,'settled':stable>=2,'target_preserved':target_preserved,'elapsed_s':round(time.monotonic()-started,3)}
+
     def _grab_images(self):
         images = []
         if getattr(self._camera, 'name', 'none') == 'none':
@@ -740,7 +801,7 @@ class AgentNode(Node):
             images.append(data)
             self._last_images['seq'] = self._step
             self._last_images['front'] = front
-        if front and isinstance(self._guard, BlueDrumCycle) and self._guard.mode == 'blue_hover':
+        if front and (getattr(self._camera,'name','')=='ros' or isinstance(self._guard, BlueDrumCycle)):
             try:
                 down = self._camera.snapshot('down_left' if getattr(self._camera, 'name', '') == 'ros' else 'down')
                 if down:
@@ -749,6 +810,34 @@ class AgentNode(Node):
             except Exception as exc:
                 self.get_logger().warning(f'down camera snapshot failed: {exc}')
         return images or None
+
+    def _decide_with_blue_review(self,obs,history,images):
+        """Overlap independent classifiers on the same immutable image packet."""
+        guard=self._guard;reviewer=getattr(self,'_blue_review_backend',None)
+        eligible=(reviewer and isinstance(guard,BlueDrumCycle)
+                  and guard.mode=='blue_hover' and len(images or [])>1)
+        likely=(eligible and (guard.blue_visible or any(
+            d.get('class')=='blue_drump' and (d.get('conf') or 0)>=.55
+            for camera,ds in obs.get('detections',{}).items() if camera.startswith('down') for d in ds)))
+        parallel=bool(likely and motion_policy(guard.cfg).get('parallel_blue_review'))
+        def review():
+            try:
+                result=classify_blue(reviewer,images[1],allow_clipped=not guard.cfg.get('require_full_drum_view',True))
+            except Exception:
+                result={'ok':False,'reason':'focused classifier request failed'}
+            return dict(result,parallel=parallel)
+        reviewed=None
+        if parallel:
+            with ThreadPoolExecutor(max_workers=1,thread_name_prefix='blue-review') as pool:
+                future=pool.submit(review)
+                proposed=decide(self._backend,obs,self._catalog,history,images=images,config=self._policy_cfg)
+                reviewed=future.result()
+        else:
+            proposed=decide(self._backend,obs,self._catalog,history,images=images,config=self._policy_cfg)
+        candidate=proposed.perception.get('blue_drum',{})
+        if eligible and candidate.get('visible') is True and candidate.get('certainty') in ('high','medium'):
+            return proposed,reviewed if reviewed is not None else review()
+        return proposed,None
 
     def _call_skill(self, skill: str, params: dict, timeout_s: float = 0.0,
                     timeout_override: float = 0.0, deadline: Optional[float] = None):
@@ -838,7 +927,8 @@ class AgentNode(Node):
         result = {'status': 'failed', 'report': 'not started'}
         try:
             self._step = 0
-            guard_type = BlueDrumCycle if (self._mission_profile or {}).get('task') == 'blue_drum_cycle' else MissionGuard
+            guard_type = (FlareSequence if (self._mission_profile or {}).get('task') == 'blue_drum_flare_sequence'
+                          else BlueDrumCycle if (self._mission_profile or {}).get('task') == 'blue_drum_cycle' else MissionGuard)
             self._guard = guard_type(self._mission_profile) if self._mission_profile else None
             self._set_phase('preparing')
             if not self._wait_ready():
@@ -894,6 +984,7 @@ class AgentNode(Node):
             self._mission_deadline = deadline
             consecutive_fail = 0
             consecutive_invalid = 0
+            invalid_limit = max(0,int((getattr(self,"_mission_profile",None) or {}).get("mission",{}).get("recovery",{}).get("invalid_output_retries",4)))
             final = None
             for step in range(max_steps):
                 if self._abort.is_set():
@@ -902,6 +993,10 @@ class AgentNode(Node):
                     break
                 if time.monotonic() > deadline:
                     result = {'status': 'timeout', 'report': 'mission hard timeout'}
+                    break
+                observation_hold=self._settle_for_blue_camera(deadline)
+                if observation_hold and not observation_hold.get('success'):
+                    result={'status':'safe_hold','report':'could not hold for a reliable down-camera observation'}
                     break
                 self._set_phase('thinking')
                 images = self._grab_images()
@@ -918,7 +1013,11 @@ class AgentNode(Node):
                 obs['camera_ok']['down'] = len(images or []) > 1
                 if self._guard:
                     obs['primary_vision'] = True
-                    obs['mission_guard'] = self._guard._context(obs)
+                    # Contact events and completed retreats are available before inference.
+                    # Gate/drum visual transitions still wait for the current image assessment.
+                    obs['mission_guard'] = (self._guard.update(obs)
+                        if isinstance(self._guard,FlareSequence) and self._guard.mode.startswith('flare_')
+                        else self._guard._context(obs))
                 gate_review = None
                 review_image = None
                 if (self._guard and self._gate_review_backend
@@ -950,15 +1049,19 @@ class AgentNode(Node):
                         obs['primary_vision'] = True
                         obs['mission_guard'] = self._guard._context(obs)
                         self._set_phase('thinking')
-                proposed = decide(self._backend, obs, self._catalog, history,
-                                  images=images, config=self._policy_cfg)
+                proposed,blue_review = self._decide_with_blue_review(obs,history,images)
                 decision, guard_reason = proposed, ''
                 schema_recovery = (proposed.kind == 'safe_hold' and
                                    proposed.reason.startswith('invalid_output:'))
                 consecutive_invalid = consecutive_invalid + 1 if schema_recovery else 0
                 use_guard = bool(self._guard and (proposed.kind != 'safe_hold'
-                                 or (schema_recovery and consecutive_invalid <= 2)))
+                                 or (schema_recovery and consecutive_invalid <= invalid_limit)))
                 if use_guard:
+                    perception=proposed.perception
+                    if blue_review is not None:
+                        perception=dict(perception)
+                        # An unavailable review supplies no positive evidence.
+                        perception['blue_drum']=blue_review.get('perception',{})
                     # Check latest pose/detections after potentially slow inference.
                     fresh = self._snapshot_state()
                     if callable(sizes):
@@ -969,10 +1072,17 @@ class AgentNode(Node):
                     fresh_obs['camera_ok']['down'] = len(images or []) > 1
                     fresh_obs['primary_vision'] = True
                     fresh_obs['visual_assessment'] = bind_assessment(
-                        proposed.perception, images, obs, fresh_obs)
+                        perception, images, obs, fresh_obs,
+                        allow_clipped_overhead=bool(blue_review and blue_review.get('ok') and not self._guard.cfg.get('require_full_drum_view',True)))
+                    if blue_review and fresh_obs['visual_assessment'].get('blue_drum'):
+                        fresh_obs['visual_assessment']['blue_drum']['source']='focused_vlm'
                     obs['visual_assessment'] = fresh_obs['visual_assessment']
                     fresh_obs['mission_guard'] = self._guard.update(fresh_obs)
                     decision, guard_reason = self._guard.enforce(proposed, fresh_obs)
+                    if schema_recovery:
+                        from dataclasses import replace
+                        decision=replace(proposed,kind='action',skill='hold',params={})
+                        guard_reason=f'Invalid model JSON; hold and request a fresh decision ({consecutive_invalid}/{invalid_limit})'
                     if guard_reason:
                         self.get_logger().warning(
                             f'phase guard [{self._guard.phase}]: {guard_reason}; '
@@ -984,11 +1094,15 @@ class AgentNode(Node):
                         obs, front_image=(f'step{step}_front' if images else None)),
                     extra={'observation': obs, 'prompt_version': PROMPT_VERSION,
                            'image_attached': bool(images),
+                           'observation_hold':observation_hold,
+                           'model_image_presentation_order':(['down','front'] if obs.get('mission_guard',{}).get('phase')=='blue_hover' and len(images or [])>1 else ['front','down'][:len(images or [])]),
                            'model_images': [dict(role=role, **image_digest(data))
                                             for role, data in zip(('front', 'down'), images or [])],
                            'proposed_decision': proposed.to_dict(),
                            'guard_override': guard_reason,
                            'execution_observation': (fresh_obs if use_guard else obs)})
+                if blue_review is not None:
+                    record['blue_review'] = blue_review
                 if gate_review is not None:
                     record['gate_review'] = gate_review
                 if review_image and logger.store_images:
@@ -1029,6 +1143,16 @@ class AgentNode(Node):
                 self._step = step + 1
                 skill_name = decision.skill
                 params = decision.params
+                if skill_name=='bump_flare' and isinstance(self._guard,FlareSequence):
+                    permit=self._guard.make_flare_permit(decision,fresh_obs)
+                    if permit:
+                        self.pub_flare_permit.publish(String(data=json.dumps(permit)))
+                        params={**params,'permit_id':permit['id']}
+                if skill_name=='align_to_class':
+                    permit=make_permit(fresh_obs,self._guard)
+                    if permit:
+                        self.pub_alignment_permit.publish(String(data=json.dumps(permit)))
+                        params={**params,'permit_id':permit['id']}
                 skill_call = {'skill': skill_name, 'params': params}
                 record['skill_call'] = skill_call
                 self.get_logger().info(
@@ -1102,6 +1226,8 @@ class AgentNode(Node):
             self.get_logger().info(f'mission finished: {result}')
             if self._gate_review_backend is not None:
                 self._gate_review_backend.close()
+            if getattr(self,'_blue_review_backend',None) is not None:
+                self._blue_review_backend.close()
             shutdown = getattr(self._backend, 'close', None)
             if callable(shutdown):
                 try:

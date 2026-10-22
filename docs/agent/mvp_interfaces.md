@@ -247,3 +247,13 @@ import/接口错误属正常，先编译 `uv_msgs` 再编译自己的包。
 - `build_catalog(available_only=True)` 隐藏 `align_to_class` / `get_snapshot`
   （`SkillSpec.available=false` + `unavailable_reason`）；`run_task.name` enum 只列白名单。
 - `/agent/status` 的 `mission.phase_age_s/deadline_in_s` 每次发布重算（不冻结）。
+
+
+## 连续位置目标更新（2026-10-22）
+
+`BasicMotion.Goal` 在现有字段之后追加 `bool update_only`，默认 `false`，
+旧 SET 仍等待到位。仅 `cmd_type=SET` 可设为 `true`：按 `axes` 融合目标，调用
+同一 `set_world` / ZIT6 单写者出口后立即成功返回，成功含义是“目标已更新”，
+不是“位置已到达”。新的视觉目标可在机器人仍追踪上一目标时继续写入。
+其它运动类型使用该字段会返回 INVALID。急停、原点检查和命令抢占仍生效。
+`align_to_class` 用该接口完成200次更新，并由自身结果向阶段协调器报告对准完成。

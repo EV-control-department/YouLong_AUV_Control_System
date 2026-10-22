@@ -41,3 +41,15 @@ def test_map_pose_unchanged_across_start():
     cb(node, after)
     assert node.robot_pos == pytest.approx([10, 22, 0.8])
     assert node._pose_buffer[-1][4] == 90
+
+
+def test_no_localization_rays_before_first_actual_pose():
+    source=Path(__file__).parents[1]/'uv_perception'/'position.py'
+    tree=ast.parse(source.read_text())
+    method=next(n for c in tree.body if isinstance(c,ast.ClassDef)
+                for n in c.body if isinstance(n,ast.FunctionDef) and n.name=='_process_detection')
+    namespace={'DetectionArray':object}
+    exec(compile(ast.Module(body=[method],type_ignores=[]),str(source),'exec'),namespace)
+    # No camera parameters or ray buffers exist: the missing-pose guard must return first.
+    node=SimpleNamespace(_pose_received=False)
+    assert namespace['_process_detection'](node,SimpleNamespace(),'front_left') is None

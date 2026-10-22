@@ -244,12 +244,11 @@ def test_approach_object_rejects_stale_objects() -> None:
 # --------------------------------------------------------------------------- #
 def test_catalog_hides_unavailable_skills() -> None:
     names = {entry['name'] for entry in build_catalog()}
-    assert 'align_to_class' not in names
+    assert 'align_to_class' in names
     assert 'get_snapshot' not in names
     assert 'approach_object' in names
     full = {entry['name']: entry for entry in build_catalog(available_only=False)}
-    assert full['align_to_class']['available'] is False
-    assert 'align_class' in full['align_to_class']['unavailable_reason']
+    assert full['align_to_class']['available'] is True
     assert full['get_snapshot']['available'] is False
 
 
@@ -261,7 +260,7 @@ def test_run_task_catalog_exposes_only_allowlisted_names() -> None:
 
 def test_capability_report_documents_the_exclusions() -> None:
     report = capability_report()
-    assert report['skills']['align_to_class']['available'] is False
+    assert report['skills']['align_to_class']['available'] is True
     assert 'bforce' in report['unsafe_tasks']
     assert 'bforce' not in report['allowed_tasks']
 
@@ -352,7 +351,7 @@ def test_object_last_seen_epoch_drives_freshness() -> None:
 
 
 def test_skill_specs_are_marked_for_availability() -> None:
-    assert SKILL_SPECS['align_to_class'].available is False
+    assert SKILL_SPECS['align_to_class'].available is True
     assert SKILL_SPECS['get_snapshot'].available is False
     assert SKILL_SPECS['move_to_point'].available is True
     # catalog must stay JSON serializable (prompt payload)
@@ -398,5 +397,5 @@ def test_guarded_production_instructions_are_english():
     from uv_agent.mission_guard import GUARDED_SKILLS
     from uv_agent.prompts import render_system_prompt
     catalog = [s for s in build_catalog() if s['name'] in GUARDED_SKILLS]
-    assert len(catalog) == 6
+    assert {s["name"] for s in catalog} == GUARDED_SKILLS
     assert not re.search('[\u4e00-\u9fff]', render_system_prompt(catalog))

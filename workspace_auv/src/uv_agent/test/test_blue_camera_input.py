@@ -35,3 +35,12 @@ def test_ros_inputs_are_single_left_views(monkeypatch):
     monkeypatch.setattr(agent_node,'resize_jpeg',lambda data,**kwargs:data)
     assert agent_node.AgentNode._grab_images(node)==[b'front_left',b'down_left']
     assert calls==['front_left','down_left']
+
+
+def test_down_image_is_attached_before_blue_phase_including_gate_exit(monkeypatch):
+    profile=yaml.safe_load((Path(__file__).parents[1]/'config/blue_drum_cycle_profile.yaml').read_text())
+    guard=BlueDrumCycle(profile);guard.leg.phase='verify'
+    camera=SimpleNamespace(name='ros',snapshot=lambda name:name.encode())
+    node=SimpleNamespace(_camera=camera,_guard=guard,_last_images={},_step=1)
+    monkeypatch.setattr(agent_node,'resize_jpeg',lambda data,**kwargs:data)
+    assert agent_node.AgentNode._grab_images(node)==[b'front_left',b'down_left']

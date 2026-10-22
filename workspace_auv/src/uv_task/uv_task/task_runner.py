@@ -25,6 +25,10 @@ from rclpy.action import ActionClient, ActionServer, CancelResponse, GoalRespons
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from std_msgs.msg import Float32, UInt8
+from sensor_msgs.msg import Image
+from rclpy.qos import qos_profile_sensor_data
+from uv_task.alignment import align_down
+from uv_task.stereo_alignment import triangulate,single_eye_target
 from std_srvs.srv import Trigger
 
 from zit6_interfaces.msg import ZitPushrod, ZitStatus
@@ -235,6 +239,7 @@ class TaskRunnerNode(Node):
 
         # _align_to_class 对准的 EMA 平滑系数 (1.0=无滤波, 0.1=强平滑)
         self.declare_parameter('align_ema_alpha', 0.08)
+        self.declare_parameter('align_camera_offset_z',0.0645)
 
         # Task map (shared by _execute_task and _exec_task_cb)
         self.task_map = {
@@ -301,6 +306,9 @@ class TaskRunnerNode(Node):
         self.create_subscription(
             PoseInfo, '/basic_motion/pose_info', self._pose_cb, 10)
 
+        self._alignment_image_size=None
+        self.create_subscription(Image,'/auv/down_cam/stitched',self._alignment_image_cb,qos_profile_sensor_data)
+
         # ZIT6 MCU 状态 (status check 用)
         self._mcu_status = ZitStatus()
         self._mcu_status_rcvd = False
@@ -309,7 +317,7 @@ class TaskRunnerNode(Node):
 
         # Publishers
         self.pub_status = self.create_publisher(TaskStatus, '/task/status', 10)
-        self.pub_light = self.create_publisher(UInt8, '/zit6/cmd/light', 10)
+        self.pub_light = self.create_publisher(UInt8, '/indicator/task_light', 10)
         self.pub_servo = self.create_publisher(Float32, '/zit6/cmd/servo', 10)
         self.pub_pushrod = self.create_publisher(ZitPushrod, '/zit6/cmd/pushrod', 10)
 
@@ -599,24 +607,9 @@ class TaskRunnerNode(Node):
         if lpose is None or rpose is None:
             return None
 
-        lx, ly, lz, lroll, lpitch, lyaw = lpose
-        rx, ry, rz, rroll, rpitch, ryaw = rpose
-        LR = _euler_to_rotation_matrix(lroll, lpitch, lyaw)
-        RR = _euler_to_rotation_matrix(rroll, rpitch, ryaw)
-        lp = np.array([lx, ly, lz])
-        rp = np.array([rx, ry, rz])
-
-        def _ray(px, py, off, R, org):
-            vc = np.array([(px - _DOWN_CX) / _DOWN_FX, (py - _DOWN_CY) / _DOWN_FY, 1.0])
-            vc /= np.linalg.norm(vc)
-            vb = _DOWN_OPTICAL_TO_BODY @ vc
-            vw = R @ vb; vw /= np.linalg.norm(vw)
-            return org + R @ off, vw
-
-        lo, ld_ray = _ray(ld.pixel_x, ld.pixel_y, _DOWN_OFFSET_LEFT, LR, lp)
-        ro, rd_ray = _ray(rd.pixel_x, rd.pixel_y, _DOWN_OFFSET_RIGHT, RR, rp)
-        pos = _ray_intersection_midpoint(lo, ld_ray, ro, rd_ray)
-        return (float(pos[0]), float(pos[1]), float(pos[2])) if pos is not None else None
+        return triangulate((ld.pixel_x,ld.pixel_y),(rd.pixel_x,rd.pixel_y),lpose,rpose,
+                           self._alignment_image_size or (1920,1080),
+                           offset_z=float(self.get_parameter('align_camera_offset_z').value))
 
     def _single_eye_estimate(self, class_id: int):
         """单目兜底：只有单眼看到时，返回机器人位置 + 视野方位偏置（0.1m）。
@@ -651,19 +644,8 @@ class TaskRunnerNode(Node):
         robot = self._robot_pose
         if robot is None:
             return None
-        rx, ry, rz, _, _, ryaw = robot
-
-        # 视野方位 → body 偏置（0.1m）：图像上=前(x+)，图像左=左(y-)
-        dx = det.pixel_x - _DOWN_CX
-        dy = det.pixel_y - _DOWN_CY
-        body_dx = 0.1 if dy < 0 else (-0.1 if dy > 0 else 0.0)
-        body_dy = -0.1 if dx < 0 else (0.1 if dx > 0 else 0.0)
-
-        # body → world
-        yaw = math.radians(ryaw)
-        wx = rx + math.cos(yaw) * body_dx - math.sin(yaw) * body_dy
-        wy = ry + math.sin(yaw) * body_dx + math.cos(yaw) * body_dy
-        return (float(wx), float(wy), float(rz))
+        return single_eye_target((det.pixel_x,det.pixel_y),robot,
+                                 self._alignment_image_size or (1920,1080))
 
     def _search_for_class(self, class_id: int, label: str) -> bool:
         sd = 0; ss = 0.08; sm = 3.0; sp = 0.30; mi = 0.01
@@ -688,34 +670,43 @@ class TaskRunnerNode(Node):
             if sd == 0: ss += sp
         return False
 
+    def _alignment_image_cb(self,msg):
+        self._alignment_image_size=(msg.width//2,msg.height)
+
     def _align_to_class(self, class_id: int, label: str) -> bool:
-        if self._best_down_detection(class_id) is None:
-            self.get_logger().info(f'Align [{label}]: searching...')
-            if not self._search_for_class(class_id, label):
-                return False
-        alpha = float(self.get_parameter('align_ema_alpha').value)
-        filtered = None  # 每个对准任务独立重置
-        for i in range(200):
-            if self.stopped: return False
-            tgt = self._triangulate(class_id)
-            if tgt is None: time.sleep(0.05); continue
-            if filtered is None:
-                filtered = (tgt[0], tgt[1])  # 首帧立即跳过去
-            else:
-                # EMA 低通滤波: 新测量只贡献 alpha, 历史平滑值稳住方向
-                filtered = (
-                    alpha * tgt[0] + (1.0 - alpha) * filtered[0],
-                    alpha * tgt[1] + (1.0 - alpha) * filtered[1],
-                )
-            self._send_action_goal(BasicMotion.Goal.SET,
-                [filtered[0], filtered[1], self._cmd_z, self._cmd_yaw],
-                'xy', timeout=0.02, quiet=True)
-            self._cmd_x = filtered[0]; self._cmd_y = filtered[1]
-            self.get_logger().info(
-                f'Align [{label}]: #{i}靠近，raw=({tgt[0]:.2f},{tgt[1]:.2f}) '
-                f'filt=({filtered[0]:.2f},{filtered[1]:.2f})')
-        self.get_logger().info(f'Align [{label}]: complete')
-        return True
+        """Track stereo target estimates with 200 continuous SET target updates."""
+        def pose():
+            with self._perception_lock:
+                if not self._pose_buffer or time.time()-self._pose_buffer[-1][0]>.5:return None
+                p=self._pose_buffer[-1]
+                return (p[1],p[2],p[3],p[6])
+        def target():
+            point=self._triangulate(class_id)
+            if point is None:return None
+            now=time.monotonic()
+            with self._perception_lock:
+                entries=[(camera,t,msg) for camera,(t,msg) in self._down_detections.items() if now-t<=.6]
+            if not entries:return None
+            return dict(target_xy=list(point[:2]),
+                        frame_id=tuple((camera,msg.header.stamp.sec,msg.header.stamp.nanosec) for camera,t,msg in entries),
+                        age_s=max(now-t for _,t,_ in entries))
+        def move(point,remaining):
+            ok,_=self._send_action_goal(BasicMotion.Goal.SET,list(point),'xyzrz',
+                                        timeout=min(remaining,2.),quiet=True,update_only=True)
+            if ok:self._cmd_x,self._cmd_y,self._cmd_z,self._cmd_yaw=point
+            return ok
+        def hold():
+            ok,_=self._send_action_goal(BasicMotion.Goal.STAY,[0,0,0,0],timeout=2.)
+            return ok
+        previous=self._indicator_state
+        self.set_indicator(INDICATOR_ALIGNING)
+        try:
+            result=align_down(target,pose,move,hold,cancelled=lambda:self.stopped,
+                              timeout_s=60.,updates=200,depth=self._cmd_z,
+                              alpha=float(self.get_parameter('align_ema_alpha').value))
+            self.get_logger().info(f'Align [{label}]: {result}')
+            return result['success']
+        finally:self.set_indicator(previous)
 
     # ========================================================================
     # Task loading
@@ -888,7 +879,7 @@ class TaskRunnerNode(Node):
             return False
 
     def _send_action_goal(self, cmd_type, target, axes='', timeout=60.0,
-                          quiet=False, duration=0.0):
+                          quiet=False, duration=0.0,update_only=False):
         """Send a BasicMotion action goal and wait for completion (blocking).
 
         Polls the future in a loop since this runs in a daemon thread while
@@ -939,6 +930,7 @@ class TaskRunnerNode(Node):
         goal.target = target
         goal.timeout = float(effective_timeout)
         goal.duration = float(duration)
+        goal.update_only=bool(update_only)
         if getattr(self, '_task_hold_on_timeout', False):
             try:
                 goal.hold_on_timeout = True

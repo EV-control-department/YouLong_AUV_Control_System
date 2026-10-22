@@ -57,6 +57,21 @@ vehicle:
   radius_m: 0.25
   half_height_m: 0.15
 mission:
+  alignment:
+    hfov_deg: 87.19
+    camera_offset_z_m: 0.23
+  agent_selects_distance: true
+  search_command_depth_tolerance_m: 0.15
+  cross_command_depth_tolerance_m: 0.10
+  crossing_completion: entry_permit_and_odometry
+  passage_exit_offset_m: 1.0
+  max_translation_m:
+    dive: 1.0
+    transit: 3.0
+    acquire: 3.0
+    align: 0.5
+    cross: 3.0
+    observe: 2.5
   search_depth_m: 0.8
   crossing_depth_m: 1.05
   blue_hover_depth_m: 0.2
@@ -65,6 +80,14 @@ mission:
   staging_x: 13.0
   observation_min_x: 20.0
   max_observation_x: 22.5
+  recovery:
+    enabled: true
+    max_attempts_per_stage: 2
+    stall_steps: 6
+    invalid_output_retries: 4
+    verify_lookback: true
+    extra_steps:
+      verify: 24
   stage_steps:
     dive: 4
     transit: 16

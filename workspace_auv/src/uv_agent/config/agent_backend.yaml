@@ -51,3 +51,7 @@ image:
 output:
   max_tokens: 640
   temperature: 0.1
+
+policy:
+  structured_output: json_object
+  max_parse_retries: 1

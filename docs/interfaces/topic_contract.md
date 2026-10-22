@@ -104,8 +104,8 @@
 | `/zit6/cmd/setpoint` | `zit6_interfaces/ZitSetpoint` | 发布 | `basic_motion` | — | SIL | `workspace_auv/src/uv_control/uv_control/basic_motion.py:create_publisher` | 运动设定值；`type_mask` 1=忽略该轴 |
 | `/zit6/cmd/setpoint` | `zit6_interfaces/ZitSetpoint` | 订阅 | — | `mcu_sim` | SIL | `workspace_sim/src/uv_sim/uv_sim/mcu_sim.py:create_subscription` | HIL 下由 MCU 经 micro-ROS 订阅 |
 | `/auv/thrusters_cmd` | `std_msgs/Float64MultiArray` | 发布 | `mcu_sim` | — | 两者 | `workspace_sim/src/uv_sim/uv_sim/mcu_sim.py:create_publisher` | 6 推进器归一化 [−1, 1]，直接驱动 Stonefish（SIL 由 PID 算；HIL 转发 MCU 的力） |
-| `/zit6/cmd/light` | `std_msgs/UInt8` | 发布 | `task_runner` | — | 两者 | `workspace_auv/src/uv_task/uv_task/task_runner.py:create_publisher` | `1`=红 **`2`=绿 `3`=黄**（2026-10-13 更正：此前写 `2`=黄 `3`=绿，与 `task_runner.LIGHT_GREEN=2` / `LIGHT_YELLOW=3` 及实机相反）。**灯语与状态机见 `interfaces/indicator_light.md`** |
-| `/zit6/cmd/light` | `std_msgs/UInt8` | 订阅 | — | `mcu_sim` | SIL | `workspace_sim/src/uv_sim/uv_sim/mcu_sim.py:create_subscription` | SIL 下仅记账，不驱动仿真 |
+| `/zit6/cmd/light` | `std_msgs/UInt8` | 发布 | `hw_manager` | — | 两者 | `workspace_auv/src/uv_hm/uv_hm/hw_manager.py:create_publisher` | `1`=红 **`2`=绿 `3`=黄**（2026-10-13 更正：此前写 `2`=黄 `3`=绿，与 `task_runner.LIGHT_GREEN=2` / `LIGHT_YELLOW=3` 及实机相反）。**灯语与状态机见 `interfaces/indicator_light.md`** |
+| `/zit6/cmd/light` | `std_msgs/UInt8` | 订阅 | — | `mcu_sim` | SIL | `workspace_sim/src/uv_sim/uv_sim/mcu_sim.py:create_subscription` | mcu_sim 记账；indicator_sim 同时订阅并驱动 Stonefish 三路灯服务 |
 | `/zit6/cmd/servo` | `std_msgs/Float32` | 发布 | `task_runner` | — | 两者 | `workspace_auv/src/uv_task/uv_task/task_runner.py:create_publisher` | 舵机/云台 |
 | `/zit6/cmd/servo` | `std_msgs/Float32` | 订阅 | — | `mcu_sim` | SIL | `workspace_sim/src/uv_sim/uv_sim/mcu_sim.py:create_subscription` | |
 | `/zit6/cmd/pushrod` | `zit6_interfaces/ZitPushrod` | 发布 | `task_runner` | — | 两者 | `workspace_auv/src/uv_task/uv_task/task_runner.py:create_publisher` | 取样推杆 |
@@ -290,3 +290,32 @@
 | 定义了但无人使用的接口 | `uv_msgs/{AuvState,DeviceCommand,MotionCommand,PidGains,PidState}` 与 `srv/GetState`（0 处引用，2026-10-10 全量 grep 审计）；清单在 `service_action_contract.md` §10 | 清理待定 |
 | `/perception/line/{front,down}_left` | 有发布者、有订阅者（`line_follower.py`，仅 `follow_line` 任务运行期间建立）；`front_right`/`down_right` 两路**无订阅者** | 待定 |
 | `/zit6/state/vel` 的**物理定义与实机不同**（保真差距，不是 bug） | SIL 下它是 `nav_sim` 从 odometry 取的**机体原点**速度；实机 MCU 的同一话题来自惯导（含 DVL/杆臂与滤波），会漂移也会更平滑 | 有意为之：SIL 控制环不引入 DVL；T6 的 SLAM 走 `/sim/sensor/*` |
+
+## Agent 对准和指示灯扩展（2026-10-22）
+
+| Topic / 服务 | 类型 | 方向 | 发布者/服务端 | 订阅者/客户端 | 环境 | 源码 | 语义 |
+|---|---|---|---|---|---|---|---|
+| `/agent/flare_permit` | `std_msgs/String` | 发布 | agent | — | 仿真撞杆 | `workspace_auv/src/uv_agent/uv_agent/agent_node.py` | 当前颜色接触动作的一次性许可，绑定目标、位姿、时间 |
+| `/agent/flare_permit` | `std_msgs/String` | 订阅 | — | skill_server | 仿真撞杆 | `workspace_auv/src/uv_agent/uv_agent/skill_server.py` | 3秒有效、单次消费；复核路径，仅豁免当前目标 |
+| `<dynamic:/sim/contact/{color}/{body}>` | `visualization_msgs/Marker` | 订阅 | Stonefish | flare_contact_sim | SIL/HIL | `workspace_sim/src/uv_sim/uv_sim/flare_contact_sim.py` | 蓝/红/黄的杆与球碰撞，橙杆碰撞；不向 agent 暴露坐标 |
+| `/sim/flare_contacts` | `std_msgs/String` | 发布 | flare_contact_sim | — | SIL/HIL | `workspace_sim/src/uv_sim/uv_sim/flare_contact_sim.py` | 真实接触事件的 session、递增 id、时间、颜色和力；不发布真值坐标，不代表球落下 |
+| `/sim/flare_contacts` | `std_msgs/String` | 订阅 | — | agent / skill_server | 仿真撞杆 | `workspace_auv/src/uv_agent/uv_agent/agent_node.py` | 1秒新鲜度；按颜色顺序验收；技能接触后立即保持 |
+| `/agent/alignment_permit` | `std_msgs/String` | 发布 | agent | — | 两者 | `workspace_auv/src/uv_agent/uv_agent/agent_node.py` | 宿主视觉确认后的一次性下视许可，绑定目标、位姿和时间 |
+| `/agent/alignment_permit` | `std_msgs/String` | 订阅 | — | skill_server | 两者 | `workspace_auv/src/uv_agent/uv_agent/skill_server.py` | 2秒有效、单次消费；模型不能自行伪造有效许可 |
+| `/indicator/task_light` | `std_msgs/UInt8` | 发布 | task_runner | — | 两者 | `workspace_auv/src/uv_task/uv_task/task_runner.py` | 旧任务灯请求，不直接写硬件 |
+| `/indicator/task_light` | `std_msgs/UInt8` | 订阅 | — | hw_manager | 两者 | `workspace_auv/src/uv_hm/uv_hm/hw_manager.py` | Agent 活跃和硬件告警优先 |
+| `/hw/indicator_status` | `std_msgs/String` | 发布 | hw_manager | dashboard | 两者 | `workspace_auv/src/uv_hm/uv_hm/hw_manager.py` | 灯色指令、灯语、分段节奏、相位、来源和原因；不是硬件光学回读 |
+| `/supervisor/status` | `std_msgs/String` | 订阅 | — | hw_manager | 两者 | `workspace_auv/src/uv_hm/uv_hm/hw_manager.py` | FAILSAFE 优先覆盖普通灯态；resume 显式解除 |
+| `/zit6/cmd/light` | `std_msgs/UInt8` | 订阅 | — | indicator_sim | SIL/HIL | `workspace_sim/src/uv_sim/uv_sim/indicator_sim.py` | 0灭、1红、2绿、3黄，转发到图形灯开关 |
+| `/sim/indicator_status` | `std_msgs/String` | 发布 | indicator_sim | — | SIL/HIL | `workspace_sim/src/uv_sim/uv_sim/indicator_sim.py` | 请求颜色、服务已应用颜色、连接与错误 |
+| `/auv/indicator/red` | `std_srvs/SetBool` | 服务 | Stonefish | indicator_sim | SIL/HIL | `workspace_sim/src/stonefish_ros2/Data/xunyun_down_clearance_indicator.scn` | 红灯开关 |
+| `/auv/indicator/green` | `std_srvs/SetBool` | 服务 | Stonefish | indicator_sim | SIL/HIL | 同上 | 绿灯开关 |
+| `/auv/indicator/yellow` | `std_srvs/SetBool` | 服务 | Stonefish | indicator_sim | SIL/HIL | 同上 | 黄灯开关 |
+| `/perception/gate_evidence` | `std_msgs/String` | 发布 | vision | — | 两者 | `workspace_auv/src/uv_perception/uv_perception/vision.py` | 门柱图像辅助证据 |
+| `/perception/gate_evidence` | `std_msgs/String` | 订阅 | — | agent | 两者 | `workspace_auv/src/uv_agent/uv_agent/agent_node.py` | 图像辅助证据观测 |
+| `/perception/instance_geometry` | `std_msgs/String` | 发布 | vision | — | 两者 | `workspace_auv/src/uv_perception/uv_perception/vision.py` | 实例分割几何诊断 |
+
+| `/perception/detection/down_left` | `uv_msgs/DetectionArray` | 订阅 | — | skill_server | 两者 | `workspace_auv/src/uv_agent/uv_agent/skill_server.py` | 连续双目对准左目 |
+| `/perception/detection/down_right` | `uv_msgs/DetectionArray` | 订阅 | — | skill_server | 两者 | `workspace_auv/src/uv_agent/uv_agent/skill_server.py` | 连续双目对准右目 |
+
+Stonefish 通过 `/sim/contact/{blue,red,yellow}/{pole,ball}` 和 `/sim/contact/orange/pole` 发布 `visualization_msgs/Marker` 给 `flare_contact_sim`；仅消费新碰撞的非零法向力，持续接触去重。接触位置不转发给 agent。

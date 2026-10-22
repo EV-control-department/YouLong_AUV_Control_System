@@ -72,6 +72,8 @@ def generate_launch_description():
                 'stripe thins out instead of stopping at a hard cutoff'
             )),
 
+        Node(package='uv_sim',executable='flare_contact_sim',name='flare_contact_sim',output='screen'),
+        Node(package='uv_sim',executable='indicator_sim',name='indicator_sim',output='screen'),
         Node(
             package='uv_sim',
             executable='odom_sim',

@@ -23,8 +23,11 @@ Round-2 hardening (2026-10-20, review findings 1/3/7/8):
 from __future__ import annotations
 
 import json
+import math
 import threading
 import time
+from collections import deque
+from uv_task.stereo_alignment import triangulate,single_eye_target
 
 import rclpy
 import yaml
@@ -33,11 +36,14 @@ from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
-from std_msgs.msg import Bool, UInt32
+from std_msgs.msg import Bool, UInt32, String
+from sensor_msgs.msg import Image
+from rclpy.qos import qos_profile_sensor_data
 from std_srvs.srv import Trigger
 
 from uv_msgs.action import ExecuteSkill
-from uv_msgs.msg import ObjectPositionArray, PoseInfo, TaskStatus
+from uv_msgs.msg import ObjectPositionArray, PoseInfo, TaskStatus, DetectionArray
+from uv_agent.alignment_gate import permit_valid,path_error
 from zit6_interfaces.msg import ZitStatus
 
 from uv_agent.observation import objects_from_object_array, track_object_updates
@@ -56,6 +62,16 @@ class SkillServerNode(Node):
         self.declare_parameter('pose_max_age_s', 0.5)
         self.declare_parameter('macro_dir', '')
         self.declare_parameter('timeout_scale', 1.0)
+        self.declare_parameter('mission_profile','')
+        self._mission_profile=self._load_yaml(str(self.get_parameter('mission_profile').value))
+        self._flare_permit=None;self._flare_events={}
+        self._flare_lock=threading.Lock()
+        self._alignment_lock=threading.Lock()
+        self._alignment_permit=None
+        self._alignment_detections={}
+        self._pose_history=deque(maxlen=180)
+        self._alignment_size=None
+        self._alignment_center=None
 
         raw_cfg = self._load_yaml(self.get_parameter('safety_config').value)
         self._limits = SafetyLimits.from_mapping(raw_cfg)
@@ -101,6 +117,12 @@ class SkillServerNode(Node):
         self.create_subscription(Bool, '/agent/actuation_enabled',
                                  self._actuation_cb, qos_latched)
 
+        self.create_subscription(String,'/agent/flare_permit',self._flare_permit_cb,10)
+        self.create_subscription(String,'/sim/flare_contacts',self._flare_contacts_cb,10)
+        self.create_subscription(String,'/agent/alignment_permit',self._alignment_permit_cb,10)
+        self.create_subscription(DetectionArray,'/perception/detection/down_left',lambda m:self._alignment_detection_cb(m,'down_left'),10)
+        self.create_subscription(DetectionArray,'/perception/detection/down_right',lambda m:self._alignment_detection_cb(m,'down_right'),10)
+        self.create_subscription(Image,'/auv/down_cam/stitched',self._alignment_image_cb,qos_profile_sensor_data)
         self.pub_heartbeat = self.create_publisher(UInt32, '/skill/heartbeat', 10)
         self._hb_timer = self.create_timer(0.5, self._heartbeat_cb)
 
@@ -110,6 +132,11 @@ class SkillServerNode(Node):
         self.create_service(Trigger, '/skill/disable', self._disable_cb)
 
         self.executor_ = SkillExecutor(self, limits=self._limits)
+        self.executor_.flare_permit_provider=self._take_flare_permit
+        self.executor_.flare_contact_provider=self._flare_contact
+        self.executor_.alignment_permit_provider=self._take_alignment_permit
+        self.executor_.alignment_target_provider=self._alignment_target
+        self.executor_.alignment_path_check=lambda a,b,p:path_error(a,b,self._origin_provider(),self._mission_profile,p)
         self._server = ActionServer(
             self,
             ExecuteSkill,
@@ -145,6 +172,8 @@ class SkillServerNode(Node):
     def _pose_cb(self, msg: PoseInfo):
         recv = self._now()
         with self._pose_lock:
+            stamp=msg.stamp.sec+msg.stamp.nanosec*1e-9
+            self._pose_history.append((stamp or time.time(),(float(msg.robot_x),float(msg.robot_y),float(msg.robot_z),float(msg.robot_roll),float(msg.robot_pitch),float(msg.robot_yaw))))
             self._pose = {
                 'recv': recv,
                 'pose': (float(msg.robot_x), float(msg.robot_y),
@@ -258,6 +287,95 @@ class SkillServerNode(Node):
             item['age_s'] = max(0.0, now - float(item.pop('last_seen_monotonic')))
             out.append(item)
         return out
+
+    def _flare_permit_cb(self,msg):
+        try:
+            data=json.loads(msg.data)
+            with self._flare_lock:self._flare_permit=data
+        except (ValueError,TypeError):return
+
+    def _flare_contacts_cb(self,msg):
+        try:
+            data=json.loads(msg.data)
+            with self._flare_lock:self._flare_events=data
+        except (ValueError,TypeError):return
+
+    def _take_flare_permit(self,params):
+        from uv_agent.flare_sequence import permit_valid as valid
+        with self._flare_lock:
+            permit=self._flare_permit;self._flare_permit=None
+        return permit if valid(permit,params,self._mission_profile,self._pose_provider(),self._origin_provider()) else None
+
+    def _flare_contact(self,class_name,since):
+        with self._flare_lock:events=json.loads(json.dumps(self._flare_events))
+        if time.time()-events.get('stamp',0)>1.:return None
+        return next((e for e in events.get('events',[]) if e.get('color')==class_name.replace('_stick','')
+                     and e.get('t',0)>=since),None)
+
+    def _alignment_permit_cb(self,msg):
+        try:
+            value=json.loads(msg.data)
+            if not isinstance(value,dict):return
+        except (ValueError,TypeError):return
+        with self._alignment_lock:self._alignment_permit=value
+
+    def _alignment_image_cb(self,msg):
+        with self._alignment_lock:self._alignment_size=(msg.width//2,msg.height)
+
+    def _alignment_detection_cb(self,msg,camera='down_left'):
+        with self._alignment_lock:self._alignment_detections[camera]=(time.monotonic(),msg)
+
+    def _take_alignment_permit(self,params):
+        until=time.monotonic()+.4
+        while time.monotonic()<until:
+            with self._alignment_lock:
+                permit=self._alignment_permit
+                if permit_valid(permit,params,self._pose_provider()):
+                    self._alignment_permit=None
+                    self._alignment_center=list(permit['center'])
+                    return permit
+            time.sleep(.01)
+        return None
+
+    def _alignment_target(self,params,permit):
+        with self._alignment_lock:
+            entries=dict(self._alignment_detections);size=self._alignment_size
+            anchor=list(self._alignment_center or permit['center'])
+        if not size or min(size)<=0:return None
+        class_ids=[int(k) for k,v in self._mission_profile.get('class_names',{}).items() if v==params['class']]
+        now=time.monotonic();eyes={}
+        for camera,entry in entries.items():
+            received,msg=entry
+            if now-received>.6:continue
+            choices=[]
+            for d in msg.detections:
+                center=[float(d.pixel_x)/size[0],float(d.pixel_y)/size[1]]
+                if d.class_id in class_ids and d.confidence>=.55 and all(0<=v<=1 for v in center):
+                    distance=math.dist(center,anchor)
+                    if distance<=.45:choices.append((distance,d,center))
+            if not choices:continue
+            _,d,center=min(choices,key=lambda row:row[0])
+            stamp=msg.header.stamp.sec+msg.header.stamp.nanosec*1e-9
+            with self._pose_lock:history=list(self._pose_history)
+            if not history:continue
+            frame_pose=min(history,key=lambda row:abs(row[0]-stamp))
+            if stamp<=0 or abs(frame_pose[0]-stamp)>.35:continue
+            eyes[camera]=(d,center,stamp,frame_pose[1],now-received)
+        if not eyes:return None
+        left=eyes.get('down_left');right=eyes.get('down_right');point=None
+        cfg=self._mission_profile.get('mission',{}).get('alignment',{})
+        if left and right and abs(left[2]-right[2])<=.15:
+            point=triangulate((left[0].pixel_x,left[0].pixel_y),(right[0].pixel_x,right[0].pixel_y),
+                              left[3],right[3],size,hfov_deg=float(cfg.get('hfov_deg',87.19)),
+                              offset_z=float(cfg.get('camera_offset_z_m',.0645)))
+        source='stereo'
+        if point is None:
+            source='single_eye';eye=left or right
+            point=single_eye_target((eye[0].pixel_x,eye[0].pixel_y),eye[3],size)
+        eye=left or right
+        with self._alignment_lock:self._alignment_center=list(eye[1])
+        return dict(target_xy=list(point[:2]),frame_id=tuple((k,v[2]) for k,v in eyes.items()),
+                    age_s=max(v[4] for v in eyes.values()),source=source)
 
     def _camera_provider(self, camera: str):
         # The agent owns the camera; the skill server only reports availability.

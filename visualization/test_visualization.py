@@ -46,3 +46,14 @@ def test_odom_to_map_rotates_around_origin():
     assert y == pytest.approx(1.1, abs=1e-6)
     assert z == pytest.approx(0.84, abs=1e-6)
     assert yaw == pytest.approx(90.0)
+
+
+def test_indicator_staleness_is_explicit_in_dashboard_snapshot(tmp_path,monkeypatch):
+    import agent_dashboard as dashboard
+    hub=dashboard.Hub({'objects':[]},tmp_path)
+    assert hub.snapshot()['indicator']['connected'] is False
+    hub.indicator_status={'state':'aligning','color':2};hub.indicator_at=100
+    monkeypatch.setattr(dashboard.time,'monotonic',lambda:100.5)
+    assert hub.snapshot()['indicator']['connected'] is True
+    monkeypatch.setattr(dashboard.time,'monotonic',lambda:102)
+    assert hub.snapshot()['indicator']['connected'] is False
