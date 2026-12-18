@@ -180,7 +180,7 @@ class McuController:
                 self.force_4dof[0] if (type_mask & 0x01) else fx,
                 self.force_4dof[1] if (type_mask & 0x02) else fy,
                 self.force_4dof[2] if (type_mask & 0x04) else fz,
-                self.force_4dof[3] if (type_mask & 0x08) else yaw,
+                self.force_4dof[3] if (type_mask & 0x20) else yaw,
             ]
             return list(self.force_4dof)
 
@@ -199,7 +199,7 @@ class McuController:
                 self.target_vel['y'] = vy
             if not (type_mask & 0x04):
                 self.target_vel['z'] = vz
-            if not (type_mask & 0x08):
+            if not (type_mask & 0x20):
                 self.target_vel['rz'] = math.degrees(yaw)
             self.last_pid_time = now
             for path in ('chassis.pid.vel.x', 'chassis.pid.vel.y',
@@ -222,7 +222,7 @@ class McuController:
                 self.target_pos['y'] += sy * dx + cy * dy
                 if not (type_mask & 0x04):
                     self.target_pos['z'] += z
-                if not (type_mask & 0x08):
+                if not (type_mask & 0x20):
                     self.target_pos['rz'] += yaw_deg
             else:
                 if frame:
@@ -241,7 +241,7 @@ class McuController:
                         self.target_pos['y'] = y
                 if not (type_mask & 0x04):
                     self.target_pos['z'] = z
-                if not (type_mask & 0x08):
+                if not (type_mask & 0x20):
                     self.target_pos['rz'] = yaw_deg
 
             self.position_ctrl_enabled = True
@@ -379,7 +379,7 @@ class McuController:
                 messages.append("ARM: force arm (mode 3)")
             self.armed = True
         elif arm_value == 1 and self.ins_nav_ready:
-            self.arm_mode = 0
+            self.arm_mode = 1
             if not self.armed:
                 messages.append("ARM: normal arm (mode 0)")
             self.armed = True

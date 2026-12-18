@@ -31,6 +31,7 @@ from __future__ import annotations
 import math
 
 from nav_msgs.msg import Odometry
+from zit6_interfaces.msg import ZitOdom
 from rclpy.node import Node
 from sensor_msgs.msg import Imu
 from std_msgs.msg import Float32MultiArray
@@ -85,6 +86,8 @@ class NavSimNode(Node):
         self.sim_nav_count = 0
 
         if self.publish_state:
+            self._snapshot = None
+            self.create_subscription(ZitOdom, '/zit6/state/odom', self._snapshot_cb, 10)
             self.zit6_pos_pub = self.create_publisher(
                 Float32MultiArray, '/zit6/state/pos', 10
             )
@@ -150,16 +153,14 @@ class NavSimNode(Node):
             self._publish_pos()
         self._publish_vel()
 
+    def _snapshot_cb(self, msg: ZitOdom):
+        self._snapshot = msg if msg.nav_valid else None
+
     def _publish_pos(self) -> None:
-        """``[x, y, z, roll_rad, pitch_rad, yaw_rad]`` (30 Hz)."""
-        pos_msg = Float32MultiArray()
-        pos_msg.data = [
-            self.pos['x'], self.pos['y'], self.pos['z'],
-            math.radians(self.pos.get('rx', 0.0)),
-            math.radians(self.pos.get('ry', 0.0)),
-            math.radians(self.pos['rz']),
-        ]
-        self.zit6_pos_pub.publish(pos_msg)
+        # Legacy consumers must see the same MCU-relative pose as the PID.
+        if self._snapshot is None:
+            return
+        self.zit6_pos_pub.publish(Float32MultiArray(data=self._snapshot.pose_odom))
         self.pos_count += 1
 
     def _publish_vel(self) -> None:

@@ -52,6 +52,12 @@ EXPECTED_NODES = {
 #: mapper were added later -- which is why the test is named after the property
 #: (additions are deliberate) rather than after the namespace.
 EXPECTED_ADDED_ENDPOINTS = {
+    ("/zit6/cmd/setorigin", "服务", "zit6_interfaces.srv.SetOrigin"),
+    *((topic, direction, kind) for direction in ("发布", "订阅") for topic, kind in (
+        ("/zit6/state/odom", "zit6_interfaces.msg.ZitOdom"),
+        ("/zit6/state/servo", "zit6_interfaces.msg.ZitServoState"),
+        ("/zit6/cmd/servo", "zit6_interfaces.msg.ZitServo"),
+        ("/basic_motion/origin_generation", "std_msgs.msg.UInt32"))),
     ("/agent/flare_permit", "发布", "std_msgs.msg.String"),
     ("/agent/flare_permit", "订阅", "std_msgs.msg.String"),
     ("/sim/flare_contacts", "发布", "std_msgs.msg.String"),
@@ -122,6 +128,8 @@ NON_MODE_LAUNCH_ARGUMENTS = {"laser_attenuation_c"}
 #: I2: which node owns which state topic, per mode.
 STATE_OWNERS = {    "state/pos": "nav_sim",
     "state/vel": "nav_sim",
+    "state/servo": "mcu_sim",
+    "state/odom": "mcu_sim",
     "state/status": "mcu_sim",
     "state/thr": "mcu_sim",
     "state/zithbt": "mcu_sim",
@@ -131,6 +139,8 @@ STATE_OWNERS = {    "state/pos": "nav_sim",
 STATE_PUBLISHER_ATTRIBUTES = {
     "pos": "zit6_pos_pub",
     "vel": "zit6_vel_pub",
+    "servo": "_servo_pub",
+    "odom": "_odom_pub",
     "status": "zit6_status_pub",
     "thr": "zit6_thr_pub",
     "zithbt": "zit6_hbt_pub",
@@ -264,7 +274,12 @@ def test_topic_contract_additions_are_deliberate() -> None:
     after = _current_endpoints()
 
     removed = before - after
-    assert not removed, (
+    assert removed == {
+        ("/zit6/cmd/servo", "发布", "std_msgs.msg.Float32"),
+        ("/zit6/cmd/servo", "订阅", "std_msgs.msg.Float32"),
+        ("/zit6/state/vel", "订阅", "std_msgs.msg.Float32MultiArray"),
+        ("/zit6/state/pos", "订阅", "std_msgs.msg.Float32MultiArray"),
+    }, (
         "the split removed or changed these topic endpoints -- I1 forbids it "
         f"(owners may move, topics/types may not): {sorted(removed)}"
     )
@@ -305,7 +320,7 @@ def test_sil_and_hil_publishers_are_disjoint(ros_context) -> None:
     hil_nav.destroy_node()
 
     sil_mcu = McuSimNode(node_name="mcu_sim_i2_sil")
-    assert _state_publishers(sil_mcu) == {"status", "thr", "zithbt"}
+    assert _state_publishers(sil_mcu) == {"status", "thr", "zithbt", "servo", "odom"}
     sil_mcu.destroy_node()
 
     hil_mcu = McuSimNode(
@@ -397,7 +412,7 @@ def test_nav_mode_is_derived_from_hil_mode_in_one_place() -> None:
         if executable == "nav_sim":
             assert parameters == {"publish_state", "publish_sim_nav"}, parameters
         elif executable == "mcu_sim":
-            assert parameters == {"hil_mode", "pid_config_file"}, parameters
+            assert parameters == {"hil_mode", "pid_config_file", "heartbeat_timeout"}, parameters
 
 
 def test_bridge_launch_declares_only_the_two_mode_knobs() -> None:

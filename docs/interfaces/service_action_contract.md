@@ -53,7 +53,7 @@
 | `BMOVE` | `[dx, dy, dz, dyaw]` | **机体系偏移**，`basic_motion` 内转世界 |
 | `BTRAVEL` | `[dx, dy, dz]` | **机体系偏移**，`basic_motion` 内转世界 |
 | `WVELOCITY` / `BVELOCITY` | `[vx, vy, vz, vyaw_rate]` | m/s 与**度/秒**；世界/机体由 `cmd_type` 决定 |
-| `WFORCE` / `BFORCE` | `[Fx, Fy, Fz, Mz]` | 与 `force_4dof` 同量纲（调好增益下的单位） |
+| `WFORCE` / `BFORCE` | `[Fx, Fy, Fz, Mz]` | 四轴归一化到 [-1, 1] |
 | `STAY` | 忽略 | 目标 = **当前位姿** |
 
 > **位置类语义（2026-10-12 实测厘清）**：`SET`/`WMOVE`/`WTRAVEL` 的 `target` 都是
@@ -64,7 +64,7 @@
 > 此前 action 文件与 4 处 md 把它写成「偏移量」，照那个写会让船朝**反方向**走。
 | `BMOVE` / `BTRAVEL` | `[dx, dy, dz, dyaw]` | 机体系；`basic_motion` 内转世界系 |
 | `WVELOCITY` / `BVELOCITY` | `[vx, vy, vz, vyaw_rate]` | m/s 与**度/秒**；世界/机体由 `cmd_type` 决定 |
-| `WFORCE` / `BFORCE` | `[Fx, Fy, Fz, Mz]` | 与 `force_4dof` 同量纲（调好增益下的单位）；世界/机体由 `cmd_type` 决定 |
+| `WFORCE` / `BFORCE` | `[Fx, Fy, Fz, Mz]` | 四轴归一化到 [-1, 1]；世界/机体由 `cmd_type` 决定 |
 | `STAY` | 忽略 | 目标 = **当前位姿** |
 
 **世界系与机体系在哪转换**：**在 MCU 侧**，由 `control_key` 的 frame 位（`0x10`）表达，
@@ -141,16 +141,10 @@
 
 1. **必须先 `START`**：任何 SET/WMOVE/BMOVE/WTRAVEL/BTRAVEL 之前要发一次 `START`；未发则 goal 被
    reject（message 见上）。`START` 无视 `axes`/`target`/`timeout`。
-2. **重复 `START` 不是无操作**：每次都重写 odom 原点（先打 `odom origin already set, updating to
-   current map pose`），当前 map 位姿成为新的 (0,0,0,0)。
-3. **容差**：x/y/z 0.1 m，yaw 5°。
+2. **原点由 MCU 管理**。上锁时调用 `/zit6/cmd/setorigin`，收到同代且时间不早于回执的有效 `ZitOdom` 才完成 START。已解锁时拒绝重设。正常解锁需要新一轮心跳。
+3. **容差**：x/y 0.1 m，z 0.025 m，yaw 5°。
 4. **单位**：`target` 的位置用米、yaw 用**度**（NED，顺时针为正）。
-5. **odom 系 vs map 系**：`basic_motion` 只认 odom 系；`PoseInfo` 同时给 `origin_*` 与 `robot_*`，
-   两者相减即可回到 map 系（`odom 0° = 初始朝向`）。**四轴全部相对**：`start()` 的 `_origin`
-   取当前 map 位姿的 `x/y/z/rz`（rx/ry 恒 0），所以 odom z ≠ map z，`SET(x,y,3,0)` 是
-   「比 START 时再深 3 m」。2026-10-12 实测：START 在 map z=6.89 → `SET(z=1)` → map z=7.79。
-   ⚠️ 因此**重复 `START` 会移动深度基准**；2026-09-16 之前是"原点 z 写死 0 ⇒ odom z = 绝对深度"，
-   那次结论已被本次改动取代。
+5. **位置指令使用 odom 系**。将 odom 的 xy 按原点 yaw 旋转再加原点 xy 即为 map 坐标，深度和偏航分别加原点偏移。姿态角在 ROS 线上为弧度，动作接口用度。
 
 ## 3. 服务 `/zit6/get_params`（`zit6_interfaces/srv/GetParams`）
 

@@ -940,7 +940,7 @@ class ControlPanel(QWidget):
         """
         super().__init__()
         self._publish = publish_cb
-        self._force_magnitude = 100.0  # 默认力大小 (N/Nm)
+        self._force_magnitude = 10.0  # 满量程百分比
         self._active_button: Optional[str] = None
         self._setup_ui()
 
@@ -952,9 +952,9 @@ class ControlPanel(QWidget):
         mag_layout = QHBoxLayout()
         mag_layout.addWidget(QLabel("力大小:"))
         self._spin_force = QSpinBox()
-        self._spin_force.setRange(10, 500)
-        self._spin_force.setValue(100)
-        self._spin_force.setSuffix(" N")
+        self._spin_force.setRange(1, 50)
+        self._spin_force.setValue(10)
+        self._spin_force.setSuffix(" %")
         self._spin_force.valueChanged.connect(self._on_magnitude_changed)
         self._spin_force.setStyleSheet("""
             QSpinBox {
@@ -1009,7 +1009,7 @@ class ControlPanel(QWidget):
         """按钮按下：发送对应力。"""
         self._active_button = name
         coeffs = self._FORCE_MAP[name]
-        mag = self._force_magnitude
+        mag = self._force_magnitude / 100.0
         self._publish(
             coeffs[0] * mag,  # fx
             coeffs[1] * mag,  # fy

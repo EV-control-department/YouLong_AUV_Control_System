@@ -73,7 +73,7 @@
 
 | 话题 | 消息类型 | 方向 | 发布者 | 订阅者 | 模式 | 证据 | 说明 |
 |---|---|---|---|---|---|---|---|
-| `/zit6/state/pos` | `std_msgs/Float32MultiArray` | 订阅 | — | **`laser_map`**（`uv_mapping`） | 两者 | `workspace_auv/src/uv_mapping/uv_mapping/laser_map.py:create_subscription` | 建图的位姿源。**没有 header** ⇒ 按接收时刻打戳；实测 29.94 Hz、间隔最大 36 ms。**不要用 `/basic_motion/pose_info` 替代**（B20：21~25 Hz、最大 0.65 s 空洞），实测把平地自洽度从 0.34 cm 拉到 1.53 cm |
+| `/zit6/state/odom` | `zit6_interfaces/ZitOdom` | 订阅 | — | **`laser_map`**（`uv_mapping`） | 两者 | `workspace_auv/src/uv_mapping/uv_mapping/laser_map.py:create_subscription` | 按接收时刻关联激光条纹。原点代号改变时清空旧坐标系的地图和插值缓存。 |
 
 ## 2. SIL：相机链路（Stonefish → camera_relay → 栈）
 
@@ -101,13 +101,13 @@
 | 话题 | 消息类型 | 方向 | 发布者 | 订阅者 | 模式 | 证据 | 说明 |
 |---|---|---|---|---|---|---|---|
 | `/auv/thrusters_state` | `stonefish_ros2/ThrusterState` | 发布 | `stonefish_simulator` | — | SIL | `workspace_sim/src/stonefish_ros2/Data/xunyun_fixed.scn:ros_publisher` | 推进器实际状态（场景 `<ros_publisher thrusters=...>`；`ROS2ScenarioParser.cpp:442` 建 `create_publisher<stonefish_ros2::msg::ThrusterState>`）；**实测 99.8 Hz**（= 物理步长），**当前无订阅者**。2026-10-10 实测更正：此前本表写 `std_msgs/Float64MultiArray` |
-| `/zit6/cmd/setpoint` | `zit6_interfaces/ZitSetpoint` | 发布 | `basic_motion` | — | SIL | `workspace_auv/src/uv_control/uv_control/basic_motion.py:create_publisher` | 运动设定值；`type_mask` 1=忽略该轴 |
+| `/zit6/cmd/setpoint` | `zit6_interfaces/ZitSetpoint` | 发布 | `basic_motion` | — | SIL | `workspace_auv/src/uv_control/uv_control/basic_motion.py:create_publisher` | 运动设定值。`type_mask` 置 1 跳过该轴，偏航为 bit 5 |
 | `/zit6/cmd/setpoint` | `zit6_interfaces/ZitSetpoint` | 订阅 | — | `mcu_sim` | SIL | `workspace_sim/src/uv_sim/uv_sim/mcu_sim.py:create_subscription` | HIL 下由 MCU 经 micro-ROS 订阅 |
 | `/auv/thrusters_cmd` | `std_msgs/Float64MultiArray` | 发布 | `mcu_sim` | — | 两者 | `workspace_sim/src/uv_sim/uv_sim/mcu_sim.py:create_publisher` | 6 推进器归一化 [−1, 1]，直接驱动 Stonefish（SIL 由 PID 算；HIL 转发 MCU 的力） |
 | `/zit6/cmd/light` | `std_msgs/UInt8` | 发布 | `hw_manager` | — | 两者 | `workspace_auv/src/uv_hm/uv_hm/hw_manager.py:create_publisher` | `1`=红 **`2`=绿 `3`=黄**（2026-10-13 更正：此前写 `2`=黄 `3`=绿，与 `task_runner.LIGHT_GREEN=2` / `LIGHT_YELLOW=3` 及实机相反）。**灯语与状态机见 `interfaces/indicator_light.md`** |
 | `/zit6/cmd/light` | `std_msgs/UInt8` | 订阅 | — | `mcu_sim` | SIL | `workspace_sim/src/uv_sim/uv_sim/mcu_sim.py:create_subscription` | mcu_sim 记账；indicator_sim 同时订阅并驱动 Stonefish 三路灯服务 |
-| `/zit6/cmd/servo` | `std_msgs/Float32` | 发布 | `task_runner` | — | 两者 | `workspace_auv/src/uv_task/uv_task/task_runner.py:create_publisher` | 舵机/云台 |
-| `/zit6/cmd/servo` | `std_msgs/Float32` | 订阅 | — | `mcu_sim` | SIL | `workspace_sim/src/uv_sim/uv_sim/mcu_sim.py:create_subscription` | |
+| `/zit6/cmd/servo` | `zit6_interfaces/ZitServo` | 发布 | `task_runner` | — | 两者 | `workspace_auv/src/uv_task/uv_task/task_runner.py:create_publisher` | servo_id 为 1 或 2，angle 为弧度 |
+| `/zit6/cmd/servo` | `zit6_interfaces/ZitServo` | 订阅 | — | `mcu_sim` | SIL | `workspace_sim/src/uv_sim/uv_sim/mcu_sim.py:create_subscription` | |
 | `/zit6/cmd/pushrod` | `zit6_interfaces/ZitPushrod` | 发布 | `task_runner` | — | 两者 | `workspace_auv/src/uv_task/uv_task/task_runner.py:create_publisher` | 取样推杆 |
 | `/zit6/cmd/agxhbt` | `std_msgs/UInt32` | 发布 | `hw_manager` | — | ⏸HIL | `workspace_auv/src/uv_hm/uv_hm/hw_manager.py:create_publisher` | 心跳 + 布防（`1` 正常 / `3` 强制） |
 | `/zit6/cmd/agxhbt` | `std_msgs/UInt32` | 订阅 | — | `mcu_sim` | SIL | `workspace_sim/src/uv_sim/uv_sim/mcu_sim.py:create_subscription` | SIL 下只影响 `arm_mode`（始终布防） |
@@ -124,12 +124,18 @@
 
 | 话题 | 消息类型 | 方向 | 发布者 | 订阅者 | 模式 | 证据 | 说明 |
 |---|---|---|---|---|---|---|---|
+| `/zit6/state/odom` | `zit6_interfaces/ZitOdom` | 发布 | `mcu_sim` | — | SIL | `workspace_sim/src/uv_sim/uv_sim/mcu_sim.py:create_publisher` | 30 Hz，NED 位姿和 FRD 速度同帧，角度为弧度 |
+| `/zit6/state/odom` | `zit6_interfaces/ZitOdom` | 订阅 | — | `basic_motion` | 两者 | `workspace_auv/src/uv_control/uv_control/basic_motion.py:create_subscription` | 按 origin_generation 确认原点，控制目标直接使用 odom |
+| `/zit6/state/odom` | `zit6_interfaces/ZitOdom` | 订阅 | — | `agent_node` | 两者 | `workspace_auv/src/uv_agent/uv_agent/agent_node.py:create_subscription` | 机体速度 |
+| `/zit6/state/odom` | `zit6_interfaces/ZitOdom` | 订阅 | — | `hw_manager` | 两者 | `workspace_auv/src/uv_hm/uv_hm/hw_manager.py:create_subscription` | 正常解锁前核对原点 |
+| `/zit6/state/odom` | `zit6_interfaces/ZitOdom` | 订阅 | — | `nav_sim` | SIL | `workspace_sim/src/uv_sim/uv_sim/nav_sim.py:create_subscription` | 兼容位置输出 |
+| `/zit6/state/servo` | `zit6_interfaces/ZitServoState` | 发布 | `mcu_sim` | — | SIL | `workspace_sim/src/uv_sim/uv_sim/mcu_sim.py:create_publisher` | 5 Hz，最近接受的目标角，不代表实测位置 |
+| `/zit6/state/servo` | `zit6_interfaces/ZitServoState` | 订阅 | — | `task_runner` | 两者 | `workspace_auv/src/uv_task/uv_task/task_runner.py:create_subscription` | 两路目标角 |
+| `/basic_motion/origin_generation` | `std_msgs/UInt32` | 发布 | `basic_motion` | — | 两者 | `workspace_auv/src/uv_control/uv_control/basic_motion.py:create_publisher` | 10 Hz，0 表示尚未确认或样本过期 |
+| `/basic_motion/origin_generation` | `std_msgs/UInt32` | 订阅 | — | `hw_manager` | 两者 | `workspace_auv/src/uv_hm/uv_hm/hw_manager.py:create_subscription` | 正常解锁需与 MCU 一致 |
 | `/zit6/state/pos` | `std_msgs/Float32MultiArray` | 发布 | `nav_sim` | — | SIL | `workspace_sim/src/uv_sim/uv_sim/nav_sim.py:create_publisher` | `[x, y, z, roll_rad, pitch_rad, yaw_rad]`（HIL/实机：MCU ⏸） |
-| `/zit6/state/pos` | `std_msgs/Float32MultiArray` | 订阅 | — | `basic_motion` | 两者 | `workspace_auv/src/uv_control/uv_control/basic_motion.py:create_subscription` | 兼容 4/6 元素 |
 | `/zit6/state/vel` | `std_msgs/Float32MultiArray` | 发布 | `nav_sim` | — | SIL | `workspace_sim/src/uv_sim/uv_sim/nav_sim.py:create_publisher` | `[vx, vy, vz, vroll, vpitch, vyaw]`，**机体系**；线性部分 = **机体原点**处的速度（odometry twist，**不含** DVL 杆臂，见 §9 的保真差距） |
-| `/zit6/state/vel` | `std_msgs/Float32MultiArray` | 订阅 | — | `basic_motion` | 两者 | `workspace_auv/src/uv_control/uv_control/basic_motion.py:create_subscription` | |
-| `/zit6/state/vel` | `std_msgs/Float32MultiArray` | 订阅 | — | `agent`（`uv_agent`） | 两者 | `workspace_auv/src/uv_agent/uv_agent/agent_node.py:create_subscription` | 进 observation（决策上下文） |
-| `/zit6/state/thr` | `std_msgs/Float32MultiArray` | 发布 | `mcu_sim` | — | SIL | `workspace_sim/src/uv_sim/uv_sim/mcu_sim.py:create_publisher` | 6-DOF 力/力矩（Mx/My 恒 0） |
+| `/zit6/state/thr` | `std_msgs/Float32MultiArray` | 发布 | `mcu_sim` | — | SIL | `workspace_sim/src/uv_sim/uv_sim/mcu_sim.py:create_publisher` | 归一化 [-1,1]，Fx/Fy/Fz/Mx/My/Mz，Mx/My 恒 0 |
 | `/zit6/state/thr` | `std_msgs/Float32MultiArray` | 订阅 | — | `hw_manager` | ⏸HIL | `workspace_auv/src/uv_hm/uv_hm/hw_manager.py:create_subscription` | 推力饱和监控 |
 | `/zit6/state/thr` | `std_msgs/Float32MultiArray` | 订阅 | — | `mcu_sim` | ⏸HIL | `workspace_sim/src/uv_sim/uv_sim/mcu_sim.py:create_subscription` | HIL：转发 MCU 力 → `/auv/thrusters_cmd` |
 | `/zit6/state/status` | `zit6_interfaces/ZitStatus` | 发布 | `mcu_sim` | — | SIL | `workspace_sim/src/uv_sim/uv_sim/mcu_sim.py:create_publisher` | 布防/模式/电池/错误标志 |
@@ -221,6 +227,7 @@
 | 名称 | 类型 | 方向 | 服务端 | 客户端 | 模式 | 证据 | 说明 |
 |---|---|---|---|---|---|---|---|
 | `/basic_motion` | `uv_msgs/action/BasicMotion` | 动作 | `basic_motion` | `task_runner`、`skill_server`、`check_dvl_frame.py` | 两者 | `workspace_auv/src/uv_control/uv_control/basic_motion.py:ActionServer` | 唯一运动入口；START 必须先发。`skill_server` 是 MVP 起新增的第二个 ActionClient（2026-10-20） |
+| `/zit6/cmd/setorigin` | `zit6_interfaces/srv/SetOrigin` | 服务 | `mcu_sim` | `basic_motion` | SIL | `workspace_sim/src/uv_sim/uv_sim/mcu_sim.py:create_service` | START 在上锁时请求，要求有效样本不超过 200 ms，HIL 由 MCU 提供 |
 | `/zit6/get_params` | `zit6_interfaces/srv/GetParams` | 服务 | `mcu_sim` | — | SIL | `workspace_sim/src/uv_sim/uv_sim/mcu_sim.py:create_service` | 返回全部 PID 通道（HIL：MCU 提供 ⏸） |
 | `/zit6/update_params` | `zit6_interfaces/srv/UpdateParams` | 服务 | `mcu_sim` | — | SIL | `workspace_sim/src/uv_sim/uv_sim/mcu_sim.py:create_service` | **只改运行时，不写回 `sim_pid.yaml`** |
 | `/nav/navigate_to` | `uv_msgs/srv/RunTask` | 服务 | `navigator` | — | 两者 | `workspace_auv/src/uv_nav/uv_nav/navigator.py:create_service` | 请求执行导航任务 |

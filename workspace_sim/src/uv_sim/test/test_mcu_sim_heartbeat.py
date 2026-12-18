@@ -9,7 +9,7 @@
 
 * ``>0`` 且**收到过** ``/zit6/cmd/agxhbt`` 后开始计时，超时 → ``force_disarm()``
   （``armed=False``、``control_level=NONE``、两个环关闭、``force_4dof=0``）+ ERROR；
-* 从未收到过心跳 ⇒ 保持永远 armed（没有 hw_manager 的 SIL 启动不能被误 disarm）；
+* 从未收到过心跳 ⇒ 保持上锁；
 * disarm 后即使 setpoint 继续到达，输出也必须是 0（真机未 armed 时不驱动）。
 """
 
@@ -91,12 +91,25 @@ def test_a_heartbeat_can_rearm_after_force_disarm() -> None:
 # --------------------------------------------------------------------------- #
 # 节点层：超时判定
 # --------------------------------------------------------------------------- #
+def _remote_arm(node):
+    now = node._now_seconds
+    start = now()
+    try:
+        for i in range(10):
+            node._now_seconds = lambda: start + i * 0.125
+            node._agxhbt_cb(UInt32(data=3))
+            assert node._controller.armed == (i == 9)
+    finally:
+        node._now_seconds = now
+
+
 def test_watchdog_is_off_by_default(ros_context) -> None:
     """默认 heartbeat_timeout=0 ⇒ 与 MVP 前完全一致，永远不会 disarm。"""
     node = _node(ros_context, 'mcu_sim_watchdog_off')
     try:
         recorder = _Recorder()
         node.thruster_pub = recorder
+        _remote_arm(node)
         node._last_agxhbt_time = node._now_seconds() - 10.0
         node._check_heartbeat_timeout()
         assert node._controller.armed is True
@@ -104,14 +117,14 @@ def test_watchdog_is_off_by_default(ros_context) -> None:
         node.destroy_node()
 
 
-def test_no_heartbeat_ever_received_keeps_the_vehicle_armed(ros_context) -> None:
-    """纯 SIL（没有 hw_manager）从不发心跳 — 不能被误 disarm。"""
+def test_no_heartbeat_ever_received_keeps_the_vehicle_disarmed(ros_context) -> None:
+    """未收到心跳时不允许解锁。"""
     node = _node(ros_context, 'mcu_sim_never_hb', heartbeat_timeout=0.2)
     try:
         node.thruster_pub = _Recorder()
         assert node._last_agxhbt_time is None
         node._check_heartbeat_timeout()
-        assert node._controller.armed is True
+        assert node._controller.armed is False
     finally:
         node.destroy_node()
 
@@ -134,8 +147,8 @@ def test_stale_heartbeat_disarms_and_publishes_zero_thrust(ros_context) -> None:
             setpoint.y = 1.0
             setpoint.z = 1.0
             setpoint.yaw = 0.0
+            _remote_arm(node)
             node._setpoint_cb(setpoint)
-            node._agxhbt_cb(UInt32(data=3))       # 记录一次心跳
             node._last_agxhbt_time = node._now_seconds() - 5.0   # 然后让它过期
 
             node._check_heartbeat_timeout()
@@ -164,7 +177,7 @@ def test_disarmed_vehicle_does_not_drive_on_fresh_setpoints(ros_context) -> None
     try:
         recorder = _Recorder()
         node.thruster_pub = recorder
-        node._agxhbt_cb(UInt32(data=3))
+        _remote_arm(node)
         node._last_agxhbt_time = node._now_seconds() - 5.0
         node._check_heartbeat_timeout()
         assert node._controller.armed is False
@@ -191,14 +204,28 @@ def test_heartbeat_resume_rearms_and_restores_thrust(ros_context) -> None:
     try:
         recorder = _Recorder()
         node.thruster_pub = recorder
-        node._agxhbt_cb(UInt32(data=3))
+        _remote_arm(node)
         node._last_agxhbt_time = node._now_seconds() - 5.0
         node._check_heartbeat_timeout()
         assert node._controller.armed is False
 
-        node._agxhbt_cb(UInt32(data=3))       # 心跳恢复
+        _remote_arm(node)       # 心跳恢复
         assert node._controller.armed is True
         node._publish_thrust_from_4dof(1.0, 0.0, 0.0, 0.0)
         assert any(abs(value) > 1e-9 for value in recorder.messages[-1].data)
+    finally:
+        node.destroy_node()
+
+
+def test_normalized_force_roundtrip_and_yaw_mask(ros_context):
+    node = _node(ros_context, 'mcu_wire_force')
+    try:
+        _remote_arm(node)
+        node._setpoint_cb(ZitSetpoint(control_key=0x12, x=.15, yaw=-.2))
+        assert node._wire_forces() == pytest.approx([.15, 0, 0, 0, 0, -.2])
+        node._setpoint_cb(ZitSetpoint(control_key=0x12, type_mask=0x20, yaw=.8))
+        assert node._wire_forces()[5] == pytest.approx(-.2)
+        node._setpoint_cb(ZitSetpoint(control_key=0x12, type_mask=8, yaw=.3))
+        assert node._wire_forces()[5] == pytest.approx(.3)
     finally:
         node.destroy_node()

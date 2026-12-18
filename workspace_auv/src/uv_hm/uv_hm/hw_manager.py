@@ -23,7 +23,7 @@ from std_msgs.msg import Float32MultiArray, UInt32, UInt8, String
 from uv_msgs.msg import TaskStatus
 from uv_hm.indicator import Indicator
 
-from zit6_interfaces.msg import ZitStatus
+from zit6_interfaces.msg import ZitStatus, ZitOdom
 
 
 # ── INS state → human-readable name ─────────────────────────────
@@ -94,6 +94,11 @@ class HwManagerNode(Node):
         self._last_thr_forces = [0.0] * 6
         self._startup_phase = self.PHASE_INIT
         self._prev_armed = False
+        self._confirmed_origin = self._mcu_origin = 0
+        self._confirmed_at = 0.0
+        self.create_subscription(UInt32, '/basic_motion/origin_generation',
+                                 self._confirmed_cb, 10)
+        self.create_subscription(ZitOdom, '/zit6/state/odom', self._odom_cb, 10)
 
         # ── Motion-death watchdog state (basic_motion heartbeat) ──
         self._last_motion_hb_time = None      # rclpy Time; None = never received
@@ -193,12 +198,23 @@ class HwManagerNode(Node):
 
     # ── Heartbeat ────────────────────────────────────────────────
 
+    def _confirmed_cb(self, msg):
+        self._confirmed_origin = msg.data
+        self._confirmed_at = time.monotonic()
+
+    def _odom_cb(self, msg):
+        self._mcu_origin = msg.origin_generation if msg.nav_valid and msg.origin_initialized else 0
+
     def _heartbeat_cb(self):
         """8 Hz: send heartbeat to MCU, unless basic_motion's is stale."""
         if not self._motion_heartbeat_allows_publish(self.get_clock().now()):
             return
         msg = UInt32()
         arm_mode = self.get_parameter('arm_mode').value
+        # Normal ARM is permitted only on the generation confirmed by START.
+        if arm_mode == 1 and (not self._mcu_origin or self._mcu_origin != self._confirmed_origin
+                              or time.monotonic() - self._confirmed_at > 1.0):
+            return
         msg.data = arm_mode
         self._heartbeat_pub.publish(msg)
 
@@ -372,8 +388,8 @@ class HwManagerNode(Node):
 
         # Forces: only show non-zero
         force_parts = []
-        labels = ['Fx', 'Fy', 'Fz', 'Mz']
-        for i, f in enumerate(thr_forces[:4]):
+        labels = ['Fx', 'Fy', 'Fz', 'Mx', 'My', 'Mz']
+        for i, f in enumerate(thr_forces[:6]):
             if abs(f) > 0.01:
                 force_parts.append(f'{labels[i]}={f:+.1f}')
         forces = ' '.join(force_parts) if force_parts else 'idle'

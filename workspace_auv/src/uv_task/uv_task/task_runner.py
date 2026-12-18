@@ -24,14 +24,14 @@ from ament_index_python.packages import get_package_share_directory
 from rclpy.action import ActionClient, ActionServer, CancelResponse, GoalResponse
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
-from std_msgs.msg import Float32, UInt8
+from std_msgs.msg import UInt8
 from sensor_msgs.msg import Image
 from rclpy.qos import qos_profile_sensor_data
 from uv_task.alignment import align_down
 from uv_task.stereo_alignment import triangulate,single_eye_target
 from std_srvs.srv import Trigger
 
-from zit6_interfaces.msg import ZitPushrod, ZitStatus
+from zit6_interfaces.msg import ZitPushrod, ZitStatus, ZitServo, ZitServoState
 
 from uv_msgs.action import BasicMotion, ExecuteSkill
 from uv_msgs.msg import DetectionArray, ObjectPositionArray, PoseInfo, TaskStatus
@@ -169,7 +169,7 @@ class TaskRunnerNode(Node):
     }
 
     # ── 舵机角度 (/zit6/cmd/servo, rad) ────────────────────────────
-    ANGLE_DROP_BEACON = 90       #   投信标
+    ANGLE_DROP_BEACON = math.pi / 2       #   投信标
     ANGLE_SAMPLE_WATER = 0.0               # 采水样
     ANGLE_RELEASE_SAMPLER = 0   #   释放取水器
     ANGLE_INIT = 0.0
@@ -318,7 +318,10 @@ class TaskRunnerNode(Node):
         # Publishers
         self.pub_status = self.create_publisher(TaskStatus, '/task/status', 10)
         self.pub_light = self.create_publisher(UInt8, '/indicator/task_light', 10)
-        self.pub_servo = self.create_publisher(Float32, '/zit6/cmd/servo', 10)
+        self.pub_servo = self.create_publisher(ZitServo, '/zit6/cmd/servo', 10)
+        self.servo_targets = None
+        self.create_subscription(ZitServoState, '/zit6/state/servo',
+                                 lambda msg: setattr(self, 'servo_targets', msg), 10)
         self.pub_pushrod = self.create_publisher(ZitPushrod, '/zit6/cmd/pushrod', 10)
 
         # Services
@@ -417,7 +420,7 @@ class TaskRunnerNode(Node):
         所以可以直接覆盖。
 
         新鲜度按 ROS 时刻比较（``stamp`` 是 basic_motion 收到
-        ``/zit6/state/pos`` 的时刻，30 Hz）：与节点时钟差 > ``max_age`` 时
+        ``/zit6/state/odom`` 的时刻，30 Hz）：与节点时钟差 > ``max_age`` 时
         返回 False，调用方必须据此返回 ``not_ready`` 而不是拿过期位姿当
         当前位置 —— 后者会让下一个相对/单轴任务的起点错到几米外。
         """
@@ -537,8 +540,10 @@ class TaskRunnerNode(Node):
         self.pub_light.publish(UInt8(data=int(color)))
         self.get_logger().info(f'💡 {log}')
 
-    def set_servo(self, angle_rad: float, label: str):
-        msg = Float32(data=float(angle_rad))
+    def set_servo(self, angle_rad: float, label: str, servo_id: int = 1):
+        if servo_id not in (1, 2) or not math.isfinite(angle_rad):
+            raise ValueError('servo_id must be 1 or 2 and angle_rad must be finite')
+        msg = ZitServo(servo_id=servo_id, angle=float(angle_rad))
         self.pub_servo.publish(msg)
         self.get_logger().info(
             f'⚙️  SERVO: {label} (angle={angle_rad:.2f} rad)')
@@ -1453,7 +1458,7 @@ class TaskRunnerNode(Node):
     def _task_bforce(self, p: dict) -> bool:
         """机体系推力保持。params: fx, fy, fz, mz, duration, axes?
 
-        力/力矩是"调好增益下的单位"，量纲见 docs/interfaces/service_action_contract.md。
+        力/力矩均归一化为 [-1, 1]，量纲见 docs/interfaces/service_action_contract.md。
         """
         return self._continuous_goal(
             BasicMotion.Goal.BFORCE,
@@ -1554,14 +1559,14 @@ class TaskRunnerNode(Node):
 
     def _task_drop_beacon(self, p: dict) -> bool:
         angle = float(p.get('angle_rad', self.ANGLE_DROP_BEACON))
-        self.set_servo(angle, 'drop beacon')
-        self.get_logger().info('🔫 BEACON DROPPED!')
+        self.set_servo(angle, 'drop beacon', p.get('servo_id', 1))
+        self.get_logger().info('🔫 Beacon servo command sent')
         return True
 
     def _task_take_water_sample(self, p: dict) -> bool:
         angle = float(p.get('angle_rad', self.ANGLE_SAMPLE_WATER))
-        self.set_servo(angle, 'take water sample')
-        self.get_logger().info('💧 WATER SAMPLE TAKEN!')
+        self.set_servo(angle, 'take water sample', p.get('servo_id', 2))
+        self.get_logger().info('💧 Sampler servo command sent')
         return True
 
     def _task_get_sample(self, p: dict) -> bool:

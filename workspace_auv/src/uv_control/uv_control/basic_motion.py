@@ -7,17 +7,17 @@ basic_motion.py — 运动控制节点（合并 ZIT6 底层 + 高级运动 API�
   Layer 4: 步进坐标系 (运动方向 along/lateral 分解 + 动态步长)
   Layer 3: 机器人坐标系 (body frame — set_body / set_step)
   Layer 2: 世界坐标系 (odom — start / set_world / get_state)
-  Layer 1: ZIT6 底层 (map 坐标系 — _send_setpoint)
+  Layer 1: ZIT6 底层 (odom 坐标系 — _send_setpoint)
 
 坐标系说明：
-  map 系 — MCU/仿真器上报的原始位置，原点未知
+  map 系 — SetOrigin 回执中的原始导航坐标系
   odom 系 — 以 AUV 启动位置为原点的世界坐标系（start() 时初始化）
   body 系 — 以 AUV 当前位置为原点的机体坐标系
 
 指令路径（保证 single source of truth）：
-  高级 API → set_world → set_map → _send_setpoint → /zit6/cmd/setpoint
+  高级 API → set_world → _send_setpoint → /zit6/cmd/setpoint
   set_body/set_step → Coordinate 变换 → set_world → …
-  set_map 是唯一的协议出口，迁移协议只需改此函数
+  MCU 统一管理原点，位置指令直接使用 odom 坐标
 
 ================================================================================
 系统架构
@@ -76,10 +76,11 @@ from rclpy.action import ActionServer, GoalResponse, CancelResponse
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
-from std_msgs.msg import Float32MultiArray, UInt32
+from std_msgs.msg import UInt32
 from std_srvs.srv import Trigger
 
-from zit6_interfaces.msg import ZitSetpoint, ZitStatus
+from zit6_interfaces.msg import ZitSetpoint, ZitStatus, ZitOdom
+from zit6_interfaces.srv import SetOrigin
 from uv_msgs.action import BasicMotion
 from uv_msgs.msg import PoseInfo
 from uv_control.coordinate import Coordinate, wrap_deg, wrap_rad
@@ -111,7 +112,7 @@ DEFAULT_DURATION = 10.0
 AX_X = 0x01
 AX_Y = 0x02
 AX_Z = 0x04
-AX_RZ = 0x08
+AX_RZ = 0x20
 AX_XY = AX_X | AX_Y
 AX_XYZ = AX_X | AX_Y | AX_Z
 AX_ALL = AX_X | AX_Y | AX_Z | AX_RZ
@@ -235,14 +236,17 @@ class BasicMotionNode(Node):
         self.status = ZitStatus()
         self.pose = Coordinate()        # 当前位置 (odom 系)
         self._target = Coordinate()     # 当前目标 (odom 系)
-        self._map_pose = Coordinate()   # 原始 map 系位置（ZIT6 上报，未经 odom 转换）
+        self._origin_generation = 0
+        self._initialized = False
+        self._sample = None
+        self._sample_at = 0.0
+        self._status_at = 0.0
         self._origin = None             # odom 原点 (map 系 Coordinate)，start() 时设置
-        self._origin_warned = False     # 防止 _pos_cb 重复打印警告
         self._state_lock = threading.Lock()
         self.vel_body = {'x': 0.0, 'y': 0.0, 'z': 0.0,
                          'rx': 0.0, 'ry': 0.0, 'rz': 0.0}   # 机体速度 (m/s, 角速度 rad/s)
-        self._pose_stamp = self.get_clock().now().to_msg()            # 位姿测量时间（_pos_cb 接收时刻）
-        #: 是否已收到过至少一帧有效 /zit6/state/pos。GPU/SIL 启动时 MCU/nav_sim
+        self._pose_stamp = self.get_clock().now().to_msg()            # 位姿测量时间（_odom_cb 接收时刻）
+        #: 是否已收到过至少一帧有效 /zit6/state/odom。GPU/SIL 启动时 MCU/nav_sim
         #: 可能比 basic_motion 晚就绪；若在首帧之前 START，会把原点钉在默认
         #: (0,0,0)，之后所有 odom 坐标都变成 map 坐标（GPU 实测踩过）。
         self._pose_received = False
@@ -264,12 +268,14 @@ class BasicMotionNode(Node):
         # ─────────────────────────────────────────────────────────
         self.pub_setpoint = self.create_publisher(
             ZitSetpoint, '/zit6/cmd/setpoint', 10)
-        self.create_subscription(
-            ZitStatus, '/zit6/state/status', self._status_cb, 10)
-        self.create_subscription(
-            Float32MultiArray, '/zit6/state/pos', self._pos_cb, 10)
-        self.create_subscription(
-            Float32MultiArray, '/zit6/state/vel', self._vel_cb, 10)
+        self._nav_group = MutuallyExclusiveCallbackGroup()
+        self.create_subscription(ZitStatus, '/zit6/state/status', self._status_cb,
+                                 10, callback_group=self._nav_group)
+        self.create_subscription(ZitOdom, '/zit6/state/odom', self._odom_cb,
+                                 10, callback_group=self._nav_group)
+        self._origin_client = self.create_client(
+            SetOrigin, '/zit6/cmd/setorigin', callback_group=self._nav_group)
+        self._origin_pub = self.create_publisher(UInt32, '/basic_motion/origin_generation', 10)
 
         # ── Action Server ────────────────────────────────────────
         self._action_server = ActionServer(
@@ -311,19 +317,7 @@ class BasicMotionNode(Node):
         # ── PoseInfo Publisher ─────────────────────────────────
         self.pub_pose = self.create_publisher(PoseInfo, '/basic_motion/pose_info', 10)
         # 这个定时器用自己的回调组（B20 调查的一部分）。默认回调组是互斥的，
-        # 30 Hz 的 `_publish_pose_info` 与同样 30 Hz 的 `/zit6/state/pos` 订阅
-        # (`_pos_cb`) 原本在同一组里串行；把周期性发布从高频订阅回调里分出来是
-        # 常规结构，代价为零。
-        #
-        # ⚠️ **但它并没有把频率修回来**：2026-10-10 实测（完整 SIL console 栈，
-        # 独立 depth-1 订阅者、10 s 窗口）pose_info **13.6 Hz**（改动前 15.6 Hz，
-        # 同窗口 `/zit6/state/pos` 26.8 / 29.8 Hz ⇒ 差异在系统噪声内）。
-        # 机器有 28 核、load ~1.7，`MultiThreadedExecutor` 也确实开了多线程，
-        # 所以原因不是"回调组互斥"也不是 CPU 饥饿，而是**该进程内回调的延迟/GIL**：
-        # 这里同时有 `_vel_cb`(60 Hz) + `_pos_cb`(30 Hz) + 本定时器(30 Hz)，
-        # 而 rclpy 的定时器**不补拍**，错过就丢。
-        # 下一步（未做）应在 `_pose_cb` 里直接发（去掉第二个 30 Hz 源），
-        # 或先给定时器加计数日志，确认"定时器没触发"还是"消息没送达"。
+        # PoseInfo 定时发布与 MCU 快照接收使用独立回调组。
         self._pose_pub_group = MutuallyExclusiveCallbackGroup()
         self.create_timer(1.0 / 30.0, self._publish_pose_info,
                           callback_group=self._pose_pub_group)
@@ -347,7 +341,7 @@ class BasicMotionNode(Node):
         self.get_logger().info('BasicMotion node started')
 
     # ═════════════════════════════════════════════════════════════════════════
-    # Layer 1: ZIT6 底层 (map 坐标系)
+    # Layer 1: ZIT6 底层 (odom 坐标系)
     # ═════════════════════════════════════════════════════════════════════════
 
     def _encode_setpoint(self, control_key: int, type_mask: int,
@@ -367,7 +361,7 @@ class BasicMotionNode(Node):
 
     def _send_setpoint(self, control_key: int, type_mask: int,
                        x: float, y: float, z: float, yaw_rad: float):
-        """位置 setpoint 出口。坐标是 map 系，yaw 是弧度。
+        """位置 setpoint 出口。坐标是 odom 系，yaw 是弧度。
 
         只有这条出口会更新 ``self._target`` —— 它是"位置目标"，被 ``PoseInfo``
         与 ``_wait_reached`` 使用。速度/推力命令没有位置目标，走别的出口，
@@ -375,11 +369,7 @@ class BasicMotionNode(Node):
         """
         msg = self._encode_setpoint(control_key, type_mask, x, y, z, yaw_rad)
         self.pub_setpoint.publish(msg)
-        self._target = self._map_to_odom(Coordinate(x=x, y=y, z=z, rz=math.degrees(yaw_rad)))
-        odom_t = self._target
-        self.get_logger().info(
-            f'发往ZIT6: map=({x:.2f}, {y:.2f}, {z:.2f}, {math.degrees(yaw_rad):.1f}°), '
-            f'对应odom=({odom_t.x:.2f}, {odom_t.y:.2f}, {odom_t.z:.2f}, {odom_t.rz:.1f}°)')
+        self._target = Coordinate(x=x, y=y, z=z, rz=math.degrees(yaw_rad))
 
     def _send_velocity(self, world: bool, vx: float, vy: float, vz: float,
                        vyaw_rate_deg: float):
@@ -398,7 +388,7 @@ class BasicMotionNode(Node):
             f'vyaw={vyaw_rate_deg:.1f}°/s')
 
     def _send_force(self, world: bool, fx: float, fy: float, fz: float, mz: float):
-        """推力出口。``mz`` 与 ``force_4dof[3]`` 同量纲，不做单位换算。"""
+        """推力出口。四轴均为 [-1, 1] 的归一化值。"""
         control_key = CK_FORCE_WORLD if world else CK_FORCE_BODY
         msg = self._encode_setpoint(control_key, 0, fx, fy, fz, mz)
         self.pub_setpoint.publish(msg)
@@ -465,6 +455,8 @@ class BasicMotionNode(Node):
         msg = UInt32()
         msg.data = int(self._heartbeat_seq)
         self.pub_heartbeat.publish(msg)
+        generation = self._origin_generation if self._fresh_pose() else 0
+        self._origin_pub.publish(UInt32(data=generation))
 
     def _bump_generation(self, reason: str) -> int:
         """代号 +1：让正在执行的命令在下一次轮询让位（抢占/收船的统一手段）。"""
@@ -519,6 +511,10 @@ class BasicMotionNode(Node):
             if acquired:
                 self._exec_lock.release()
         with self._state_lock:
+            if self._origin is None:
+                response.success = False
+                response.message = "MCU origin not confirmed"
+                return response
             p = Coordinate(x=self.pose.x, y=self.pose.y, z=self.pose.z,
                            rz=self.pose.rz)
         response.success = True
@@ -567,97 +563,75 @@ class BasicMotionNode(Node):
     def _status_cb(self, msg: ZitStatus):
         with self._state_lock:
             self.status = msg
+            self._status_at = time.monotonic()
 
-    def _vel_cb(self, msg: Float32MultiArray):
-        """ZIT6 速度回调。机体速度 6-DOF [vx, vy, vz, vroll_rad, vpitch_rad, vyaw_rad_s]。"""
+    def _fresh_pose(self):
+        return self._pose_received and time.monotonic() - self._sample_at < 0.5
+
+    def _odom_cb(self, msg: ZitOdom):
         with self._state_lock:
-            if len(msg.data) >= 6:
-                self.vel_body = {
-                    'x': msg.data[0], 'y': msg.data[1], 'z': msg.data[2],
-                    'rx': msg.data[3], 'ry': msg.data[4], 'rz': msg.data[5],
-                }
-            elif len(msg.data) >= 4:
-                self.vel_body = {
-                    'x': msg.data[0], 'y': msg.data[1],
-                    'z': msg.data[2], 'rz': msg.data[3],
-                }
-
-    def _pos_cb(self, msg: Float32MultiArray):
-        """ZIT6 位置回调。原始数据是 map 系，内部转 odom 系后存为 self.pose。
-
-        支持 6 元素 [x, y, z, roll_rad, pitch_rad, yaw_rad] 和
-        旧 4 元素 [x, y, z, yaw_rad] 两种格式。
-        """
-        with self._state_lock:
-            if len(msg.data) < 4:
+            if self._origin_generation and (
+                    not msg.origin_initialized or msg.origin_generation != self._origin_generation):
+                # Invalidate active commands before accepting a different frame.
+                with self._goal_lock:
+                    self._goal_generation += 1
+                self._origin = None
+                self._origin_generation = 0
+                self._target = Coordinate()
+            if not msg.nav_valid or not all(map(math.isfinite, (*msg.pose_odom, *msg.twist_body))):
+                self._pose_received = False
                 return
-            self._pose_stamp = self.get_clock().now().to_msg()  # 记录接收时刻作为测量时间
-            if len(msg.data) >= 6:
-                map_pos = Coordinate(
-                    x=msg.data[0], y=msg.data[1], z=msg.data[2],
-                    rx=math.degrees(msg.data[3]),   # roll rad
-                    ry=math.degrees(msg.data[4]),   # pitch rad
-                    rz=math.degrees(msg.data[5]),   # yaw rad
-                )
-            else:
-                map_pos = Coordinate(
-                    x=msg.data[0], y=msg.data[1], z=msg.data[2],
-                    rz=math.degrees(msg.data[3]),   # 弧度→度
-                )
-            self._map_pose = map_pos   # 始终保存原始 map 坐标，供 start() 使用
+            sample = (msg.origin_generation, msg.nav_timestamp_ms)
+            if sample == self._sample:
+                return  # Repeated MCU publications do not refresh a frozen sensor.
+            self._sample = sample
+            self._sample_at = time.monotonic()
+            self._pose_stamp = self.get_clock().now().to_msg()
             self._pose_received = True
-            if self._origin is not None:
-                self.pose = self._map_to_odom(map_pos)
-            else:
-                if not self._origin_warned:
-                    self._origin_warned = True
-                    self.get_logger().warning('里程计原点未设置，使用 map 坐标作为 odom 坐标')
-                self.pose = map_pos
-
+            p = msg.pose_odom
+            self.pose = Coordinate(x=p[0], y=p[1], z=p[2], rx=math.degrees(p[3]),
+                                   ry=math.degrees(p[4]), rz=math.degrees(p[5]))
+            self.vel_body = dict(zip(('x','y','z','rx','ry','rz'), msg.twist_body))
+            self._initialized = msg.origin_initialized
 
     def set_map(self, x: float, y: float, z: float, yaw_deg: float):
-        """直接发送 map 系绝对位置。yaw 单位为度。
-
-        所有 ZIT6 协议细节集中于此（CK_POS, type_mask=0）。
-        迁移到其他协议时只需修改此函数。
-        """
-        self._send_setpoint(CK_POS, 0, x, y, z, math.radians(yaw_deg))
-
-
-    # ═════════════════════════════════════════════════════════════════════════
-    # Layer 2: 世界坐标系 (odom)
-    # ═════════════════════════════════════════════════════════════════════════
+        """Convert an explicitly map-referenced target to MCU odom exactly once."""
+        p = self._map_to_odom(Coordinate(x=x, y=y, z=z, rz=yaw_deg))
+        self.set_world(p.x, p.y, p.z, p.rz)
 
     def start(self):
-        """初始化 odom 原点。AUV 开始作业前第一个调用。
-
-        记录当前 map 位置为 odom 原点，之后所有坐标都是相对于此原点。
-        odom 0° = AUV 初始朝向（yaw 也做偏移）。
-        例：AUV 朝东 (map 90°) start → odom 0° = 东，set_world(x=5) 向东走 5m。
-        """
-        with self._state_lock:
-            if self._origin is not None:
-                self.get_logger().info(
-                    'odom origin already set, updating to current map pose')
-            self._origin = Coordinate(
-                x=self._map_pose.x, y=self._map_pose.y,
-                z=self._map_pose.z, rz=self._map_pose.rz)
-            self.get_logger().info(
-                f'DEBUG map pose: x={self._map_pose.x:.4f}, '
-                f'y={self._map_pose.y:.4f}, z={self._map_pose.z:.4f}, '
-                f'rz={self._map_pose.rz:.4f}')
-            self.pose.x = 0.0
-            self.pose.y = 0.0
-            self.pose.z = 0.0
-            self.pose.rz = 0.0
-            # The old target belongs to the previous odom frame. Rebase it to
-            # the measured current pose so later partial-axis actions cannot
-            # reuse coordinates from a different origin.
-            self._target = Coordinate(x=0.0, y=0.0, z=0.0, rz=0.0)
-        self.get_logger().info(
-            f'odom origin set: map({self._origin.x:.2f}, '
-            f'{self._origin.y:.2f}, {self._origin.z:.2f}), '
-            f'yaw={self._origin.rz:.1f}°')
+        """Commit the MCU origin and wait for the matching navigation snapshot."""
+        if not self._fresh_pose():
+            return False
+        if self.status.is_armed or not self._origin_client.wait_for_service(timeout_sec=1.0):
+            return False
+        done = threading.Event()
+        future = self._origin_client.call_async(SetOrigin.Request())
+        future.add_done_callback(lambda _: done.set())
+        if not done.wait(2.0):
+            future.cancel()
+            return False
+        if future.exception() is not None:
+            return False
+        reply = future.result()
+        if not reply.success or not reply.origin_generation or not all(map(math.isfinite, reply.origin_nav)):
+            self.get_logger().error(f'setorigin rejected: {reply.message}')
+            return False
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not self._is_interrupted():
+            with self._state_lock:
+                if (self._fresh_pose() and self._initialized
+                        and self._sample[0] == reply.origin_generation
+                        and (self._sample[1] - reply.nav_timestamp_ms) % 2**32 < 2**31):
+                    p = reply.origin_nav
+                    self._origin = Coordinate(x=p[0], y=p[1], z=p[2], rz=math.degrees(p[5]))
+                    self._origin_generation = reply.origin_generation
+                    self._target = Coordinate()
+                    self._velocity_target = dict.fromkeys(('x', 'y', 'z', 'rz'), 0.0)
+                    self._force_target = self._velocity_target.copy()
+                    return True
+            time.sleep(0.01)
+        return False
 
     def _odom_to_map(self, pos: Coordinate) -> Coordinate:
         """odom 坐标 → map 坐标（x/y/z/rz 全做偏移）。
@@ -699,9 +673,7 @@ class BasicMotionNode(Node):
 
     def set_world(self, x: float, y: float, z: float, yaw_deg: float):
         """设置 odom 系绝对位置。yaw 单位为度。"""
-        odom = Coordinate(x=x, y=y, z=z, rz=yaw_deg)
-        m = self._odom_to_map(odom)
-        self.set_map(m.x, m.y, m.z, m.rz)
+        self._send_setpoint(CK_POS, 0, x, y, z, math.radians(yaw_deg))
 
     def get_state(self):
         """获取 AUV 当前状态（odom 系，线程安全）。
@@ -780,6 +752,8 @@ class BasicMotionNode(Node):
         single-writer nicety.
         """
         with self._state_lock:
+            if self._origin is None:
+                return
             p = Coordinate(x=self.pose.x, y=self.pose.y, z=self.pose.z,
                            rz=self.pose.rz)
         self.get_logger().info(
@@ -1360,7 +1334,7 @@ class BasicMotionNode(Node):
         if req.cmd_type == BasicMotion.Goal.START:
             if not self._pose_received:
                 self.get_logger().error(
-                    'Action START rejected: no /zit6/state/pos received yet; '
+                    'Action START rejected: no /zit6/state/odom received yet; '
                     'refusing to set the odom origin from an unknown pose')
                 goal_handle.abort()
                 return self._make_result(
@@ -1368,14 +1342,17 @@ class BasicMotionNode(Node):
                     "not_ready: no pose received yet, cannot set odom origin",
                     start_time)
             self.get_logger().info('Action START: initializing odom origin')
-            self.start()
+            if not self.start():
+                goal_handle.abort()
+                return self._make_result(BasicMotion.Result.NOT_READY, False,
+                                         "MCU origin not confirmed", start_time)
             goal_handle.succeed()
             self.get_logger().info('Action START: done')
             return self._make_result(
                 BasicMotion.Result.OK, True, "odom origin set", start_time)
 
         # ── 参数校验 ──────────────────────────────────────────
-        if len(req.target) < 4:
+        if len(req.target) != 4:
             self.get_logger().error(
                 f'Action rejected: target needs 4 values [x,y,z,yaw], '
                 f'got {len(req.target)}')
@@ -1393,6 +1370,21 @@ class BasicMotionNode(Node):
                 BasicMotion.Result.NOT_READY, False,
                 "odom origin not set, call start() first", start_time)
 
+        # Normal ARM needs ten new heartbeats after SetOrigin.
+        deadline = time.monotonic() + 3.0
+        while not self.status.is_armed and time.monotonic() < deadline and not self._is_interrupted():
+            time.sleep(0.02)
+        if (self._is_interrupted() or not self._fresh_pose() or not self._origin_generation or not self.status.is_armed
+                or time.monotonic() - self._status_at > 1.0):
+            goal_handle.abort()
+            return self._make_result(BasicMotion.Result.NOT_READY, False,
+                                     "waiting for valid odom and ARM", start_time)
+        if (not all(map(math.isfinite, req.target)) or
+                (req.cmd_type in (BasicMotion.Goal.BFORCE, BasicMotion.Goal.WFORCE)
+                 and any(abs(v) > 1.0 for v in req.target))):
+            goal_handle.abort()
+            return self._make_result(BasicMotion.Result.INVALID, False,
+                                     "invalid target or force outside [-1, 1]", start_time)
         x, y, z, yaw = req.target
         if req.update_only and req.cmd_type != BasicMotion.Goal.SET:
             goal_handle.abort()
@@ -1531,6 +1523,10 @@ class BasicMotionNode(Node):
                 BasicMotion.Result.INVALID, False,
                 f"unknown cmd_type: {req.cmd_type}", start_time)
 
+        if not self._origin_generation:
+            goal_handle.abort()
+            return self._make_result(BasicMotion.Result.NOT_READY, False,
+                                     "MCU origin changed during motion", start_time)
         if success:
             if hold_on_success:
                 # 速度/推力**正常到期**也要收尾：MCU 不会自己忘掉最后一条速度目标，
@@ -1642,16 +1638,16 @@ class BasicMotionNode(Node):
     def _publish_pose_info(self):
         """Publish origin, robot pose, and target pose at 30Hz.
 
-        Before the first ``/zit6/state/pos`` arrives the internal pose is a
+        Before the first ``/zit6/state/odom`` arrives the internal pose is a
         default zero coordinate: publishing it would make upstream nodes treat
         it as a valid measurement (the agent then calls START and pins the odom
         origin to (0,0,0)).  Stay silent until a real pose exists.
         """
-        if not getattr(self, '_pose_received', False):
+        if not self._fresh_pose():
             return
         msg = PoseInfo()
-        msg.stamp = self._pose_stamp
         with self._state_lock:
+            msg.stamp = self._pose_stamp
             if self._origin is not None:
                 msg.origin_x = float(self._origin.x)
                 msg.origin_y = float(self._origin.y)

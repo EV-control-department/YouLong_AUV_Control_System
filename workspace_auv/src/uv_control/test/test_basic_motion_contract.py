@@ -31,7 +31,9 @@ from pathlib import Path
 import pytest
 import rclpy
 
-from std_msgs.msg import Float32MultiArray
+from zit6_interfaces.msg import ZitOdom, ZitStatus
+from zit6_interfaces.srv import SetOrigin
+from concurrent.futures import Future
 
 from uv_msgs.action import BasicMotion
 
@@ -202,7 +204,35 @@ def _node():
 
     node = BasicMotionNode()
     node.pub_setpoint = _Recorder()
+    node._origin_client = _OriginClient(node)
     return node
+
+
+class _OriginClient:
+    """Loopback service double. Test the real START handshake without DDS."""
+    def __init__(self, node):
+        self.node = node
+
+    def wait_for_service(self, timeout_sec):
+        return True
+
+    def call_async(self, request):
+        n = self.node
+        generation = n._sample[0] + 1
+        p = n.pose
+        reply = SetOrigin.Response(success=True, origin_generation=generation,
+            origin_nav=[float(p.x), float(p.y), float(p.z), 0., 0., math.radians(p.rz)])
+        n._odom_cb(ZitOdom(nav_valid=True, origin_initialized=True, origin_generation=generation))
+        future = Future()
+        future.set_result(reply)
+        return future
+
+
+def _start(node):
+    p = node.pose
+    _fake_pos_cb(node, float(p.x), float(p.y), float(p.z), p.rz)
+    assert node.start()
+    node._status_cb(ZitStatus(is_armed=True))
 
 
 def test_new_goal_bumps_the_generation(ros_context) -> None:
@@ -262,7 +292,7 @@ def test_execute_holds_the_exec_lock_for_the_whole_command(ros_context) -> None:
         assert node._exec_lock.acquire(blocking=False) is True, "lock must be free at rest"
         node._exec_lock.release()
 
-        node.start()
+        _start(node)
         handle = _FakeGoalHandle(_set_goal((10.0, 0.0, 0.0, 0.0), timeout=5.0))
         worker = threading.Thread(
             target=lambda: node._action_execute_cb(handle), daemon=True)
@@ -296,7 +326,7 @@ def test_interrupted_command_settles_on_a_position_hold(ros_context) -> None:
 
     node = _node()
     try:
-        node.start()
+        _start(node)
         # 位姿钉死不动 => SET 永远到不了，命令会一直等到被打断
         node.pose = Coordinate(x=1.5, y=-2.5, z=3.25, rz=42.0)
 
@@ -346,7 +376,7 @@ def test_cancel_also_settles_on_a_hold(ros_context) -> None:
 
     node = _node()
     try:
-        node.start()
+        _start(node)
         node.pose = Coordinate(x=0.5, y=0.5, z=1.0, rz=10.0)
 
         handle = _FakeGoalHandle(_set_goal((10.0, 0.0, 0.0, 0.0), timeout=8.0))
@@ -423,10 +453,10 @@ def test_velocity_and_force_use_the_right_control_key(ros_context, cmd_type, con
 
     node = _node()
     try:
-        node.start()
+        _start(node)
         node.pose = Coordinate(x=0.0, y=0.0, z=1.0, rz=0.0)
         goal = _goal(getattr(BasicMotion.Goal, cmd_type),
-                     (0.3, -0.2, 0.1, 15.0), duration=0.3)
+                     (0.3, -0.2, 0.1, 0.15 if 'FORCE' in cmd_type else 15.0), duration=0.3)
         _run_to_completion(node, goal)
         sent = [m for m in node.pub_setpoint.messages
                 if (m.control_key & 0x03) in (1, 2)]
@@ -445,7 +475,7 @@ def test_stay_latches_at_the_current_pose_and_returns_at_once(ros_context) -> No
 
     node = _node()
     try:
-        node.start()
+        _start(node)
         node.pose = Coordinate(x=4.0, y=-1.5, z=2.75, rz=-30.0)
         start = _time.monotonic()
         _, handle = _run_to_completion(
@@ -487,7 +517,7 @@ def test_velocity_command_ends_with_a_position_hold(ros_context) -> None:
 
     node = _node()
     try:
-        node.start()
+        _start(node)
         node.pose = Coordinate(x=1.0, y=2.0, z=3.0, rz=45.0)
         goal = _goal(BasicMotion.Goal.BVELOCITY, (0.5, 0.0, 0.0, 0.0),
                      duration=0.3)
@@ -511,7 +541,7 @@ def test_velocity_axes_fusion_reuses_the_previous_velocity_target(ros_context) -
 
     node = _node()
     try:
-        node.start()
+        _start(node)
         node.pose = Coordinate(x=0.0, y=0.0, z=1.0, rz=0.0)
         _run_to_completion(node, _goal(
             BasicMotion.Goal.BVELOCITY, (0.5, 0.2, 0.0, 10.0), duration=0.2))
@@ -535,7 +565,7 @@ def test_duration_on_a_position_command_is_ignored_not_silently_dropped(ros_cont
 
     node = _node()
     try:
-        node.start()
+        _start(node)
         node.pose = Coordinate(x=0.0, y=0.0, z=0.0, rz=0.0)
         warnings = []
         node.get_logger().warning = lambda msg: warnings.append(str(msg))
@@ -578,7 +608,7 @@ def test_feedback_contains_the_new_fields(ros_context) -> None:
     node = _node()
     try:
         from uv_control.coordinate import Coordinate
-        node.start()
+        _start(node)
         node.pose = Coordinate(x=0.0, y=0.0, z=0.0, rz=0.0)
         node.vel_body = {'x': 0.4, 'y': -0.1, 'z': 0.05,
                          'rx': 0.0, 'ry': 0.0, 'rz': math.pi / 6.0}   # rad/s
@@ -615,7 +645,7 @@ def test_request_shutdown_makes_a_running_command_yield(ros_context) -> None:
 
     node = _node()
     try:
-        node.start()
+        _start(node)
         node.pose = Coordinate(x=0.0, y=0.0, z=1.0, rz=0.0)
         handle = _FakeGoalHandle(_goal(
             BasicMotion.Goal.BVELOCITY, (0.5, 0.0, 0.0, 0.0), duration=60.0))
@@ -682,8 +712,7 @@ def test_hold_uses_odom_not_map_when_the_origin_is_offset(ros_context) -> None:
     try:
         # START 在一个远离原点的位置 → origin 非零
         node.pose = Coordinate(x=5.5, y=-9.5, z=0.0, rz=10.0)
-        node._map_pose = Coordinate(x=5.5, y=-9.5, z=0.0, rz=10.0)
-        node.start()
+        _start(node)
         # 然后艇移动到另一个 odom 位姿
         node.pose = Coordinate(x=1.5, y=-2.5, z=3.25, rz=42.0)
 
@@ -696,11 +725,10 @@ def test_hold_uses_odom_not_map_when_the_origin_is_offset(ros_context) -> None:
         assert node._target.z == pytest.approx(3.25, abs=1e-6)
         assert node._target.rz == pytest.approx(42.0, abs=1e-6)
 
-        # 发出去的 map 值必须是 odom + origin（绕原点 yaw 旋转后）
+        # 新固件接收 odom 目标，禁止重复叠加原点。
         msg = node.pub_setpoint.messages[-1]
         assert msg.control_key == 0
-        # 原点 yaw=10°，所以 map = origin ⊕ odom
-        exp = node._odom_to_map(Coordinate(x=1.5, y=-2.5, z=3.25, rz=42.0))
+        exp = node.pose
         assert msg.x == pytest.approx(exp.x, abs=1e-5)
         assert msg.y == pytest.approx(exp.y, abs=1e-5)
         assert msg.z == pytest.approx(exp.z, abs=1e-5)
@@ -720,11 +748,10 @@ def test_start_takes_the_full_4dof_origin_including_depth(ros_context) -> None:
     node = _node()
     try:
         node.pose = Coordinate(x=5.5, y=-9.5, z=6.89, rz=10.0)
-        node._map_pose = Coordinate(x=5.5, y=-9.5, z=6.89, rz=10.0)
-        node.start()
+        _start(node)
 
         assert node._origin is not None
-        assert node._origin.z == pytest.approx(6.89, abs=1e-9), (
+        assert node._origin.z == pytest.approx(6.89, abs=1e-6), (
             "原点 z 没取当前深度（还写死 0.0？）")
         assert node._origin.x == pytest.approx(5.5)
         assert node._origin.y == pytest.approx(-9.5)
@@ -747,12 +774,11 @@ def test_set_z_is_relative_to_the_start_depth(ros_context) -> None:
     node = _node()
     try:
         node.pose = Coordinate(x=0.0, y=0.0, z=6.89, rz=0.0)
-        node._map_pose = Coordinate(x=0.0, y=0.0, z=6.89, rz=0.0)
-        node.start()
-        # 直接问"odom z=1 会被发成哪个 map z"
+        _start(node)
+        # 线上的位置目标已是 odom，不能重复加 START 深度
         node.set_world(0.0, 0.0, 1.0, 0.0)
         msg = node.pub_setpoint.messages[-1]
-        assert msg.z == pytest.approx(1.0 + 6.89, abs=1e-6), (
+        assert msg.z == pytest.approx(1.0, abs=1e-6), (
             "SET z 不是相对 START 深度 —— 语义又变回去了？")
     finally:
         node.destroy_node()
@@ -812,7 +838,7 @@ def test_result_code_ok_on_success_and_final_pose(ros_context) -> None:
 
     node = _node()
     try:
-        node.start()
+        _start(node)
         node.pose = Coordinate(x=2.0, y=-1.0, z=0.5, rz=15.0)
         _, handle = _run_to_completion(
             node, _goal(BasicMotion.Goal.STAY, (0.0, 0.0, 0.0, 0.0)))
@@ -845,7 +871,7 @@ def test_result_code_invalid_for_short_target_and_unknown_cmd(ros_context) -> No
     """target < 4 与未知 cmd_type 都是 INVALID（结构性错误，不等运动）。"""
     node = _node()
     try:
-        node.start()
+        _start(node)
         _, handle = _run_to_completion(node, _set_goal((1.0, 2.0)))
         assert handle.result.code == BasicMotion.Result.INVALID
         assert "target needs 4 values" in handle.result.message
@@ -869,7 +895,7 @@ def test_timeout_default_keeps_legacy_behaviour(ros_context) -> None:
 
     node = _node()
     try:
-        node.start()
+        _start(node)
         node.pose = Coordinate(x=1.0, y=2.0, z=3.0, rz=10.0)
         _, handle = _run_to_completion(node, _timeout_goal(False), timeout_s=6.0)
         result = handle.result
@@ -891,7 +917,7 @@ def test_hold_on_timeout_holds_position_then_aborts(ros_context) -> None:
 
     node = _node()
     try:
-        node.start()
+        _start(node)
         node.pose = Coordinate(x=1.0, y=2.0, z=3.0, rz=10.0)
         _, handle = _run_to_completion(node, _timeout_goal(True), timeout_s=6.0)
         result = handle.result
@@ -950,7 +976,7 @@ def test_estop_service_latches_rejects_and_zeroes_thrust(ros_context) -> None:
             _goal(BasicMotion.Goal.SET, (1.0, 0.0, 0.0, 0.0))) == GoalResponse.REJECT
 
         # 竞态兜底：goal 在 latch 之前已被 accept，execute 也不能动
-        node.start()
+        _start(node)
         _, handle = _run_to_completion(node, _set_goal((1.0, 0.0, 0.0, 0.0)))
         assert handle.aborted is True
         assert handle.result.code == BasicMotion.Result.REJECTED
@@ -982,7 +1008,7 @@ def test_hold_service_yields_the_running_goal_and_holds(ros_context) -> None:
 
     node = _node()
     try:
-        node.start()
+        _start(node)
         node.pose = Coordinate(x=1.5, y=-2.5, z=3.25, rz=42.0)
         handle = _FakeGoalHandle(_set_goal((10.0, 0.0, 0.0, 0.0), timeout=30.0))
         worker = threading.Thread(
@@ -1021,7 +1047,7 @@ def test_feedback_reports_elapsed_eta_and_fused_target(ros_context) -> None:
 
     node = _node()
     try:
-        node.start()
+        _start(node)
         node.pose = Coordinate(x=0.0, y=0.0, z=0.0, rz=0.0)
         node.vel_body = {'x': 0.5, 'y': 0.0, 'z': 0.0,
                          'rx': 0.0, 'ry': 0.0, 'rz': 0.0}
@@ -1068,7 +1094,7 @@ def test_estop_interrupts_a_running_command_and_leaves_thrust_zero(ros_context) 
 
     node = _node()
     try:
-        node.start()
+        _start(node)
         node.pose = Coordinate(x=0.0, y=0.0, z=1.0, rz=0.0)
         handle = _FakeGoalHandle(_set_goal((100.0, 0.0, 0.0, 0.0), timeout=60.0))
         worker = threading.Thread(
@@ -1094,7 +1120,7 @@ def test_hold_is_ignored_while_estop_latched(ros_context) -> None:
     """锁存急停期间 hold 不得发位置 setpoint（否则重新接通位置环、抵消急停）。"""
     node = _node()
     try:
-        node.start()
+        _start(node)
         assert node._estop_srv_cb(*_trigger_pair()).success is True
         before = len(node.pub_setpoint.messages)
 
@@ -1117,9 +1143,7 @@ def _start_goal():
 
 
 def _fake_pos_cb(node, x=5.5, y=-9.5, z=6.2, yaw_deg=0.0):
-    msg = Float32MultiArray()
-    msg.data = [x, y, z, math.radians(yaw_deg)]
-    node._pos_cb(msg)
+    node._odom_cb(ZitOdom(nav_valid=True, pose_odom=[x, y, z, 0., 0., math.radians(yaw_deg)]))
 
 
 def test_action_start_rejected_before_first_pose(ros_context) -> None:
@@ -1217,19 +1241,17 @@ def test_bmove_xyzrz_uses_pose_not_stale_target():
     assert calls[0] == pytest.approx((1, 4, .5, 100, 3))
 
 
-def test_restart_origin_rebases_command_target():
-    module = _load_basic_motion()
-    from types import SimpleNamespace
-    bm = object.__new__(module.BasicMotionNode)
-    bm._state_lock = threading.Lock()
-    bm._origin = module.Coordinate(x=10, y=-1, z=.8, rz=13)
-    bm._map_pose = module.Coordinate(x=14, y=1, z=.8, rz=-2)
-    bm.pose = module.Coordinate(x=4, y=1, z=0, rz=-15)
-    bm._target = module.Coordinate(x=4.2, y=1.05, z=0, rz=-15)
-    bm.get_logger = lambda: SimpleNamespace(info=lambda *args: None)
-    bm.start()
-    assert (bm.pose.x, bm.pose.y, bm.pose.z, bm.pose.rz) == (0, 0, 0, 0)
-    assert (bm._target.x, bm._target.y, bm._target.z, bm._target.rz) == (0, 0, 0, 0)
+def test_restart_origin_rebases_command_target(ros_context):
+    node = _node()
+    try:
+        _start(node)
+        node.set_world(4.2, 1.05, 0., -15.)
+        node._status_cb(ZitStatus(is_armed=False))
+        assert node.start()
+        assert node._origin_generation == 2
+        assert (node._target.x, node._target.y, node._target.z, node._target.rz) == (0, 0, 0, 0)
+    finally:
+        node.destroy_node()
 
 
 def test_world_travel_does_not_translate_after_failed_heading_stage():
@@ -1292,7 +1314,7 @@ def test_shallow_depth_goal_does_not_succeed_seven_centimetres_early(monkeypatch
 def test_update_only_sets_new_position_before_previous_target_is_reached(ros_context):
     node=_node()
     try:
-        node.start()
+        _start(node)
         for target in ((1.,0.,.2,0.),(1.5,.2,.2,0.),(2.,.3,.2,0.)):
             goal=_set_goal(target);goal.update_only=True
             _,handle=_run_to_completion(node,goal,timeout_s=1.)
@@ -1306,8 +1328,27 @@ def test_update_only_sets_new_position_before_previous_target_is_reached(ros_con
 def test_update_only_is_rejected_for_non_set_commands(ros_context):
     node=_node()
     try:
-        node.start();goal=_goal(BasicMotion.Goal.BMOVE,(1.,0.,0.,0.));goal.update_only=True
+        _start(node);goal=_goal(BasicMotion.Goal.BMOVE,(1.,0.,0.,0.));goal.update_only=True
         _,handle=_run_to_completion(node,goal,timeout_s=1.)
         assert not handle.result.success and handle.result.code==BasicMotion.Result.INVALID
         assert not node.pub_setpoint.messages
     finally:node.destroy_node()
+
+
+def test_origin_generation_loss_invalidates_motion_and_no_duplicate_refresh(ros_context):
+    node = _node()
+    try:
+        _start(node)
+        assert not node.start()  # no origin reset while armed
+        sample = ZitOdom(nav_valid=True, origin_initialized=True,
+                         origin_generation=1, nav_timestamp_ms=10)
+        node._odom_cb(sample)
+        node._sample_at -= 1.
+        node._odom_cb(sample)
+        assert not node._fresh_pose()
+        node._odom_cb(ZitOdom(nav_valid=True))
+        assert node._origin is None and node._origin_generation == 0
+        node._hold_current_position()
+        assert not node.pub_setpoint.messages
+    finally:
+        node.destroy_node()

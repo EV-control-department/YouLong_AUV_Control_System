@@ -18,26 +18,25 @@ The control maths and the setpoint state machine live in
 :mod:`uv_sim.mcu_control` (ROS-free, replayable against
 ``test/data/thrust_golden.json``); this file is only the ROS glue.
 
-Heartbeat safety: unlike the pre-MVP SIL, the simulated MCU can now reproduce the
-real firmware's heartbeat-loss response — ``heartbeat_timeout`` (default ``0.0`` =
-off, keeping the old "always armed" behaviour and the golden fixture untouched)
-makes a stale ``/zit6/cmd/agxhbt`` force a disarm via
-:meth:`McuController.force_disarm`.  ``hw_manager`` stops sending that heartbeat
-when ``basic_motion``'s ``/basic_motion/heartbeat`` goes stale, so the whole
-safety chain is exercisable in SIL.
+SIL boots disarmed. Normal arm requires an initialized origin, navigation
+and newly qualified heartbeats. The bridge launch enables the 1 s watchdog.
 """
 
 from __future__ import annotations
 
 import json
+import math
+import time
+
+from uv_sim.zit_odom import Navigation
 
 from nav_msgs.msg import Odometry
 from rclpy.node import Node
 from sensor_msgs.msg import Imu
-from std_msgs.msg import Float64MultiArray, Float32, UInt8, UInt32, Float32MultiArray
+from std_msgs.msg import Float64MultiArray, UInt8, UInt32, Float32MultiArray
 
-from zit6_interfaces.msg import ZitSetpoint, ZitStatus
-from zit6_interfaces.srv import GetParams, UpdateParams
+from zit6_interfaces.msg import ZitSetpoint, ZitStatus, ZitOdom, ZitServo, ZitServoState
+from zit6_interfaces.srv import GetParams, UpdateParams, SetOrigin
 
 from uv_sim import runner
 from uv_sim.mcu_control import McuController
@@ -61,9 +60,6 @@ class McuSimNode(Node):
 
         self.declare_parameter('hil_mode', False)
         self.declare_parameter('pid_config_file', '')
-        # Opt-in MCU heartbeat timeout.  0.0 = disabled (default): plain SIL keeps
-        # the pre-MVP behaviour (permanently armed), which is what the thrust
-        # golden fixture and every existing sim launch rely on.
         self.declare_parameter('heartbeat_timeout', 0.0)
         self._hil_mode = bool(self.get_parameter('hil_mode').value)
         self._pid_config_file = self.get_parameter('pid_config_file').value
@@ -102,10 +98,10 @@ class McuSimNode(Node):
         )
 
     def _thrust_cb(self, msg: Float32MultiArray) -> None:
-        """Receive 4-DOF forces from the MCU, mix, publish to Stonefish."""
-        if len(msg.data) >= 4:
+        """Receive 6-DOF forces from the MCU, mix, publish to Stonefish."""
+        if len(msg.data) == 6 and all(map(math.isfinite, msg.data)):
             self._publish_thrust_from_4dof(
-                msg.data[0], msg.data[1], msg.data[2], msg.data[3]
+                msg.data[0], msg.data[1], msg.data[2], msg.data[5]
             )
 
     # ── SIL: the whole simulated MCU ────────────────────────────────────────
@@ -117,12 +113,21 @@ class McuSimNode(Node):
             self._pid_params, start_time=self._now_seconds()
         )
 
+        self._controller.force_disarm()
+        self._controller.arm_mode = 0
+        self._nav = Navigation()
+        self._arm_count = 0
+        self._servo = ZitServoState()
+        self._servo_pub = self.create_publisher(ZitServoState, '/zit6/state/servo', 10)
+        self.create_timer(0.2, lambda: self._servo_pub.publish(self._servo))
+        self._odom_pub = self.create_publisher(ZitOdom, '/zit6/state/odom', 10)
+        self.create_service(SetOrigin, '/zit6/cmd/setorigin', self._set_origin)
         self.zit6_status_pub = self.create_publisher(ZitStatus, '/zit6/state/status', 10)
         self.zit6_thr_pub = self.create_publisher(Float32MultiArray, '/zit6/state/thr', 10)
         self.zit6_hbt_pub = self.create_publisher(UInt32, '/zit6/state/zithbt', 10)
 
         self.create_subscription(ZitSetpoint, '/zit6/cmd/setpoint', self._setpoint_cb, 10)
-        self.create_subscription(Float32, '/zit6/cmd/servo', self._servo_cb, 10)
+        self.create_subscription(ZitServo, '/zit6/cmd/servo', self._servo_cb, 10)
         self.create_subscription(UInt8, '/zit6/cmd/light', self._light_cb, 10)
         self.create_subscription(UInt32, '/zit6/cmd/agxhbt', self._agxhbt_cb, 10)
         self.create_subscription(UInt8, '/zit6/cmd/ins', self._ins_cb, 10)
@@ -145,7 +150,7 @@ class McuSimNode(Node):
                 "MCU heartbeat watchdog ENABLED: /zit6/cmd/agxhbt older than "
                 f"{self._heartbeat_timeout:g}s → force disarm "
                 f"(real firmware uses {FIRMWARE_HEARTBEAT_TIMEOUT_SECONDS:g}s; "
-                "SIL used to stay armed forever)")
+                "normal ARM requires a confirmed origin)")
 
     def _now_seconds(self) -> float:
         return self.get_clock().now().nanoseconds * 1e-9
@@ -153,16 +158,35 @@ class McuSimNode(Node):
     # ── setpoint / command inputs ───────────────────────────────────────────
 
     def _setpoint_cb(self, msg: ZitSetpoint) -> None:
+        if not self._controller.armed:
+            return
+        values = (msg.x, msg.y, msg.z, msg.yaw)
+        if not all(map(math.isfinite, values)):
+            return
+        # The internal SIL gains use 1000 units per full-scale channel.
+        if (msg.control_key & 3) == 2:
+            values = tuple(v * MAX_THRUST_SIL for v in values)
         immediate = self._controller.apply_setpoint(
             msg.control_key, msg.type_mask,
-            msg.x, msg.y, msg.z, msg.yaw,
+            *values,
             self._now_seconds(),
         )
         if immediate is not None:      # force mode emits output straight away
             self._publish_thrust_from_4dof(*immediate)
 
-    def _servo_cb(self, msg: Float32) -> None:
-        self.get_logger().info(f"Servo: {msg.data:.3f} rad")
+    def _servo_cb(self, msg: ZitServo) -> None:
+        if msg.servo_id in (1, 2) and math.isfinite(msg.angle):
+            setattr(self._servo, f'servo{msg.servo_id}_angle', msg.angle)
+
+    def _set_origin(self, request, response):
+        result = self._nav.set_origin(self._controller, time.monotonic(), response)
+        if result.success:
+            self._arm_count = 0
+            for pid in self._controller.pids.values():
+                pid.reset()
+            for target in (self._controller.target_pos, self._controller.target_vel):
+                target.update(dict.fromkeys(target, 0.0))
+        return result
 
     def _light_cb(self, msg: UInt8) -> None:
         # 2=绿 3=黄（2026-10-13 更正：此前写 2=yellow/3=green，与 task_runner 的
@@ -173,11 +197,24 @@ class McuSimNode(Node):
         self.get_logger().info(f"Light: {name}")
 
     def _agxhbt_cb(self, msg: UInt32) -> None:
-        # Record the receive time for the optional watchdog **before** acting on
-        # the arm request: the heartbeat itself is what keeps the MCU armed.
-        self._last_agxhbt_time = self._now_seconds()
-        for message in self._controller.note_heartbeat(msg.data):
-            self.get_logger().info(message)
+        now = self._now_seconds()
+        if (self._last_agxhbt_time is None or now - self._last_agxhbt_time > 1.0
+                or msg.data != self._controller.arm_mode):
+            self._arm_count = 0
+        self._last_agxhbt_time = now
+        c = self._controller
+        c.arm_mode = msg.data if msg.data in (1, 3) else 0
+        if c.armed:
+            return
+        if msg.data != 3 and (msg.data != 1 or not self._nav.generation
+                              or not self._nav.fresh(time.monotonic())):
+            self._arm_count = 0
+            return
+        if not self._arm_count:
+            self._arm_start = now
+        self._arm_count += 1
+        if self._arm_count >= 10 and now - self._arm_start >= 1.0:
+            c.note_heartbeat(msg.data)
 
     def _ins_cb(self, msg: UInt8) -> None:
         for message in self._controller.ins_command(msg.data, self._now_seconds()):
@@ -187,6 +224,7 @@ class McuSimNode(Node):
 
     def _odom_cb(self, msg: Odometry) -> None:
         self._controller.apply_odometry(msg)
+        self._nav.update(self._controller, time.monotonic())
 
     def _imu_cb(self, msg: Imu) -> None:
         self._controller.apply_imu(msg)
@@ -225,10 +263,10 @@ class McuSimNode(Node):
         # Disarmed ⇒ neutral output.  The real firmware drops setpoints and
         # publishes thrust 0 unless armed (MicroRosSubscriber/ControlTask); the
         # pre-MVP SIL skipped that gate because it had no disarm path at all.
-        # With the watchdog off (default) the controller is always armed, so this
-        # guard is a no-op and the recorded SIL behaviour is unchanged.
         if self._controller is not None and not self._controller.armed:
             x = y = z = rz = 0.0
+        x, y, z, rz = (max(-self._max_thrust, min(self._max_thrust, f))
+                       for f in (x, y, z, rz))
         if self._controller is not None:
             self._controller.force_4dof = [x, y, z, rz]
         raw = mix_thruster_forces(x, y, z, rz, max_thrust=self._max_thrust)
@@ -245,11 +283,6 @@ class McuSimNode(Node):
     def _check_heartbeat_timeout(self) -> None:
         """Disarm the simulated MCU when ``/zit6/cmd/agxhbt`` goes stale.
 
-        Disabled entirely by default (``heartbeat_timeout=0``), and it only
-        starts counting once a heartbeat has actually been received: a SIL
-        launch without ``hw_manager`` never sends one and must keep the
-        pre-MVP "always armed" behaviour instead of disarming on the first tick.
-
         This is the SIL counterpart of the real firmware's
         ``SafetyMonitor::check`` (armed + 1 s without heartbeat ⇒ force disarm);
         ``hw_manager`` is what stops sending when ``basic_motion`` dies, so the
@@ -263,6 +296,7 @@ class McuSimNode(Node):
         age = self._now_seconds() - self._last_agxhbt_time
         if age <= self._heartbeat_timeout:
             return
+        self._arm_count = 0
         for message in self._controller.force_disarm():
             self.get_logger().error(
                 f"{message} — /zit6/cmd/agxhbt age {age:.2f}s > "
@@ -282,11 +316,12 @@ class McuSimNode(Node):
             self._publish_state()
         if self._tick % THRUST_EVERY_N_TICKS == 0:
             self._publish_thr()
+            self._odom_pub.publish(self._nav.snapshot(time.monotonic()))
 
         for message in self._controller.update_ins_alignment(self._now_seconds()):
             self.get_logger().info(message)
 
-        if not self._controller.current_pose_ready:
+        if not self._controller.armed or not self._controller.current_pose_ready:
             return
 
         dt = self._controller.compute_dt(self._now_seconds())
@@ -303,20 +338,18 @@ class McuSimNode(Node):
         status.control_level = controller.current_mode
         status.ins_state = controller.ins_state
         status.navigation_ready = controller.ins_nav_ready
-        status.forces = [controller.force_4dof[0], controller.force_4dof[1],
-                         controller.force_4dof[2], 0.0, 0.0, controller.force_4dof[3]]
-        status.cycle_time_ms = 50.0
+        status.forces = self._wire_forces()
+        status.cycle_time_ms = CONTROL_PERIOD_SECONDS * 1000.0
         status.battery_voltage = 16.8
         status.error_flags = 0
         self.zit6_status_pub.publish(status)
 
+    def _wire_forces(self):
+        fx, fy, fz, mz = (f / MAX_THRUST_SIL for f in self._controller.force_4dof)
+        return [fx, fy, fz, 0.0, 0.0, mz]
+
     def _publish_thr(self) -> None:
-        """Publish thrust 6-DOF [Fx, Fy, Fz, Mx(roll), My(pitch), Mz(yaw)] (30 Hz)."""
-        force = self._controller.force_4dof
-        thr_msg = Float32MultiArray()
-        # force_4dof = [Fx, Fy, Fz, Mz] -> 6 elements, Mx/My stay 0
-        thr_msg.data = [force[0], force[1], force[2], 0.0, 0.0, force[3]]
-        self.zit6_thr_pub.publish(thr_msg)
+        self.zit6_thr_pub.publish(Float32MultiArray(data=self._wire_forces()))
 
     def _publish_zithbt(self) -> None:
         # Controller heartbeat sequence; arming itself is controlled by

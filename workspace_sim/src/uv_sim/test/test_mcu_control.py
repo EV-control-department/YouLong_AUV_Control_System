@@ -109,6 +109,11 @@ def _apply_truth(controller: McuController, truth: dict) -> None:
 # --------------------------------------------------------------------------- #
 # A5-4: the fixture replays exactly
 # --------------------------------------------------------------------------- #
+def _wire_mask(mask):
+    # The recorded 4-axis fixture encoded yaw as bit 3. Keep its forces intact.
+    return (mask & 7) | ((mask & 8) << 2)
+
+
 def test_setpoint_cases_reproduce_the_recorded_forces(golden: dict) -> None:
     controller = _controller(golden)
     dt = golden["dt"]
@@ -120,7 +125,7 @@ def test_setpoint_cases_reproduce_the_recorded_forces(golden: dict) -> None:
 
         fields = case["setpoint"]
         immediate = controller.apply_setpoint(
-            fields["control_key"], fields["type_mask"],
+            fields["control_key"], _wire_mask(fields["type_mask"]),
             fields["x"], fields["y"], fields["z"], fields["yaw"], 0.0,
         )
         assert immediate is None, f"{case['name']}: no setpoint here should emit force"
@@ -148,7 +153,7 @@ def test_force_mode_cases_reproduce_the_recorded_output(golden: dict) -> None:
     for case in golden["force_cases"]:
         fields = case["setpoint"]
         immediate = controller.apply_setpoint(
-            fields["control_key"], fields["type_mask"],
+            fields["control_key"], _wire_mask(fields["type_mask"]),
             fields["x"], fields["y"], fields["z"], fields["yaw"], 0.0,
         )
         assert immediate == case["force_4dof"], f"{case['name']}: force mode output drifted"
@@ -283,7 +288,7 @@ def test_normal_arm_waits_for_the_ins() -> None:
     assert controller.armed is False
     controller.ins_nav_ready = True
     assert "normal arm" in controller.note_heartbeat(1)[0]
-    assert controller.armed is True and controller.arm_mode == 0
+    assert controller.armed is True and controller.arm_mode == 1
 
     controller.armed = False
     assert "force arm" in controller.note_heartbeat(3)[0]

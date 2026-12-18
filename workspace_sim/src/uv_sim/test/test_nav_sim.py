@@ -124,6 +124,8 @@ def test_state_messages_have_the_documented_shape(ros_context) -> None:
 
         pos_recorder, vel_recorder = _Recorder(), _Recorder()
         node.zit6_pos_pub, node.zit6_vel_pub = pos_recorder, vel_recorder
+        from zit6_interfaces.msg import ZitOdom
+        node._snapshot_cb(ZitOdom(nav_valid=True, pose_odom=[1., 2., 3., 0., 0., math.pi/2]))
         node._publish_pos()
         node._publish_vel()
 

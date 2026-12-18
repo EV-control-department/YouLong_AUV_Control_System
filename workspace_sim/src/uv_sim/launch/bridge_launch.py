@@ -117,6 +117,7 @@ def generate_launch_description():
             output='screen',
             parameters=[{
                 'hil_mode': HIL,
+                'heartbeat_timeout': 1.0,
                 'pid_config_file': LaunchConfiguration('pid_config_file'),
             }],
         ),

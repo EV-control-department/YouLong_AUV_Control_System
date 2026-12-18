@@ -24,7 +24,7 @@ Two modes, chosen by ``map_mode``:
     **unvalidated** (L3): the offline path is where the accuracy claims were
     measured, and this mode has none of its own yet.
 
-Pose source: ``/zit6/state/pos``, not ``/basic_motion/pose_info``.  Measured on
+Pose source: ``/zit6/state/odom``, not ``/basic_motion/pose_info``.  Measured on
 a recorded survey, PoseInfo ran at 21-25 Hz with gaps up to 0.65 s (B20) and its
 association error degraded the map's self-consistency by 4.5x at the median; the
 MCU topic ran at 29.9 Hz with a 36 ms worst-case interval and exists on the real
@@ -45,7 +45,8 @@ from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from sensor_msgs.msg import PointCloud2
 from sensor_msgs_py import point_cloud2
-from std_msgs.msg import Float32MultiArray, Header
+from std_msgs.msg import Header
+from zit6_interfaces.msg import ZitOdom
 
 from uv_mapping.bathymetry import BathymetryMap
 from uv_mapping.cloud import decode_xyz
@@ -59,7 +60,7 @@ from uv_mapping.geometry import interpolate_poses, rpy_to_matrix, se3
 #
 # /sim/sensor/laser_points is the *simulation* stripe (uv_sim/laser_sim.py); the
 # real line laser's topic does not exist yet, which is registered as a gap in
-# docs/interfaces/topic_contract.md section 9.  /zit6/state/pos is published by
+# docs/interfaces/topic_contract.md section 9.  /zit6/state/odom is published by
 # the MCU on the real vehicle as well.
 
 #: Poses older than this are dropped from the interpolation buffer [s].
@@ -99,13 +100,15 @@ class LaserMapNode(Node):
 
         self.create_subscription(PointCloud2, '/sim/sensor/laser_points',
                                  self._cloud_cb, 10)
-        self.create_subscription(Float32MultiArray, '/zit6/state/pos',
+        self.create_subscription(ZitOdom, '/zit6/state/odom',
                                  self._pos_cb, 10)
         self._map_pub = None
         if self.mode == 'live':
             self._map_pub = self.create_publisher(
                 PointCloud2, '/mapping/bathymetry', 1)
 
+        self._generation = None
+        self._sample = None
         self._poses: deque = deque()
         self._pose_stamp: float | None = None
         self._mapper = None
@@ -146,7 +149,7 @@ class LaserMapNode(Node):
         self.get_logger().info(
             f"laser_map started in '{self.mode}' mode; "
             f"extrinsics {self.extrinsics_meta.get('path')}; "
-            f"pose source /zit6/state/pos "
+            f"pose source /zit6/state/odom "
             f"({'interpolated' if self.interpolate else 'nearest sample'})")
         if self.mode == 'live':
             self.get_logger().warning(
@@ -154,10 +157,23 @@ class LaserMapNode(Node):
                 'from the offline replay path (map_replay)')
 
     # ── callbacks ───────────────────────────────────────────────────────────
-    def _pos_cb(self, msg: Float32MultiArray) -> None:
-        data = np.asarray(msg.data, dtype=float)
-        if data.size < 6:
+    def _pos_cb(self, msg: ZitOdom) -> None:
+        data = np.asarray(msg.pose_odom, dtype=float)
+        if not msg.nav_valid or not np.isfinite(data).all():
             return
+        sample = (msg.origin_generation, msg.nav_timestamp_ms)
+        if sample == self._sample:
+            return
+        self._sample = sample
+        if self._generation is not None and self._generation != msg.origin_generation:
+            # Do not interpolate a stripe across two MCU coordinate frames.
+            self._poses.clear()
+            self._first_pose = self._last_pose = self._pose_stamp = None
+            self._path_length = 0.0
+            if self._mapper is not None:
+                self._mapper = BathymetryMap(leaf=self.leaf, max_strips=self.window_strips,
+                                             decimate=True)
+        self._generation = msg.origin_generation
         stamp = self.get_clock().now().nanoseconds * 1e-9
         pose = se3(rpy_to_matrix(data[3], data[4], data[5]), data[:3])
         if self._last_pose is not None:
@@ -263,7 +279,7 @@ class LaserMapNode(Node):
                 f'{self._gap_exceeded} strips had no pose within '
                 f'{self.max_pose_gap * 1e3:.0f} ms. The usual cause is simply the '
                 f'start of the run (poses begin ~1 s after the laser); otherwise '
-                f'check /zit6/state/pos. Those strips are not put on the map in '
+                f'check /zit6/state/odom. Those strips are not put on the map in '
                 f'live mode.')
 
     def _dropped_text(self) -> str:

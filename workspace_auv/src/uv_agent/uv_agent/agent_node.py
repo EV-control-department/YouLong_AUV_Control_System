@@ -40,13 +40,13 @@ from rclpy.action import ActionClient
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
-from std_msgs.msg import Bool, Float32MultiArray, Int32MultiArray, String, UInt32
+from std_msgs.msg import Bool, Int32MultiArray, String, UInt32
 from std_srvs.srv import Trigger
 
 from uv_msgs.action import ExecuteSkill
 from uv_msgs.msg import (DetectionArray, LineState, ObjectPositionArray,
                          PoseInfo, TaskStatus)
-from zit6_interfaces.msg import ZitStatus
+from zit6_interfaces.msg import ZitStatus, ZitOdom
 
 from uv_agent.backend import NullBackend, make_backend
 from uv_agent.gate_review import classify_gate, review_backend
@@ -183,7 +183,7 @@ class AgentNode(Node):
         self.create_timer(1.0, self._status_cb)
 
         self.create_subscription(PoseInfo, '/basic_motion/pose_info', self._pose_cb, 10)
-        self.create_subscription(Float32MultiArray, '/zit6/state/vel', self._vel_cb, 20)
+        self.create_subscription(ZitOdom, '/zit6/state/odom', self._vel_cb, 20)
         self.create_subscription(ZitStatus, '/zit6/state/status', self._status_msg_cb, 10)
         self.create_subscription(TaskStatus, '/task/status', self._task_cb, 10)
         self.create_subscription(ObjectPositionArray, '/perception/objects',
@@ -370,12 +370,14 @@ class AgentNode(Node):
             self._state['pose'] = pose
             if pose.get('stamp') is not None:self._front_pose_history.append(dict(pose))
 
-    def _vel_cb(self, msg: Float32MultiArray):
-        data = list(msg.data) + [0.0] * 4
+    def _vel_cb(self, msg: ZitOdom):
+        if not msg.nav_valid:
+            return
+        data = msg.twist_body
         with self._lock:
             self._state['velocity'] = {
                 'vx': float(data[0]), 'vy': float(data[1]), 'vz': float(data[2]),
-                'vyaw': math.degrees(float(data[5])) if len(msg.data) >= 6 else 0.0,
+                'vyaw': math.degrees(float(data[5])),
             }
 
     def _status_msg_cb(self, msg: ZitStatus):

@@ -15,6 +15,8 @@
 
 from __future__ import annotations
 
+import time
+
 import pytest
 import rclpy
 from rclpy.duration import Duration
@@ -56,6 +58,8 @@ def node(ros_context):
 @pytest.fixture
 def hw(node):
     """每个测试一个干净看门狗状态 + 记录器 + 日志捕获。"""
+    node._mcu_origin = node._confirmed_origin = 1
+    node._confirmed_at = time.monotonic()
     original_pub = node._heartbeat_pub
     recorder = _Recorder()
     node._heartbeat_pub = recorder
@@ -205,3 +209,13 @@ def test_flapping_heartbeat_restarts_the_grace_window(node, hw) -> None:
     assert node._motion_heartbeat_allows_publish(later) is False
     assert node._motion_hb_resume_at_ns is not None
     assert node._motion_hb_suppressed is True
+
+
+def test_normal_heartbeat_requires_current_origin(node, hw):
+    recorder, _ = hw
+    node._mcu_origin = 2
+    node._heartbeat_cb()
+    assert not recorder.messages
+    node._confirmed_origin = 2
+    node._heartbeat_cb()
+    assert recorder.messages[-1].data == 1

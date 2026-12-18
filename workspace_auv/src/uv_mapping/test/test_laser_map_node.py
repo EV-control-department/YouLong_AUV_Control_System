@@ -14,7 +14,8 @@ import pytest
 import rclpy
 from sensor_msgs.msg import PointCloud2
 from sensor_msgs_py import point_cloud2
-from std_msgs.msg import Float32MultiArray, Header
+from std_msgs.msg import Header
+from zit6_interfaces.msg import ZitOdom
 
 from uv_mapping.laser_map import LaserMapNode
 
@@ -47,9 +48,9 @@ def stripe_msg(stamp: float, points=None) -> PointCloud2:
     return point_cloud2.create_cloud_xyz32(header, points)
 
 
-def pose_msg(x: float, z: float = 0.0, yaw: float = 0.0) -> Float32MultiArray:
-    msg = Float32MultiArray()
-    msg.data = [float(x), 0.0, float(z), 0.0, 0.0, float(yaw)]
+def pose_msg(x: float, z: float = 0.0, yaw: float = 0.0) -> ZitOdom:
+    msg = ZitOdom(nav_valid=True, nav_timestamp_ms=int(x * 1000))
+    msg.pose_odom = [float(x), 0.0, float(z), 0.0, 0.0, float(yaw)]
     return msg
 
 
