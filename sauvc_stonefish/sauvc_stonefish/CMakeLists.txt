@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.16)
+project(sauvc_stonefish)
+find_package(ament_cmake REQUIRED)
+install(DIRECTORY data config launch DESTINATION share/${PROJECT_NAME})
+install(PROGRAMS tools/validate_assets.py tools/generate_scene.py DESTINATION share/${PROJECT_NAME}/tools)
+install(FILES README.md LICENSE.txt DESTINATION share/${PROJECT_NAME})
+ament_package()

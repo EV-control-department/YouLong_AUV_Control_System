@@ -1,0 +1,487 @@
+<?xml version='1.0' encoding='utf-8'?>
+<scenario>
+<arg name="robot_orientation" default="0.0 0.0 0.0" />
+
+
+    <robot name="$(arg robot_name)" fixed="false" self_collisions="false">
+
+		<base_link name="Vehicle" type="compound" physics="submerged">
+
+
+
+			<external_part name="BuoyancyBlock" type="model" physics="submerged" buoyant="true">
+				<physical>
+
+					<mesh filename="xy_buoyancy_block.obj" scale="0.001" />
+
+				<thickness value="0.015899" />
+
+					<origin rpy="3.1415926 0.0 0" xyz="-0.00000 -0.00000 0.18" />
+				</physical>
+
+				<material name="Fiberglass" />
+				<mass value="0.25" />
+
+				<look name="yellow" />
+
+				<compound_transform rpy="0 0 -2.65359e-06" xyz="0 0 0" />
+			</external_part>
+
+
+			<external_part name="RightSidePlate" type="model" physics="submerged" buoyant="true">
+				<physical>
+
+					<mesh filename="xy_right_sideplate.obj" scale="0.001" />
+
+				<thickness value="0.004286" />
+
+					<origin rpy="3.1415926 0.0 3.14159" xyz="-0.00000 -0.00000 0.18" />
+				</physical>
+
+				<material name="Fiberglass" />
+				<mass value="1.536" />
+
+				<look name="white" />
+
+				<compound_transform rpy="0 0 3.14159" xyz="0 0 0" />
+			</external_part>
+
+			<external_part name="LeftSidePlate" type="model" physics="submerged" buoyant="true">
+				<physical>
+
+					<mesh filename="xy_left_sideplate.obj" scale="0.001" />
+
+				<thickness value="0.004286" />
+
+					<origin rpy="3.1415926 0.0 3.14159" xyz="-0.00000 -0.00000 0.18" />
+				</physical>
+
+				<material name="Fiberglass" />
+				<mass value="1.536" />
+
+				<look name="white" />
+
+				<compound_transform rpy="0 0 3.14159" xyz="0 0 0" />
+			</external_part>
+
+			<external_part name="ForwardBracket" type="model" physics="submerged" buoyant="true">
+				<physical>
+
+					<mesh filename="xy_forward_bracket.obj" scale="0.001" />
+
+				<thickness value="0.003299" />
+
+					<origin rpy="3.1415926 0.0 3.14159" xyz="-0.00000 -0.00000 0.18" />
+				</physical>
+
+				<material name="Fiberglass" />
+				<mass value="1.916" />
+
+				<look name="white" />
+
+				<compound_transform rpy="0 0 3.14159" xyz="0 0 0" />
+			</external_part>
+
+
+			<external_part name="AftBracket" type="model" physics="submerged" buoyant="true">
+				<physical>
+
+					<mesh filename="xy_aft_bracket.obj" scale="0.001" />
+
+				<thickness value="0.003324" />
+
+					<origin rpy="3.1415926 0.0 3.14159" xyz="-0.00000 -0.00000 0.18" />
+				</physical>
+
+				<material name="Fiberglass" />
+				<mass value="0.211" />
+
+				<look name="white" />
+
+				<compound_transform rpy="0 0 3.14159" xyz="0 0 0" />
+			</external_part>
+
+			<external_part name="CoreEnclosure" type="model" physics="submerged" buoyant="true">
+				<physical>
+
+					<mesh filename="xy_core_enclosure.obj" scale="0.001" />
+
+				<thickness value="0.025292" />
+
+					<origin rpy="3.1415926 0.0 3.14159" xyz="-0.00000 -0.00000 0.18" />
+				</physical>
+
+				<material name="Fiberglass" />
+				<mass value="3.076" />
+
+				<look name="white" />
+
+				<compound_transform rpy="0 0 3.14159" xyz="0 0 0" />
+			</external_part>
+
+			<external_part name="InsBasePlate" type="model" physics="submerged" buoyant="true">
+				<physical>
+
+					<mesh filename="xy_ins_base_plate.obj" scale="0.001" />
+
+				<thickness value="0.006269" />
+
+					<origin rpy="3.1415926 0.0 3.14159" xyz="-0.00000 -0.00000 0.18" />
+				</physical>
+
+				<material name="Fiberglass" />
+				<mass value="0.755" />
+
+				<look name="white" />
+
+				<compound_transform rpy="0 0 3.14159" xyz="0 0 0" />
+			</external_part>
+
+			<external_part name="BatteryPod" type="model" physics="submerged" buoyant="true">
+				<physical>
+
+					<mesh filename="battery_pod.obj" scale="0.001" />
+
+				<thickness value="0.018110" />
+
+					<origin rpy="3.1415926 0.0 3.14159" xyz="-0.00000 -0.00000 0.18" />
+				</physical>
+
+				<material name="Fiberglass" />
+				<mass value="2.674" />
+
+				<look name="white" />
+
+				<compound_transform rpy="0 0 3.14159" xyz="0 0.01325 0" />
+			</external_part>
+
+			<external_part name="Port0" type="model" physics="submerged" buoyant="true">
+				<physical>
+					<mesh filename="duct_hydro.obj" scale="0.35" />
+					<origin rpy="-1.57 0.0 3.14159" xyz="-0.00000 -0.00000 0.0" />
+				</physical>
+				<material name="Neutral" />
+				<look name="duct" />
+				<compound_transform rpy="0 0 -2.36159" xyz="0.16485 -0.12935 0.1095" />
+			</external_part>
+
+			<external_part name="Port1" type="model" physics="submerged" buoyant="true">
+				<physical>
+					<mesh filename="duct_hydro.obj" scale="0.35" />
+					<origin rpy="-1.57 0.0 3.14159" xyz="-0.00000 -0.00000 0.0" />
+				</physical>
+				<material name="Neutral" />
+				<look name="duct" />
+				<compound_transform rpy="0 0 2.36159" xyz="0.16485 0.12935 0.1095" />
+			</external_part>
+
+			<external_part name="Port2" type="model" physics="submerged" buoyant="true">
+				<physical>
+					<mesh filename="duct_hydro.obj" scale="0.35" />
+					<origin rpy="0.0 -1.57 3.14159" xyz="-0.00000 -0.00000 0.0" />
+				</physical>
+				<material name="Neutral" />
+				<look name="duct" />
+				<compound_transform rpy="0 0 -0.00159265" xyz="0 0.13 0.015" />
+			</external_part>
+
+			<external_part name="Port3" type="model" physics="submerged" buoyant="true">
+				<physical>
+					<mesh filename="duct_hydro.obj" scale="0.35" />
+					<origin rpy="0.0 -1.57 3.14159" xyz="-0.00000 -0.00000 0.0" />
+				</physical>
+				<material name="Neutral" />
+				<look name="duct" />
+				<compound_transform rpy="0 0 3.14159" xyz="0 -0.13 0.015" />
+			</external_part>
+
+			<external_part name="Port4" type="model" physics="submerged" buoyant="true">
+				<physical>
+					<mesh filename="duct_hydro.obj" scale="0.35" />
+					<origin rpy="-1.57 0.0 3.14159" xyz="-0.00000 -0.00000 0.0" />
+				</physical>
+				<material name="Neutral" />
+				<look name="duct" />
+				<compound_transform rpy="0 0 -0.785593" xyz="-0.16485 -0.12935 0.1095" />
+			</external_part>
+
+			<external_part name="Port5" type="model" physics="submerged" buoyant="true">
+				<physical>
+					<mesh filename="duct_hydro.obj" scale="0.35" />
+					<origin rpy="-1.57 0.0 3.14159" xyz="-0.00000 -0.00000 0.0" />
+				</physical>
+				<material name="Neutral" />
+				<look name="duct" />
+				<compound_transform rpy="0 0 0.785593" xyz="-0.16485 0.12935 0.1095" />
+			</external_part>
+
+
+
+		</base_link>
+
+
+
+
+
+        <comm name="USBL" type="usbl" device_id="1">
+
+        	<connect device_id="2" />
+        	<link name="Vehicle" />
+
+	        <origin rpy="0 0 -2.65359e-06" xyz="0 0 0.5" />
+
+        	<specs min_vertical_fov="0.0" max_vertical_fov="220.0" range="1000.0" />
+
+            <autoping rate="10.0" />
+
+        	<noise range="0.01" horizontal_angle="0.05" vertical_angle="0.1" />
+			<resolution range="0.1" angle="0.1" />
+        </comm>
+
+
+		<sensor name="dynamics" type="odometry" rate="30.0">
+			<link name="Vehicle" />
+			<origin rpy="0 0 -2.65359e-06" xyz="0 0 0" />
+
+			<ros_publisher topic="/auv/odometry" />
+		</sensor>
+
+
+		<sensor name="pressure" type="pressure" rate="5.0">
+			<link name="Vehicle" />
+			<origin rpy="0 0 -2.65359e-06" xyz="-0.24 0.175 -0.2" />
+			<noise pressure="5.0" />
+			<ros_publisher topic="/auv/pressure" />
+		</sensor>
+
+
+		<sensor name="dvl" type="dvl" rate="20.0">
+			<history samples="1000" />
+			<link name="Vehicle" />
+
+			<origin rpy="0 0 0" xyz="-0.375 0 0.1" />
+
+			<specs beam_angle="30.0" beam_positive_z="true" />
+
+			<range velocity="9.0 9.0 9.0" altitude_min="0.5" altitude_max="81.0" />
+
+			<water_layer minimum_layer_size="5.0" boundary_near="10.0" boundary_far="30.0" />
+			<noise velocity="0.0015" altitude="0.001" />
+
+			<ros_publisher topic="/auv/dvl" altitude_topic="/auv/dvl_altitude" />
+		</sensor>
+
+
+		<sensor name="imu_filter" type="imu" rate="200.0">
+			<history samples="1000" />
+			<link name="Vehicle" />
+			<origin rpy="0 0 -2.65359e-06" xyz="0 0 0" />
+
+			<noise angle="0 0 0" angular_velocity="0.0141" linear_acceleration="0.1414" />
+			<ros_publisher topic="/auv/imu" />
+		</sensor>
+
+		<sensor name="front_cam_left" type="camera" rate="20.0">
+			<link name="Vehicle" />
+			<origin rpy="1.5708 0 1.5708" xyz="0.23 -0.05 0.076" />
+			<specs resolution_x="1280" resolution_y="960" horizontal_fov="57.19" />
+			<ros_publisher topic="/sim/front_cam/left" />
+		</sensor>
+
+		<sensor name="front_cam_right" type="camera" rate="20.0">
+			<link name="Vehicle" />
+			<origin rpy="1.5708 0 1.5708" xyz="0.23 0.05 0.076" />
+			<specs resolution_x="1280" resolution_y="960" horizontal_fov="57.19" />
+			<ros_publisher topic="/sim/front_cam/right" />
+		</sensor>
+
+
+		<sensor name="down_cam_left" type="camera" rate="30.0">
+			<link name="Vehicle" />
+			<origin rpy="0 0 1.5708" xyz="-0.13 -0.05 0.23" />
+			<specs resolution_x="1920" resolution_y="1080" horizontal_fov="87.19" />
+			<ros_publisher topic="/sim/down_cam/left" />
+		</sensor>
+
+		<sensor name="down_cam_right" type="camera" rate="30.0">
+			<link name="Vehicle" />
+			<origin rpy="0 0 1.5708" xyz="-0.13 0.05 0.23" />
+			<specs resolution_x="1920" resolution_y="1080" horizontal_fov="87.19" />
+			<ros_publisher topic="/sim/down_cam/right" />
+		</sensor>
+
+
+		<sensor name="line_laser" type="multibeam" rate="30.0">
+			<link name="Vehicle" />
+			<origin rpy="0 -1.5708 0" xyz="0.05 0 0.19" />
+			<specs fov="87.19" steps="959" />
+			<range distance_min="0.3" distance_max="15.0" />
+			<noise distance="0.002" />
+
+			<ros_publisher topic="/auv/laser_scan" />
+		</sensor>
+
+
+
+		<actuator name="Thruster0" type="thruster">
+			<link name="Vehicle" />
+
+			<origin rpy="0 0 0.780003" xyz="-0.16485 0.12935 0.1095" />
+
+			<specs max_setpoint="${1000.0/60.0*2.0*pi}" inverted_setpoint="false" normalized_setpoint="true" />
+
+			<propeller diameter="0.1" right="true">
+				<mesh filename="propeller.obj" scale="0.35" />
+				<material name="Neutral" />
+				<look name="propeller" />
+			</propeller>
+
+			<rotor_dynamics type="mechanical_pi">
+				<rotor_inertia value="0.05" />
+				<kp value="1.0" />
+				<ki value="0.5" />
+				<ilimit value="2.0" />
+			</rotor_dynamics>
+
+			<thrust_model type="fluid_dynamics">
+				<thrust_coeff forward="1" reverse="1" />
+				<torque_coeff value="0.05" />
+			</thrust_model>
+		</actuator>
+
+		<actuator name="Thruster1" type="thruster">
+			<link name="Vehicle" />
+
+			<origin rpy="0 0 -0.780003" xyz="-0.16485 -0.12935 0.1095" />
+
+			<specs max_setpoint="${1000.0/60.0*2.0*pi}" inverted_setpoint="true" normalized_setpoint="true" />
+
+			<propeller diameter="0.1" right="false">
+				<mesh filename="propeller.obj" scale="0.35" />
+				<material name="Neutral" />
+				<look name="propeller" />
+			</propeller>
+
+			<rotor_dynamics type="mechanical_pi">
+				<rotor_inertia value="0.05" />
+				<kp value="1.0" />
+				<ki value="0.5" />
+				<ilimit value="2.0" />
+			</rotor_dynamics>
+
+			<thrust_model type="fluid_dynamics">
+				<thrust_coeff forward="1" reverse="1" />
+				<torque_coeff value="0.05" />
+			</thrust_model>
+		</actuator>
+
+		<actuator name="Thruster2" type="thruster">
+			<link name="Vehicle" />
+			<origin rpy="0 -1.5708 -2.65359e-06" xyz="0 -0.13 0.015" />
+
+			<specs max_setpoint="${1000.0/60.0*2.0*pi}" inverted_setpoint="false" normalized_setpoint="true" />
+
+			<propeller diameter="0.1" right="true">
+				<mesh filename="propeller.obj" scale="0.35" />
+				<material name="Neutral" />
+				<look name="propeller" />
+			</propeller>
+
+			<rotor_dynamics type="mechanical_pi">
+				<rotor_inertia value="0.05" />
+				<kp value="1.0" />
+				<ki value="0.5" />
+				<ilimit value="2.0" />
+			</rotor_dynamics>
+
+			<thrust_model type="fluid_dynamics">
+				<thrust_coeff forward="1" reverse="1" />
+				<torque_coeff value="0.05" />
+			</thrust_model>
+		</actuator>
+
+		<actuator name="Thruster3" type="thruster">
+			<link name="Vehicle" />
+			<origin rpy="0 -1.5708 -2.65359e-06" xyz="0 0.13 0.015" />
+
+			<specs max_setpoint="${1000.0/60.0*2.0*pi}" inverted_setpoint="true" normalized_setpoint="true" />
+
+			<propeller diameter="0.1" right="false">
+				<mesh filename="propeller.obj" scale="0.35" />
+				<material name="Neutral" />
+				<look name="propeller" />
+			</propeller>
+
+			<rotor_dynamics type="mechanical_pi">
+				<rotor_inertia value="0.05" />
+				<kp value="1.0" />
+				<ki value="0.5" />
+				<ilimit value="2.0" />
+			</rotor_dynamics>
+
+			<thrust_model type="fluid_dynamics">
+				<thrust_coeff forward="1" reverse="1" />
+				<torque_coeff value="0.05" />
+			</thrust_model>
+		</actuator>
+
+		<actuator name="Thruster4" type="thruster">
+			<link name="Vehicle" />
+
+			<origin rpy="0 0 2.356" xyz="0.16485 0.12935 0.1095" />
+
+			<specs max_setpoint="${1000.0/60.0*2.0*pi}" inverted_setpoint="false" normalized_setpoint="true" />
+
+			<propeller diameter="0.1" right="true">
+				<mesh filename="propeller.obj" scale="0.35" />
+				<material name="Neutral" />
+				<look name="propeller" />
+			</propeller>
+
+			<rotor_dynamics type="mechanical_pi">
+				<rotor_inertia value="0.05" />
+				<kp value="1.0" />
+				<ki value="0.5" />
+				<ilimit value="2.0" />
+			</rotor_dynamics>
+
+			<thrust_model type="fluid_dynamics">
+				<thrust_coeff forward="1" reverse="1" />
+				<torque_coeff value="0.05" />
+			</thrust_model>
+		</actuator>
+
+		<actuator name="Thruster5" type="thruster">
+			<link name="Vehicle" />
+
+			<origin rpy="0 0 -2.356" xyz="0.16485 -0.12935 0.1095" />
+
+			<specs max_setpoint="${1000.0/60.0*2.0*pi}" inverted_setpoint="true" normalized_setpoint="true" />
+
+			<propeller diameter="0.1" right="false">
+				<mesh filename="propeller.obj" scale="0.35" />
+				<material name="Neutral" />
+				<look name="propeller" />
+			</propeller>
+
+			<rotor_dynamics type="mechanical_pi">
+				<rotor_inertia value="0.05" />
+				<kp value="1.0" />
+				<ki value="0.5" />
+				<ilimit value="2.0" />
+			</rotor_dynamics>
+
+			<thrust_model type="fluid_dynamics">
+				<thrust_coeff forward="1" reverse="1" />
+				<torque_coeff value="0.05" />
+			</thrust_model>
+		</actuator>
+
+
+		<ros_subscriber thrusters="/auv/thrusters_cmd" />
+		<ros_publisher thrusters="/auv/thrusters_state" />
+
+
+		<world_transform rpy="$(arg robot_orientation)" xyz="$(arg robot_position)" />
+	</robot>
+</scenario>

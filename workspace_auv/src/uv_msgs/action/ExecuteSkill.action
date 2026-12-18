@@ -1,0 +1,18 @@
+# 技能执行（uv_agent/skill_server 与 uv_task/task_runner 复用同一类型）
+# MVP 接口冻结见 docs/agent/mvp_interfaces.md §1。
+string skill_name        # skill 名 或 task_runner 的 task_map 名（snake_case）
+string params_json       # JSON 对象字符串；"" = {}
+float32 timeout          # 秒；<=0 = 技能默认/按距离计算
+
+---
+# Result
+bool success
+string message           # ""=成功 | "timeout" | "cancelled" | "not_ready"
+                         # | "failed:<原因>"（"rejected"/"busy" 亦用于不可执行）
+string data_json         # JSON 对象字符串（可空 ""）
+
+---
+# Feedback
+float32 progress         # 0..1；未知 -1
+string state             # planning|moving|aligning|acting|holding|idle
+string detail_json       # 可选 JSON

@@ -1,0 +1,95 @@
+{
+  "episode": "youlong/episodes/2026-10-22T19-29-40_mission",
+  "scope": "standalone ordered-contact trial before odom EMA addition",
+  "order": [
+    "blue",
+    "red",
+    "yellow"
+  ],
+  "contact_results": [
+    {
+      "step": 3,
+      "params": {
+        "x": 11.001,
+        "y": -1.398,
+        "z": 0.72,
+        "class": "blue_stick",
+        "permit_id": "a673f043ba244b20934c63139c066d2f"
+      },
+      "result": {
+        "success": true,
+        "message": "CONTACT",
+        "data": {
+          "contact": {
+            "id": 1,
+            "t": 1792668623.5917566,
+            "color": "blue",
+            "body": "ball",
+            "force_n": 77.474
+          },
+          "ball_drop_verified": false
+        }
+      }
+    },
+    {
+      "step": 11,
+      "params": {
+        "x": 13.487,
+        "y": -2.073,
+        "z": 0.72,
+        "class": "red_stick",
+        "permit_id": "51efce9ccb604a94bb01d4085afe6c4c"
+      },
+      "result": {
+        "success": true,
+        "message": "CONTACT",
+        "data": {
+          "contact": {
+            "id": 2,
+            "t": 1792668697.2272325,
+            "color": "red",
+            "body": "ball",
+            "force_n": 49.309
+          },
+          "ball_drop_verified": false
+        }
+      }
+    },
+    {
+      "step": 19,
+      "params": {
+        "x": 11.801,
+        "y": 4.298,
+        "z": 0.72,
+        "class": "yellow_stick",
+        "permit_id": "4209e720f8fc415a8462bca1007c34e5"
+      },
+      "result": {
+        "success": true,
+        "message": "CONTACT",
+        "data": {
+          "contact": {
+            "id": 4,
+            "t": 1792668778.7561908,
+            "color": "yellow",
+            "body": "ball",
+            "force_n": 31.863
+          },
+          "ball_drop_verified": false
+        }
+      }
+    }
+  ],
+  "final": {
+    "kind": "final",
+    "parsed_action": {
+      "final": {
+        "status": "success",
+        "report": "Standalone blue-red-yellow flare contacts verified; gate/drum tasks were not run. Ball dislodgement was not scored."
+      }
+    },
+    "thought": "",
+    "ts": "2026-10-22T19:33:18.969+08:00"
+  },
+  "ball_drop_verified": false
+}

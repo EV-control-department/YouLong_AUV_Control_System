@@ -1,0 +1,83 @@
+{
+  "run": "youlong/runs/20261022_225910_143367",
+  "episode": "youlong/episodes/2026-10-22T22-59-25_mission",
+  "final": false,
+  "final_decision": {},
+  "elapsed_s": 374.2,
+  "phase": "cross",
+  "gate_traversals": 1,
+  "blue_hover_checkpoints": 1,
+  "flare_completed": [],
+  "steps": 25,
+  "actions": 25,
+  "model_calls": 23,
+  "phase_authorizations": 13,
+  "local_continuations": 2,
+  "model_latency_s": 99.05,
+  "guard_overrides": 9,
+  "skills": {
+    "move_body": {
+      "calls": 13,
+      "wall_s": 186.74466061592102
+    },
+    "turn_body": {
+      "calls": 3,
+      "wall_s": 11.333119869232178
+    },
+    "wait": {
+      "calls": 2,
+      "wall_s": 0.6175694465637207
+    },
+    "travel_world": {
+      "calls": 1,
+      "wall_s": 41.07150888442993
+    },
+    "align_to_class": {
+      "calls": 1,
+      "wall_s": 11.049123525619507
+    },
+    "hold": {
+      "calls": 5,
+      "wall_s": 0.17175626754760742
+    }
+  },
+  "alignments": [
+    {
+      "success": true,
+      "code": "ALIGNED",
+      "steps": 200,
+      "updates": 200,
+      "requested_updates": 200,
+      "measurement_frames": 130,
+      "completion_basis": "target_updates",
+      "filtered_target_xy": [
+        23.350115895223833,
+        -4.66917971134709
+      ],
+      "travelled_m": 0.55,
+      "elapsed_s": 11.038
+    }
+  ],
+  "contacts": [],
+  "failures": [],
+  "gate_reviews": [
+    {
+      "version": "2026-10-21.1",
+      "ok": false,
+      "decision": "hold",
+      "reason": "classifier output invalid or truncated",
+      "model": "Qwen/Qwen3.5-9B",
+      "latency_ms": 7358.2,
+      "usage": {
+        "prompt_tokens": 2752,
+        "completion_tokens": 204,
+        "total_tokens": 2956
+      },
+      "image_sha256": "2edb69ea6a263f225086e13da1c705e7d44844a906322e965dc7b87a6384db15",
+      "reasoning_requested": false,
+      "reasoning_returned": false,
+      "accepted": false
+    }
+  ],
+  "final_hold_verified": false
+}

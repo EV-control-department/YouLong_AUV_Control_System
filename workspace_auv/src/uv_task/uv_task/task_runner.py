@@ -10,21 +10,30 @@ import glob
 import json
 import math
 import os
+import select
+import signal
+import sys
 import threading
 import time
 from collections import deque
 
 import numpy as np
 import rclpy
+import rclpy.signals
 from ament_index_python.packages import get_package_share_directory
-from rclpy.action import ActionClient
+from rclpy.action import ActionClient, ActionServer, CancelResponse, GoalResponse
+from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from std_msgs.msg import Float32, UInt8
+from sensor_msgs.msg import Image
+from rclpy.qos import qos_profile_sensor_data
+from uv_task.alignment import align_down
+from uv_task.stereo_alignment import triangulate,single_eye_target
 from std_srvs.srv import Trigger
 
 from zit6_interfaces.msg import ZitPushrod, ZitStatus
 
-from uv_msgs.action import BasicMotion
+from uv_msgs.action import BasicMotion, ExecuteSkill
 from uv_msgs.msg import DetectionArray, ObjectPositionArray, PoseInfo, TaskStatus
 from uv_msgs.srv import ExecTask, RunTask
 
@@ -37,14 +46,127 @@ from uv_task.arrow_surfacer import ArrowSurfacer
 from uv_task.line_follower import LineFollower, _apply_body_delta
 
 
+def _cmd_type_names() -> dict:
+    """``cmd_type`` 值 -> 名字，**从 action 定义自动反查**。
+
+    Same helper as ``uv_control.basic_motion.cmd_type_names`` (kept local because
+    ``uv_task`` does not depend on ``uv_control`` -- they are sibling packages,
+    see ``docs/architecture/node_dependency.md``).  Both derive the mapping from
+    the generated ``BasicMotion.Goal`` constants, so adding a command to
+    ``BasicMotion.action`` needs no edit here; a hand-written map in this file
+    used to be a second place to forget (logs said ``UNKNOWN(7)``).
+    """
+    return {
+        value: name
+        for name in dir(BasicMotion.Goal)
+        if name.isupper() and isinstance((value := getattr(BasicMotion.Goal, name)), int)
+    }
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 状态指示灯（规范：docs/interfaces/indicator_light.md）
+# ═════════════════════════════════════════════════════════════════════════════
+#
+# 这一版只做**基础设施**：状态机 + 20 Hz 灯语定时器。**没有任何任务实装它** ——
+# 每个任务开头会先把状态置为 OCCUPIED（灯交给任务自己管），所以现有行为一字未变。
+#
+# 为什么默认是 OCCUPIED：不这样就必须一次性把所有任务处理器改完，否则会出现
+# 「状态机在闪 + 任务也在闪」的双写者。有了它，迁移可以停在任何中间点。
+
+#: 任务占用（**默认态**）：状态机不碰灯，任务处理器经 `set_light()` 直通点灯。
+INDICATOR_OCCUPIED = 'occupied'
+#: 未运行/已跑完/已停止 —— 状态机主动点「灭」。
+INDICATOR_OFF = 'off'
+#: 发车前的人员安全提示（灯语由 `_start_sequence` 自己跑，状态机不驱动）。
+INDICATOR_PRESTART = 'prestart'
+#: 正在转移到下一个任务地点。
+INDICATOR_TRANSIT = 'transit'
+#: 已在任务点，正在寻找目标。
+INDICATOR_SEARCHING = 'searching'
+#: 已找到目标，正在对准。
+INDICATOR_ALIGNING = 'aligning'
+#: 正在作业。
+INDICATOR_WORKING = 'working'
+#: 该任务超时/失败被跳过（红快闪 SKIPPED_DURATION 秒）。
+INDICATOR_SKIPPED = 'skipped'
+
+#: 定时器周期 [s]：20 Hz。快闪半周期 100 ms，即每个相位有 2 个采样点。
+INDICATOR_TICK = 0.05
+#: 慢闪半周期 [s]：500 ms 亮 / 500 ms 灭（1 Hz）。
+SLOW_HALF = 0.5
+#: 快闪半周期 [s]：100 ms 亮 / 100 ms 灭（5 Hz）。
+FAST_HALF = 0.1
+#: `SKIPPED` 红快闪持续时长 [s]（规范 §4.2）。
+SKIPPED_DURATION = 3.0
+#: “转移途中识别到目标”绿快闪的默认持续时长 [s]。
+DETECT_DURATION = 2.0
+
+
+def indicator_pattern(state: str, elapsed: float, detect_active: bool = False):
+    """给定状态与相位，返回该显示的颜色名；``None`` = **定时器不驱动这个状态**。
+
+    纯函数（无 ROS、无状态），因此灯语表可以直接离线测。返回颜色名而不是字节，
+    是为了让「灯语」与「协议取值」两件事分开：字节映射只在 `_COLOR_BYTE` 一处。
+
+    Args:
+        state: ``INDICATOR_*`` 之一。
+        elapsed: 进入该状态以来经过的秒数。
+        detect_active: ``TRANSIT`` 中「识别到目标物体」是否生效（规范 §4.3 子事件）。
+
+    Returns:
+        ``'off'`` / ``'red'`` / ``'green'`` / ``'yellow'``，或 ``None`` 表示
+        「此状态下灯归任务处理器管，状态机不要发」(``OCCUPIED`` / ``PRESTART``)。
+    """
+    if state == INDICATOR_TRANSIT:
+        if detect_active:
+            return 'green' if int(elapsed / FAST_HALF) % 2 == 0 else 'off'
+        # 黄绿交替慢闪：两个颜色各占一个半周期，中间不留灭的间隔
+        return 'yellow' if int(elapsed / SLOW_HALF) % 2 == 0 else 'green'
+    if state == INDICATOR_SEARCHING:
+        return 'yellow' if int(elapsed / SLOW_HALF) % 2 == 0 else 'off'
+    if state == INDICATOR_ALIGNING:
+        return 'green' if int(elapsed / SLOW_HALF) % 2 == 0 else 'off'
+    if state == INDICATOR_WORKING:
+        return 'green'
+    if state == INDICATOR_SKIPPED:
+        return 'red' if int(elapsed / FAST_HALF) % 2 == 0 else 'off'
+    if state == INDICATOR_OFF:
+        return 'off'
+    # OCCUPIED / PRESTART / 未知：不驱动
+    return None
+
+
+#: Tasks that the **automated** ``/task/execute`` entry (used by the LLM agent)
+#: must not expose.  ``/task/exec`` (human debug) still allows all of them.
+#: Rationale: the agent prompt promises "no direct thrust/velocity", and
+#: irreversible manipulator/competition handlers are not part of the v1 motion
+#: envelope.  See docs/agent/review_response_round2.md (finding 2).
+AGENT_DENIED_TASKS = frozenset({
+    'start',
+    'bforce', 'wforce', 'bvelocity', 'wvelocity',
+    'follow_line', 'arrow_surface', 'drop_beacon', 'take_water_sample',
+    'get_sample', 'release_sampler',
+})
+
+
 class TaskRunnerNode(Node):
     """Task runner: JSON task loader and sequential executor."""
 
     # ── 灯光常量 (/zit6/cmd/light) ─────────────────────────────────
+    # 值定义见 docs/interfaces/indicator_light.md §2：0 灭 / 1 红 / 2 绿 / 3 黄。
+    # ⚠️ 2=绿、3=黄（2026-10-13 实机确认；`mcu_sim` 与 `topic_contract.md` 曾把这两者写反）。
     LIGHT_OFF = 0
     LIGHT_YELLOW = 3
     LIGHT_GREEN = 2
     LIGHT_RED = 1
+
+    #: 颜色名 → 字节。`indicator_pattern()`（纯函数）只说颜色名，只有这一处翻成协议字节。
+    _COLOR_BYTE = {
+        'off': LIGHT_OFF,
+        'red': LIGHT_RED,
+        'green': LIGHT_GREEN,
+        'yellow': LIGHT_YELLOW,
+    }
 
     # ── 舵机角度 (/zit6/cmd/servo, rad) ────────────────────────────
     ANGLE_DROP_BEACON = 90       #   投信标
@@ -88,12 +210,36 @@ class TaskRunnerNode(Node):
         self._debug_executing = False
         self._debug_timeout = -1.0
 
+        # ── /task/execute action（uv_msgs/ExecuteSkill）────────────
+        # 与 /task/exec 互斥：两条路径都会写 `self.running`/`self.stopped` 和
+        # `_cmd_*`，并发跑会互相踩。`_action_executing` 在 **goal_callback**
+        # 里就置位（不是 execute_callback），因为两次回调之间隔着一次 DDS
+        # 往返 —— 不提前占位的话两个并发 goal 都能通过忙碌检查。
+        self._action_executing = False
+        self._action_task_name = None
+        #: 本次 action goal 的 cancel 是否已到达（cancel 可能比 execute 先到；
+        #: 只靠 `goal_handle.is_cancel_requested` 不够，因为 rclpy 在
+        #: cancel_callback 返回**之后**才把状态置为 CANCELING）。
+        self._execute_cancel_requested = False
+        #: /task/execute 的任务级 timeout 覆盖（>0 生效；-1 = 不覆盖）。
+        self._task_timeout_override = -1.0
+        #: /task/execute（Agent）执行期间置位：BasicMotion goal 超时必须收尾为
+        #: 原地保持，不能让 MCU 继续追最后目标（round-2 finding 6）。
+        self._task_hold_on_timeout = False
+        self._last_action_code = 0
+        self._last_action_message = ''
+        self._last_action_final_pose = []
+        self._execute_lock = threading.Lock()
+        #: 退出收尾已开始：execute_callback 不得再把 stopped 复位。
+        self._shutdown_requested = False
+
         # Camera parameters (used by LineFollower sub-task via get_parameter)
         self.declare_parameter('down_image_width', 1280.0)
         self.declare_parameter('down_image_height', 960.0)
 
         # _align_to_class 对准的 EMA 平滑系数 (1.0=无滤波, 0.1=强平滑)
         self.declare_parameter('align_ema_alpha', 0.08)
+        self.declare_parameter('align_camera_offset_z',0.0645)
 
         # Task map (shared by _execute_task and _exec_task_cb)
         self.task_map = {
@@ -128,6 +274,13 @@ class TaskRunnerNode(Node):
             'btravelz': self._task_btravelz,
             'btravelxy': self._task_btravelxy,
             'btravelxyz': self._task_btravelxyz,
+            # 速度 / 推力 / STAY（2026-10-12）。这些命令既不阻塞到某一点，也不
+            # 更新 `_cmd_*` 位置跟踪（见各自的 docstring）。
+            'bvelocity': self._task_bvelocity,
+            'wvelocity': self._task_wvelocity,
+            'bforce': self._task_bforce,
+            'wforce': self._task_wforce,
+            'stay': self._task_stay,
             'navigate': self._task_navigate,
             'wait': self._task_wait,
             'follow_line': self._task_follow_line,
@@ -153,6 +306,9 @@ class TaskRunnerNode(Node):
         self.create_subscription(
             PoseInfo, '/basic_motion/pose_info', self._pose_cb, 10)
 
+        self._alignment_image_size=None
+        self.create_subscription(Image,'/auv/down_cam/stitched',self._alignment_image_cb,qos_profile_sensor_data)
+
         # ZIT6 MCU 状态 (status check 用)
         self._mcu_status = ZitStatus()
         self._mcu_status_rcvd = False
@@ -161,7 +317,7 @@ class TaskRunnerNode(Node):
 
         # Publishers
         self.pub_status = self.create_publisher(TaskStatus, '/task/status', 10)
-        self.pub_light = self.create_publisher(UInt8, '/zit6/cmd/light', 10)
+        self.pub_light = self.create_publisher(UInt8, '/indicator/task_light', 10)
         self.pub_servo = self.create_publisher(Float32, '/zit6/cmd/servo', 10)
         self.pub_pushrod = self.create_publisher(ZitPushrod, '/zit6/cmd/pushrod', 10)
 
@@ -170,11 +326,35 @@ class TaskRunnerNode(Node):
         self.create_service(Trigger, '/task/stop', self._stop_task_cb)
         self.create_service(ExecTask, '/task/exec', self._exec_task_cb)
 
+        # ── Action server: /task/execute（阻塞执行 + 结果回传）────────
+        # `execute_callback` 里同步跑完 task_map 的一个任务并在执行期间轮询
+        # BasicMotion 的 future；这只有在 MultiThreadedExecutor（见 `main`）
+        # 下才安全：另一条执行器线程继续处理订阅/服务，否则 future 永远不
+        # 完成、任务会卡死。
+        self._execute_server = ActionServer(
+            self, ExecuteSkill, '/task/execute',
+            execute_callback=self._execute_skill_cb,
+            goal_callback=self._execute_goal_cb,
+            cancel_callback=self._execute_cancel_cb,
+        )
+
         # Status timer
         self.create_timer(0.5, self._publish_status)
 
+        # ── 状态指示灯 ────────────────────────────────────────────
+        # 默认 OCCUPIED：状态机不发灯，任务经 set_light() 直通 —— 与改造前完全一致。
+        # 详见 docs/interfaces/indicator_light.md
+        self._indicator_lock = threading.Lock()
+        self._indicator_state = INDICATOR_OCCUPIED
+        self._indicator_since = time.monotonic()
+        self._indicator_detect_until = 0.0
+        self._indicator_last_byte = None       # 上次真正发出的字节（变化才发）
+        self._indicator_legacy_warned = set()  # 非 OCCUPIED 下被丢弃的 set_light 调用点
+        self.create_timer(INDICATOR_TICK, self._indicator_tick)
+
         self.get_logger().info('TaskRunner node started')
         self.get_logger().info(f'Debug mode: {self._debug_mode}')
+        self.get_logger().info(f'指示灯状态机初始: {self._indicator_state}')
 
     def _objects_cb(self, msg: ObjectPositionArray):
         self.objects = msg
@@ -226,21 +406,136 @@ class TaskRunnerNode(Node):
         best = min(candidates, key=lambda e: abs(e[0] - t_target))
         return best[1:]
 
+    def _sync_cmd_from_pose(self, max_age: float = 0.5) -> bool:
+        """用**最新一帧 PoseInfo** 覆盖本地命令位姿跟踪 ``_cmd_*``。
+
+        ``_cmd_*`` 是 task_runner 自己的"最后命令位置"估计（步进/SET 成功时
+        累加），在单次 `/task/exec` 里够用；但 Agent 走 `/task/execute` 连续
+        执行多个技能时，两条命令之间的实际位置 ≈ 上一条的结果，单靠累加会
+        漂。每帧 PoseInfo 的 ``robot_*`` 已经是 **odom 系**（basic_motion 在
+        ``_pos_cb`` 里用 START 原点把 map 位姿转过去），与 ``_cmd_*`` 同系，
+        所以可以直接覆盖。
+
+        新鲜度按 ROS 时刻比较（``stamp`` 是 basic_motion 收到
+        ``/zit6/state/pos`` 的时刻，30 Hz）：与节点时钟差 > ``max_age`` 时
+        返回 False，调用方必须据此返回 ``not_ready`` 而不是拿过期位姿当
+        当前位置 —— 后者会让下一个相对/单轴任务的起点错到几米外。
+        """
+        with self._perception_lock:
+            if not self._pose_buffer:
+                return False
+            stamp, x, y, z, _roll, _pitch, yaw = self._pose_buffer[-1]
+
+        age = self.get_clock().now().nanoseconds * 1e-9 - stamp
+        if abs(age) > max_age:
+            return False
+
+        self._cmd_x, self._cmd_y, self._cmd_z, self._cmd_yaw = (
+            float(x), float(y), float(z), float(yaw))
+        self.get_logger().info(
+            f'状态同步: cmd_pose=({self._cmd_x:.2f}, {self._cmd_y:.2f}, '
+            f'{self._cmd_z:.2f}, {self._cmd_yaw:.1f}°) '
+            f'(PoseInfo age={age * 1000.0:+.0f}ms)')
+        return True
+
     def _mcu_status_cb(self, msg: ZitStatus):
         self._mcu_status = msg
         self._mcu_status_rcvd = True
 
+    # ── 状态指示灯状态机 ───────────────────────────────────────────
+    # 规范：docs/interfaces/indicator_light.md
+    #
+    # 两个互斥的发射路径（§6.2）：OCCUPIED 下由任务处理器经 set_light() 直通；
+    # 其它状态下**只有** 20 Hz 定时器发，任务侧的 set_light() 被丢弃并首次告警。
+    # 任一时刻只有一个发射方，所以「单一写者」纪律没有被破坏 —— 它只是把
+    # 「谁能发」从代码位置改成了显式模式。
+
+    def _publish_light(self, color: int, label: str) -> None:
+        """真正发布灯光字节的**唯一**出口（直通路径与定时器都走这里）。"""
+        self.pub_light.publish(UInt8(data=int(color)))
+
+    def set_indicator(self, state: str) -> None:
+        """切换指示灯状态（幂等：重复设置同一状态不重启动画相位）。
+
+        `OCCUPIED` 表示把灯交还给当前任务处理器（默认态，见规范 §3）。
+        """
+        with self._indicator_lock:
+            if state == self._indicator_state:
+                return
+            previous = self._indicator_state
+            self._indicator_state = state
+            self._indicator_since = time.monotonic()
+            self._indicator_detect_until = 0.0
+            # 交接后第一拍必须发一次，否则可能停在上一模式留下的颜色上
+            self._indicator_last_byte = None
+        self.get_logger().info(f'指示灯: {previous} → {state}')
+
+    def indicate_detect(self, duration: float = DETECT_DURATION) -> bool:
+        """`TRANSIT` 途中「识别到目标物体」→ 绿快闪 duration 秒。
+
+        规范 §4.3：只在 `TRANSIT` 内生效（其它状态返回 False 并被忽略）。
+        """
+        with self._indicator_lock:
+            if self._indicator_state != INDICATOR_TRANSIT:
+                return False
+            self._indicator_detect_until = time.monotonic() + duration
+        return True
+
+    def _indicator_tick(self) -> None:
+        """20 Hz 灯语定时器。`OCCUPIED` / `PRESTART` 下不发任何东西。"""
+        now = time.monotonic()
+        with self._indicator_lock:
+            state = self._indicator_state
+            elapsed = now - self._indicator_since
+            detect_active = now < self._indicator_detect_until
+
+            # SKIPPED 到时：交还给 OCCUPIED（规范 §5）。现在没有任何任务会自己设
+            # 状态，所以 OCCUPIED 是唯一诚实的落点；将来任务迁移后会立刻覆盖它。
+            if state == INDICATOR_SKIPPED and elapsed >= SKIPPED_DURATION:
+                self._indicator_state = INDICATOR_OCCUPIED
+                self._indicator_since = now
+                self._indicator_last_byte = None
+                self.get_logger().info('指示灯: skipped → occupied（3 s 红快闪结束）')
+                return
+
+            color = indicator_pattern(state, elapsed, detect_active)
+            if color is None:
+                return          # 灯归任务管，定时器让开
+            byte = self._COLOR_BYTE[color]
+            if byte == self._indicator_last_byte:
+                return          # 只在颜色变化时发布：静态灯语（常亮/灭）只发一次
+            self._indicator_last_byte = byte
+        self.pub_light.publish(UInt8(data=int(byte)))
+
     # ── 灯光 / 舵机控制 ────────────────────────────────────────────
 
     def set_light(self, color: int, label: str):
-        msg = UInt8(data=color)
-        self.pub_light.publish(msg)
-        self.get_logger().info(f'💡 LIGHT ON: {label} (value={color})')
+        """旧接口：直通点灯。**只在 `OCCUPIED` 模式下生效**（规范 §6.2）。
+
+        Kept for compatibility: 未迁移的任务处理器继续这么用，行为与改造前一致。
+        一旦某任务迁到显式状态，这里的调用会被**丢弃并按调用点首次告警一次**
+        （只告警一次 —— 20 Hz 的闪烁会把日志刷爆）。
+        """
+        self._publish_legacy_light(int(color), label, f'LIGHT ON: {label} (value={color})')
 
     def light_off(self):
-        msg = UInt8(data=0)
-        self.pub_light.publish(msg)
-        self.get_logger().info('💡 LIGHT OFF')
+        self._publish_legacy_light(0, 'light_off', 'LIGHT OFF')
+
+    def _publish_legacy_light(self, color: int, label: str, log: str) -> None:
+        with self._indicator_lock:
+            state = self._indicator_state
+            if state != INDICATOR_OCCUPIED:
+                first = label not in self._indicator_legacy_warned
+                self._indicator_legacy_warned.add(label)
+        if state != INDICATOR_OCCUPIED:
+            if first:
+                self.get_logger().warn(
+                    f'set_light("{label}") 被忽略：当前指示灯状态为 {state}，'
+                    f'灯由状态机接管。该调用点应迁移到 set_indicator()；'
+                    f'若这个任务确实要自己管灯，先 set_indicator(OCCUPIED)')
+            return
+        self.pub_light.publish(UInt8(data=int(color)))
+        self.get_logger().info(f'💡 {log}')
 
     def set_servo(self, angle_rad: float, label: str):
         msg = Float32(data=float(angle_rad))
@@ -312,24 +607,9 @@ class TaskRunnerNode(Node):
         if lpose is None or rpose is None:
             return None
 
-        lx, ly, lz, lroll, lpitch, lyaw = lpose
-        rx, ry, rz, rroll, rpitch, ryaw = rpose
-        LR = _euler_to_rotation_matrix(lroll, lpitch, lyaw)
-        RR = _euler_to_rotation_matrix(rroll, rpitch, ryaw)
-        lp = np.array([lx, ly, lz])
-        rp = np.array([rx, ry, rz])
-
-        def _ray(px, py, off, R, org):
-            vc = np.array([(px - _DOWN_CX) / _DOWN_FX, (py - _DOWN_CY) / _DOWN_FY, 1.0])
-            vc /= np.linalg.norm(vc)
-            vb = _DOWN_OPTICAL_TO_BODY @ vc
-            vw = R @ vb; vw /= np.linalg.norm(vw)
-            return org + R @ off, vw
-
-        lo, ld_ray = _ray(ld.pixel_x, ld.pixel_y, _DOWN_OFFSET_LEFT, LR, lp)
-        ro, rd_ray = _ray(rd.pixel_x, rd.pixel_y, _DOWN_OFFSET_RIGHT, RR, rp)
-        pos = _ray_intersection_midpoint(lo, ld_ray, ro, rd_ray)
-        return (float(pos[0]), float(pos[1]), float(pos[2])) if pos is not None else None
+        return triangulate((ld.pixel_x,ld.pixel_y),(rd.pixel_x,rd.pixel_y),lpose,rpose,
+                           self._alignment_image_size or (1920,1080),
+                           offset_z=float(self.get_parameter('align_camera_offset_z').value))
 
     def _single_eye_estimate(self, class_id: int):
         """单目兜底：只有单眼看到时，返回机器人位置 + 视野方位偏置（0.1m）。
@@ -364,19 +644,8 @@ class TaskRunnerNode(Node):
         robot = self._robot_pose
         if robot is None:
             return None
-        rx, ry, rz, _, _, ryaw = robot
-
-        # 视野方位 → body 偏置（0.1m）：图像上=前(x+)，图像左=左(y-)
-        dx = det.pixel_x - _DOWN_CX
-        dy = det.pixel_y - _DOWN_CY
-        body_dx = 0.1 if dy < 0 else (-0.1 if dy > 0 else 0.0)
-        body_dy = -0.1 if dx < 0 else (0.1 if dx > 0 else 0.0)
-
-        # body → world
-        yaw = math.radians(ryaw)
-        wx = rx + math.cos(yaw) * body_dx - math.sin(yaw) * body_dy
-        wy = ry + math.sin(yaw) * body_dx + math.cos(yaw) * body_dy
-        return (float(wx), float(wy), float(rz))
+        return single_eye_target((det.pixel_x,det.pixel_y),robot,
+                                 self._alignment_image_size or (1920,1080))
 
     def _search_for_class(self, class_id: int, label: str) -> bool:
         sd = 0; ss = 0.08; sm = 3.0; sp = 0.30; mi = 0.01
@@ -401,50 +670,131 @@ class TaskRunnerNode(Node):
             if sd == 0: ss += sp
         return False
 
+    def _alignment_image_cb(self,msg):
+        self._alignment_image_size=(msg.width//2,msg.height)
+
     def _align_to_class(self, class_id: int, label: str) -> bool:
-        if self._best_down_detection(class_id) is None:
-            self.get_logger().info(f'Align [{label}]: searching...')
-            if not self._search_for_class(class_id, label):
-                return False
-        alpha = float(self.get_parameter('align_ema_alpha').value)
-        filtered = None  # 每个对准任务独立重置
-        for i in range(200):
-            if self.stopped: return False
-            tgt = self._triangulate(class_id)
-            if tgt is None: time.sleep(0.05); continue
-            if filtered is None:
-                filtered = (tgt[0], tgt[1])  # 首帧立即跳过去
-            else:
-                # EMA 低通滤波: 新测量只贡献 alpha, 历史平滑值稳住方向
-                filtered = (
-                    alpha * tgt[0] + (1.0 - alpha) * filtered[0],
-                    alpha * tgt[1] + (1.0 - alpha) * filtered[1],
-                )
-            self._send_action_goal(BasicMotion.Goal.SET,
-                [filtered[0], filtered[1], self._cmd_z, self._cmd_yaw],
-                'xy', timeout=0.02, quiet=True)
-            self._cmd_x = filtered[0]; self._cmd_y = filtered[1]
-            self.get_logger().info(
-                f'Align [{label}]: #{i}靠近，raw=({tgt[0]:.2f},{tgt[1]:.2f}) '
-                f'filt=({filtered[0]:.2f},{filtered[1]:.2f})')
-        self.get_logger().info(f'Align [{label}]: complete')
-        return True
+        """Track stereo target estimates with 200 continuous SET target updates."""
+        def pose():
+            with self._perception_lock:
+                if not self._pose_buffer or time.time()-self._pose_buffer[-1][0]>.5:return None
+                p=self._pose_buffer[-1]
+                return (p[1],p[2],p[3],p[6])
+        def target():
+            point=self._triangulate(class_id)
+            if point is None:return None
+            now=time.monotonic()
+            with self._perception_lock:
+                entries=[(camera,t,msg) for camera,(t,msg) in self._down_detections.items() if now-t<=.6]
+            if not entries:return None
+            return dict(target_xy=list(point[:2]),
+                        frame_id=tuple((camera,msg.header.stamp.sec,msg.header.stamp.nanosec) for camera,t,msg in entries),
+                        age_s=max(now-t for _,t,_ in entries))
+        def move(point,remaining):
+            ok,_=self._send_action_goal(BasicMotion.Goal.SET,list(point),'xyzrz',
+                                        timeout=min(remaining,2.),quiet=True,update_only=True)
+            if ok:self._cmd_x,self._cmd_y,self._cmd_z,self._cmd_yaw=point
+            return ok
+        def hold():
+            ok,_=self._send_action_goal(BasicMotion.Goal.STAY,[0,0,0,0],timeout=2.)
+            return ok
+        previous=self._indicator_state
+        self.set_indicator(INDICATOR_ALIGNING)
+        try:
+            result=align_down(target,pose,move,hold,cancelled=lambda:self.stopped,
+                              timeout_s=60.,updates=200,depth=self._cmd_z,
+                              alpha=float(self.get_parameter('align_ema_alpha').value))
+            self.get_logger().info(f'Align [{label}]: {result}')
+            return result['success']
+        finally:self.set_indicator(previous)
 
     # ========================================================================
     # Task loading
     # ========================================================================
 
+    def validate_tasks(self, tasks, source: str) -> list:
+        """Check a loaded task list; return a list of human-readable problems.
+
+        Called at startup and before every `/task/run`, so a typo'd task name is
+        caught **on the bench** rather than mid-run.  Why it matters: an unknown
+        ``name`` used to be a single ``warn`` at execution time and then the list
+        kept going (a failed task does not abort the list -- that is deliberate,
+        see ``run_task_list``), so the AUV would silently skip a step and every
+        later command would run from a stale ``_cmd_*`` estimate.
+
+        Only the cheap, unambiguous checks live here.  Per-task required params
+        are *not* checked: each handler reads its own keys and a missing one is
+        already caught by ``run_task_list``'s ``except`` (logged as an exception
+        and the list continues).
+        """
+        problems = []
+        if not isinstance(tasks, list):
+            problems.append(f'{source}: "tasks" 必须是数组，实际是 {type(tasks).__name__}')
+            return problems
+
+        for i, task in enumerate(tasks):
+            where = f'{source}: tasks[{i}]'
+            if not isinstance(task, dict):
+                problems.append(f'{where} 不是对象（{type(task).__name__}）')
+                continue
+            name = task.get('name')
+            if not isinstance(name, str) or not name:
+                problems.append(f'{where} 缺少非空字符串 "name"')
+                continue
+            if name not in self.task_map:
+                valid = ', '.join(sorted(self.task_map))
+                problems.append(
+                    f'{where}: 未知任务 "{name}"。可用: {valid}')
+            params = task.get('params', {})
+            if params is not None and not isinstance(params, dict):
+                problems.append(
+                    f'{where} ("{name}") 的 "params" 必须是对象，'
+                    f'实际是 {type(params).__name__}')
+        return problems
+
     def load_tasks(self, path: str) -> list:
-        """Load task list from JSON file."""
-        if not os.path.exists(path):
+        """Load and **validate** a task list. Never raises; returns [] on any problem.
+
+        Returning ``[]`` instead of raising is deliberate: this is called from
+        ``main()`` and from the ``/task/run`` service callback, and an exception
+        in a service callback means the client never gets a response (it hangs
+        until its own timeout) with no useful error.  A malformed file now
+        produces an actionable log line and ``success=False`` with the reason.
+        """
+        try:
+            with open(path, 'r') as f:
+                data = json.load(f)
+        except FileNotFoundError:
             self.get_logger().error(f'Task file not found: {path}')
             return []
+        except json.JSONDecodeError as e:
+            self.get_logger().error(
+                f'Task file is not valid JSON: {path}\n'
+                f'  {e.msg} (line {e.lineno}, column {e.colno})')
+            return []
+        except OSError as e:
+            self.get_logger().error(f'Cannot read task file {path}: {e}')
+            return []
 
-        with open(path, 'r') as f:
-            data = json.load(f)
+        if not isinstance(data, dict):
+            self.get_logger().error(
+                f'Task file {path}: 根节点必须是对象 {{"tasks": [...]}}，'
+                f'实际是 {type(data).__name__}')
+            return []
+        if 'tasks' not in data:
+            self.get_logger().error(f'Task file {path}: 缺少 "tasks" 键')
+            return []
 
-        tasks = data.get('tasks', [])
-        self.get_logger().info(f'Loaded {len(tasks)} tasks from {path}')
+        tasks = data['tasks']
+        problems = self.validate_tasks(tasks, path)
+        if problems:
+            self.get_logger().error(
+                f'Task file {path} 校验未通过（{len(problems)} 处），拒绝加载：')
+            for p in problems:
+                self.get_logger().error(f'  · {p}')
+            return []
+
+        self.get_logger().info(f'Loaded {len(tasks)} tasks from {path} (validated)')
         return tasks
 
     # ========================================================================
@@ -493,41 +843,82 @@ class TaskRunnerNode(Node):
             self.get_logger().warn(f'Unknown task: {name}')
             return False
 
+        # 每个任务都从 OCCUPIED 开始：把灯交还给本任务处理器。
+        # 这样**未迁移的任务行为与改造前完全一致**，而且任务可以假设"灯是我的"，
+        # 不受上一个任务或调试时手动设置的状态影响（规范 §3 的默认态）。
+        # 这是目前唯一一处状态机接入点 —— 任务内部一律还没实装。
+        self.set_indicator(INDICATOR_OCCUPIED)
+
         return handler(params)
 
     # ========================================================================
     # Action helper
     # ========================================================================
 
+    def _cancel_goal(self, goal_handle, why: str) -> bool:
+        """取消一个 action goal；返回是否真的发出了取消请求。
+
+        **取消只能在 goal handle 上做**。rclpy Jazzy 的 `ActionClient` 既没有
+        `async_cancel_goal` 也没有 `cancel_goal_async` —— 客户端侧根本没有取消 API
+        （见 `_stop_task_cb` 的注释与 B23）。所以统一走这里，避免再有人写出
+        `self._action_client.<something>` 那种永远不会生效的调用。
+
+        未接受的 goal 不需要取消（服务端没有它）。重复取消是安全的：服务端会
+        回一个空的取消列表，不是错误。
+        """
+        if goal_handle is None:
+            return False
+        if not getattr(goal_handle, 'accepted', True):
+            return False
+        try:
+            goal_handle.cancel_goal_async()
+            self.get_logger().info(f'已请求取消 action goal（{why}）')
+            return True
+        except Exception as exc:
+            self.get_logger().error(f'取消 action goal 失败（{why}）: {exc}')
+            return False
+
     def _send_action_goal(self, cmd_type, target, axes='', timeout=60.0,
-                          quiet=False):
+                          quiet=False, duration=0.0,update_only=False):
         """Send a BasicMotion action goal and wait for completion (blocking).
 
         Polls the future in a loop since this runs in a daemon thread while
         the main thread's SingleThreadedExecutor processes DDS events.
 
         Args:
-            cmd_type: BasicMotion.Goal.{START,SET,WMOVE,BMOVE,WTRAVEL,BTRAVEL}
-            target: list of 4 floats [x, y, z, yaw] (yaw in degrees)
+            cmd_type: BasicMotion.Goal.{START,SET,WMOVE,BMOVE,WTRAVEL,BTRAVEL,
+                WVELOCITY,BVELOCITY,WFORCE,BFORCE,STAY}
+            target: list of 4 floats [x, y, z, yaw] (yaw in degrees; for the
+                velocity commands it is **deg/s** and for force it is ``Mz``)
             axes: which axes to move (empty = all)
             timeout: max time in seconds (0 = server default 60s)
             quiet: if True, suppress per-goal INFO logs (errors still logged)
+            duration: seconds to hold a velocity/force command before the server
+                settles back to a position hold (0 = fall back to ``timeout``,
+                then to the server's DEFAULT_DURATION).  Ignored elsewhere.
 
         Returns:
             (success: bool, message: str)
         """
-        type_names = {1: 'WMOVE', 2: 'BMOVE', 3: 'SET', 4: 'WTRAVEL', 5: 'BTRAVEL', 6: 'START'}
-        type_name = type_names.get(cmd_type, f'UNKNOWN({cmd_type})')
+        type_name = _cmd_type_names().get(cmd_type, f'UNKNOWN({cmd_type})')
 
         # Debug mode timeout override
         effective_timeout = timeout
         if self._debug_timeout > 0:
             effective_timeout = self._debug_timeout
+        # /task/execute 的任务级覆盖：规范要求 goal.timeout 覆盖该任务内**所有**
+        # goal 的 timeout（包括 wtravelxy 的 120 s、速度任务的 duration 回退等）。
+        # 与 `_debug_timeout` 互斥（两条入口互相拒绝），所以谁最后生效都一样；
+        # 放在后面是为了让语义"任务级 > 单条命令 > server 默认"读起来一致。
+        if self._task_timeout_override > 0:
+            effective_timeout = self._task_timeout_override
 
         if not quiet:
             t = [f'{v:.2f}' for v in target]
+            extra = f' duration={duration:.1f}s' if duration > 0 else ''
             self.get_logger().info(
-                f'Send goal: {type_name} target=[{", ".join(t)}] timeout={effective_timeout:.0f}s')
+                f'Send goal: {type_name} target=[{", ".join(t)}] '
+                f'timeout={effective_timeout:.0f}s{extra}')
 
         if not self._action_client.wait_for_server(timeout_sec=2.0):
             self.get_logger().error('Action server not available')
@@ -538,20 +929,46 @@ class TaskRunnerNode(Node):
         goal.axes = axes
         goal.target = target
         goal.timeout = float(effective_timeout)
+        goal.duration = float(duration)
+        goal.update_only=bool(update_only)
+        if getattr(self, '_task_hold_on_timeout', False):
+            try:
+                goal.hold_on_timeout = True
+            except AttributeError:
+                pass
 
         send_future = self._action_client.send_goal_async(goal)
         while rclpy.ok() and not self.stopped and not send_future.done():
             time.sleep(0.01)
+
+        # ── R4：从这里开始，**任何**提前 return 都必须先取消已经发出去的 goal ──
+        # 原实现在 `stopped` 分支直接 return，而此时 `send_goal_async` 已经调用过、
+        # goal 可能已被服务端接受，`_active_goal_handle` 却还是 None（句柄要等
+        # response 回来才有）—— 于是 `/task/stop` 找不到它、谁都不会取消，
+        # 船继续走到目标。实测：`/task/stop` 之后 basic_motion 的 `等待到达`
+        # 一路继续了十几秒。
+        if not send_future.done():
+            # stop/退出先到了：给 send 一个短宽限期把响应对回来，好拿到句柄去取消。
+            # 正常情况下 `done()` 早就在第一次循环时就为真，这里不会真的等。
+            grace = time.monotonic() + 1.0
+            while not send_future.done() and time.monotonic() < grace:
+                time.sleep(0.01)
+
+        goal_handle = send_future.result() if send_future.done() else None
+        if goal_handle is not None:
+            self._active_goal_handle = goal_handle
+
         if not rclpy.ok() or self.stopped:
+            self._cancel_goal(goal_handle, '发送期间收到 stop/退出')
+            self._active_goal_handle = None
             if not quiet:
                 self.get_logger().warn(f'Goal interrupted (stopped={self.stopped})')
             return False, 'Stopped'
-        if not send_future.done():
+
+        if goal_handle is None:
             self.get_logger().error('Goal send timeout')
             return False, 'Goal send timeout'
 
-        goal_handle = send_future.result()
-        self._active_goal_handle = goal_handle
         if not goal_handle.accepted:
             self._active_goal_handle = None
             self.get_logger().error(f'Goal rejected by server')
@@ -565,6 +982,9 @@ class TaskRunnerNode(Node):
             time.sleep(0.01)
         self._active_goal_handle = None
         if not rclpy.ok() or self.stopped:
+            # 同一个道理：goal 还在跑，必须取消（`_stop_task_cb` 通常已经取消过一次，
+            # 重复取消在服务端是安全的）。
+            self._cancel_goal(goal_handle, '等待结果期间收到 stop/退出')
             if not quiet:
                 self.get_logger().warn(f'Goal result interrupted (stopped={self.stopped})')
             return False, 'Stopped'
@@ -573,6 +993,15 @@ class TaskRunnerNode(Node):
             return False, 'Result timeout'
 
         result = result_future.result().result
+        try:
+            self._last_action_code = int(getattr(result, 'code', 0))
+            self._last_action_message = str(getattr(result, 'message', ''))
+            self._last_action_final_pose = [float(v) for v in
+                                            (getattr(result, 'final_pose', []) or [])]
+        except Exception:
+            self._last_action_code = 0
+            self._last_action_message = ''
+            self._last_action_final_pose = []
         if not result.success:
             t_str = ', '.join(f'{v:.2f}' for v in target)
             self.get_logger().error(
@@ -597,23 +1026,59 @@ class TaskRunnerNode(Node):
             time.sleep(min(0.1, deadline - time.time()))
         return skip.is_set()
 
+    def _listen_skip(self, skip: threading.Event, done: threading.Event) -> None:
+        """后台监听 stdin 的 Enter，用来跳过启动前准备。
+
+        **为什么不用 `input()`**：`input()` 在一个永不返回的守护线程里会一直
+        持有 stdout/stdin 的 `BufferedReader` 锁，解释器退出时 CPython 拿不到
+        那把锁，直接
+        ``Fatal Python error: _enter_buffered_busy: could not acquire lock for
+        <_io.BufferedReader name='<stdin>'> at interpreter shutdown``
+        → **SIGABRT（exit code -6）**。2026-10-12 实测：只要跑过一次 `start`
+        任务，之后任何一次 Ctrl+C 都是崩溃退出而不是干净退出。
+        改用 `select` + `os.read`：不碰缓冲对象、可超时轮询、`done` 置位即返回。
+        """
+        try:
+            fd = sys.stdin.fileno()
+        except (AttributeError, ValueError, OSError):
+            return          # 没有可用的 stdin（例如 launch 里 stdin 被关闭）
+        while not done.is_set() and not skip.is_set():
+            try:
+                ready, _, _ = select.select([fd], [], [], 0.2)
+            except (OSError, ValueError):
+                return
+            if not ready:
+                continue
+            try:
+                data = os.read(fd, 1024)
+            except OSError:
+                return
+            if not data:
+                return      # stdin 到 EOF
+            if b'\n' in data or b'\r' in data:
+                skip.set()
+                return
+
     def _task_start(self, p: dict) -> bool:
         # ── 后台监听 Enter 键跳过准备 ──
         skip = threading.Event()
+        done = threading.Event()
 
-        def _listen_skip():
-            try:
-                self.get_logger().info('按 回车 跳过检查和准备，直接发车')
-                input()
-                skip.set()
-                self.get_logger().warn('⚠ 跳过准备，直接发车!')
-            except EOFError:
-                pass
-
-        listener = threading.Thread(target=_listen_skip, daemon=True)
+        listener = threading.Thread(
+            target=self._listen_skip, args=(skip, done), daemon=True)
+        self.get_logger().info('按 回车 跳过检查和准备，直接发车')
         listener.start()
+        try:
+            result = self._start_sequence(skip)
+            if skip.is_set():
+                self.get_logger().warn('⚠ 跳过准备，直接发车!')
+            return result
+        finally:
+            done.set()      # 让监听线程尽快退出（否则它会一直等到进程结束）
 
-        self.get_logger().info(f'YouLong_AUV_Control_System 准备启动，请做好拔缆准备')
+    def _start_sequence(self, skip: threading.Event) -> bool:
+        """灯光/等待序列；`skip` 被置位时立刻发车。"""
+        self.get_logger().info('YouLong_AUV_Control_System 准备启动，请做好拔缆准备')
         self.set_light(3, 'LED')
         if self._sleep_or_skip(1, skip):
             return self._do_start()
@@ -948,6 +1413,69 @@ class TaskRunnerNode(Node):
             self._cmd_z += p['dz']
         return success
 
+    # --- 速度 / 推力 / STAY tasks (2026-10-12) ---
+    #
+    # 这几种命令**不更新 `_cmd_x/_cmd_y/_cmd_z/_cmd_yaw`**：task_runner 的位置
+    # 跟踪是"按命令累加"而不是按里程计，而速度/推力命令产生的位移取决于实际
+    # 持续时间与水流/姿态，累加不出来。**因此不要在一条任务列表里把速度命令和
+    # 依赖 `_cmd_*` 的 BMOVE/BTRAVEL 混用** —— 混用会让后者用到过时的起点。
+    # 位置跟踪是既有的有意设计（见 task_runner 顶部注释：实机不发布 AuvState）。
+
+    def _continuous_goal(self, cmd_type, values, p, label):
+        """速度/推力任务的共同外壳：duration 与 timeout 一起给，保证有界。"""
+        duration = float(p.get('duration', p.get('time_out', 0.0)))
+        success, msg = self._send_action_goal(
+            cmd_type, values, p.get('axes', ''),
+            timeout=duration if duration > 0 else 60.0, duration=duration)
+        self.get_logger().info(f'{label}: {msg}')
+        return success
+
+    def _task_bvelocity(self, p: dict) -> bool:
+        """机体系速度保持。params: vx, vy, vz, vyaw(度/秒), duration, axes?
+
+        命令在 ``duration`` 秒后自动收尾为原地保持；被打断（抢占/cancel）也会
+        立刻收尾。所以"前进 3 秒"就是一条任务，不需要拿 SET 微步去凑。
+        """
+        return self._continuous_goal(
+            BasicMotion.Goal.BVELOCITY,
+            [float(p.get('vx', 0.0)), float(p.get('vy', 0.0)),
+             float(p.get('vz', 0.0)), float(p.get('vyaw', 0.0))],
+            p, 'bvelocity')
+
+    def _task_wvelocity(self, p: dict) -> bool:
+        """世界系速度保持（同 ``bvelocity``，但方向不随艇头转）。"""
+        return self._continuous_goal(
+            BasicMotion.Goal.WVELOCITY,
+            [float(p.get('vx', 0.0)), float(p.get('vy', 0.0)),
+             float(p.get('vz', 0.0)), float(p.get('vyaw', 0.0))],
+            p, 'wvelocity')
+
+    def _task_bforce(self, p: dict) -> bool:
+        """机体系推力保持。params: fx, fy, fz, mz, duration, axes?
+
+        力/力矩是"调好增益下的单位"，量纲见 docs/interfaces/service_action_contract.md。
+        """
+        return self._continuous_goal(
+            BasicMotion.Goal.BFORCE,
+            [float(p.get('fx', 0.0)), float(p.get('fy', 0.0)),
+             float(p.get('fz', 0.0)), float(p.get('mz', 0.0))],
+            p, 'bforce')
+
+    def _task_wforce(self, p: dict) -> bool:
+        """世界系推力保持（参数同上）。"""
+        return self._continuous_goal(
+            BasicMotion.Goal.WFORCE,
+            [float(p.get('fx', 0.0)), float(p.get('fy', 0.0)),
+             float(p.get('fz', 0.0)), float(p.get('mz', 0.0))],
+            p, 'wforce')
+
+    def _task_stay(self, p: dict) -> bool:
+        """原地保持：把目标设为当前位姿后立即返回（无 duration，纯 latch）。"""
+        success, msg = self._send_action_goal(
+            BasicMotion.Goal.STAY, [0.0, 0.0, 0.0, 0.0])
+        self.get_logger().info(f'stay: {msg}')
+        return success
+
     # --- Special tasks ---
 
     def _move_to_nearest_object_xy(self, class_id: int) -> bool:
@@ -1125,12 +1653,21 @@ class TaskRunnerNode(Node):
 
     def _stop_task_cb(self, request, response):
         self.get_logger().warn('Service /task/stop: emergency stop')
+        # 先抓句柄再置 stopped：`_send_action_goal` 一看到 stopped 就会往下走并把
+        # `_active_goal_handle` 清空，先置位会让这里读到 None 而漏掉取消。
+        handle = self._active_goal_handle
         self.stopped = True
-        if self._active_goal_handle is not None:
-            self.get_logger().info('Cancelling active action goal')
-            cancel_future = self._action_client.async_cancel_goal(
-                self._active_goal_handle)
-            self._active_goal_handle = None
+        # 修 2026-10-12（B23）：原代码是 `self._action_client.async_cancel_goal(handle)`，
+        # 而 rclpy Jazzy 的 `ActionClient` **根本没有这个方法**（也没有
+        # `cancel_goal_async`）—— 取消只能在 goal handle 上做。原写法每次都抛
+        # AttributeError，在这个服务回调里被 rclpy 记一条日志就吞了，于是
+        # `/task/stop` 一直是"停列表但不停船"：`stopped=True` 让列表不再发新
+        # 命令，可**当前那条 action goal 继续跑到底**。
+        #
+        # 这里只负责"当前已记录"的那条；若 goal 刚发出、句柄还没回来（R4 竞态），
+        # `_send_action_goal` 会在拿到句柄后发现 `stopped` 并自行取消。
+        self._cancel_goal(handle, '/task/stop')
+        self._active_goal_handle = None
         response.success = True
         response.message = 'Tasks stopped'
         return response
@@ -1150,6 +1687,19 @@ class TaskRunnerNode(Node):
                 'Wait for it or call /task/stop.'
             )
             self.get_logger().warn(f'Rejected concurrent /task/exec: {self._debug_task_name}')
+            return response
+
+        if self._action_executing:
+            # `/task/execute` 正在阻塞执行：两者都写 running/stopped/_cmd_*，
+            # 并发跑会让下一条命令从错误的起点出发。
+            response.success = False
+            response.message = (
+                f'/task/execute action is running "{self._action_task_name}". '
+                'Wait for it or cancel it.'
+            )
+            self.get_logger().warn(
+                f'Rejected /task/exec while /task/execute is executing: '
+                f'{self._action_task_name}')
             return response
 
         task_name = request.task_name
@@ -1215,13 +1765,292 @@ class TaskRunnerNode(Node):
             self._debug_timeout = -1.0
 
     # ========================================================================
+    # Action handler: /task/execute (uv_msgs/ExecuteSkill)
+    # ========================================================================
+    #
+    # 与 /task/exec 的区别：/task/exec 是"立即返回 + 成败只能看日志"的调试
+    # 服务；/task/execute 是阻塞到任务结束、把 success/message/data_json 回传
+    # 的 action —— Agent 需要知道每个技能到底成没成。两条路径共用
+    # `_execute_task`/`task_map`，通过 `_action_executing`/`_debug_executing`
+    # 互斥，避免并发写 `running`/`stopped`/`_cmd_*`。
+
+    def _execute_busy_reason(self) -> str:
+        """当前不能接受 /task/execute 的原因；空闲返回空串。"""
+        if self._action_executing:
+            return f'task action already executing ({self._action_task_name})'
+        if self._debug_executing:
+            return f'/task/exec is executing ({self._debug_task_name})'
+        if self.running:
+            return 'task list is running'
+        return ''
+
+    def _execute_goal_cb(self, goal_request):
+        """goal_callback：忙碌 ⇒ REJECT；否则**提前占位**并 ACCEPT。"""
+        with self._execute_lock:
+            reason = self._execute_busy_reason()
+            if not reason:
+                self._action_executing = True
+                self._action_task_name = goal_request.skill_name
+                self._execute_cancel_requested = False
+        if reason:
+            self.get_logger().warn(
+                f'/task/execute 拒绝 "{goal_request.skill_name}": busy — {reason}')
+            return GoalResponse.REJECT
+        self.get_logger().info(
+            f'/task/execute ACCEPT: skill="{goal_request.skill_name}" '
+            f'timeout={goal_request.timeout:.1f}s')
+        return GoalResponse.ACCEPT
+
+    def _execute_cancel_cb(self, goal_handle):
+        """cancel_callback：置 stopped 并取消当前 BasicMotion goal，然后 ACCEPT。"""
+        self.get_logger().warn(
+            f'/task/execute cancel 请求: "{goal_handle.request.skill_name}"')
+        # 与 /task/stop 同一套（B23）：先抓句柄再置 stopped，否则
+        # `_send_action_goal` 可能已经清空句柄，这里就漏掉取消。
+        # 锁内只做标志位：cancel 可能比 execute_callback 先到，execute 起跑时
+        # 必须能看见"已经取消了"，不能把 stopped 复位后再跑一整条任务。
+        with self._execute_lock:
+            handle = self._active_goal_handle
+            self._execute_cancel_requested = True
+            self.stopped = True
+        self._cancel_goal(handle, '/task/execute cancel')
+        return CancelResponse.ACCEPT
+
+    def _publish_execute_feedback(self, goal_handle, progress: float,
+                                  state: str, detail: dict = None) -> None:
+        """发 /task/execute feedback；任何异常都只告警，绝不影响任务执行。"""
+        try:
+            feedback = ExecuteSkill.Feedback()
+            feedback.progress = float(progress)
+            feedback.state = str(state)
+            feedback.detail_json = json.dumps(detail or {}, ensure_ascii=False)
+            goal_handle.publish_feedback(feedback)
+        except Exception as exc:       # 客户端提前断开等
+            self.get_logger().warn(f'/task/execute feedback 发送失败: {exc}')
+
+    @staticmethod
+    def _pop_timeout_override(params: dict) -> float:
+        """取出并移除 params 里的任务级 ``timeout_s`` 覆盖；非法/<=0 返回 -1。
+
+        放在 params 里是为了让 JSON 任务清单也能表达超时（Agent 用
+        ``/task/execute`` 时通常是 ``goal.timeout`` 优先，spec §3）。取出来就
+        **移除**，避免 task handler 把它当成自己的参数读到。
+        """
+        value = params.pop('timeout_s', -1.0)
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            return -1.0
+        return value if value > 0 else -1.0
+
+    def _execute_skill_cb(self, goal_handle):
+        """execute_callback：**阻塞**执行一个 task_map 任务并回传结果。
+
+        本回调在 MultiThreadedExecutor 下独占一条执行器线程（见 ``main``），
+        订阅/服务/定时器由其它线程继续处理，所以 ``_send_action_goal`` 里
+        轮询 BasicMotion future 的循环能正常推进。
+
+        Result 语义（``docs/agent/mvp_interfaces.md`` §3）：
+
+        * ``success/message=""``：任务 handler 返回 True；
+        * ``message="failed:<原因>"``：handler 返回 False / 未知任务 / 参数 JSON
+          非法 / 执行中抛异常；
+        * ``message="cancelled"``：收到 cancel（cancel_callback 已置 stopped 并
+          取消了当前 BasicMotion goal，handler 的轮询循环会退出）；
+        * ``message="not_ready"``：执行前最新 PoseInfo 超时（>0.5 s），无法把
+          ``_cmd_*`` 同步到真实位置，拒绝执行（避免相对任务从错误起点出发）。
+        * ``data_json={"task":..., "elapsed_s":..., [\"reason\":...]}``。
+        """
+        request = goal_handle.request
+        name = request.skill_name
+        params_json = request.params_json
+        goal_timeout = float(request.timeout)
+        started = time.monotonic()
+        data = {'task': name}
+        result = ExecuteSkill.Result()
+
+        def finish(success: bool, message: str,
+                   terminal: str = 'abort') -> ExecuteSkill.Result:
+            data['elapsed_s'] = round(time.monotonic() - started, 3)
+            data['code'] = int(self._last_action_code)
+            if self._last_action_final_pose:
+                data['final_pose'] = list(self._last_action_final_pose)
+            result.success = bool(success)
+            result.message = message
+            result.data_json = json.dumps(data, ensure_ascii=False)
+            # 先发完成 feedback（goal 尚 active/canceling），再设终态
+            self._publish_execute_feedback(
+                goal_handle, 1.0 if success else 0.0,
+                'idle' if success else 'holding', data)
+            if terminal == 'succeed':
+                goal_handle.succeed()
+            elif terminal == 'canceled':
+                goal_handle.canceled()
+            else:
+                goal_handle.abort()
+            return result
+
+        self._publish_execute_feedback(goal_handle, -1.0, 'acting', data)
+
+        try:
+            # 0) cancel 先于 execute 到达：不执行任何动作，直接回 cancelled
+            if goal_handle.is_cancel_requested or self._execute_cancel_requested:
+                data['reason'] = 'cancelled before start'
+                return finish(False, 'cancelled', terminal='canceled')
+
+            # 1) 任务名校验（未知名字是调用方错误，不该跑任何动作）
+            if name not in self.task_map:
+                data['reason'] = 'unknown task'
+                self.get_logger().warn(
+                    f'/task/execute: 未知任务 "{name}"，拒绝执行')
+                return finish(False, f'failed:unknown task "{name}"')
+            if name in AGENT_DENIED_TASKS:
+                data['reason'] = 'task denied on /task/execute'
+                self.get_logger().warn(
+                    f'/task/execute: 任务 "{name}" 不在 Agent 允许集合，拒绝执行')
+                return finish(
+                    False, f'rejected: task "{name}" is not allowed on '
+                           f'/task/execute')
+
+            # 2) params JSON
+            try:
+                params = json.loads(params_json) if params_json.strip() else {}
+            except json.JSONDecodeError as exc:
+                data['reason'] = f'invalid params JSON: {exc}'
+                return finish(False, f'failed:invalid params JSON: {exc}')
+            if not isinstance(params, dict):
+                data['reason'] = 'params_json must be a JSON object'
+                return finish(
+                    False, 'failed:params_json must be a JSON object')
+
+            # 3) timeout 覆盖：goal.timeout 优先，params.timeout_s 次之。
+            # 不论用哪个都先把 `timeout_s` 从 params 里取走，免得 handler
+            # 把它当成自己的参数。
+            params_timeout = self._pop_timeout_override(params)
+            override = goal_timeout if goal_timeout > 0 else params_timeout
+
+            # 4) 状态同步：用最新 PoseInfo 覆盖 _cmd_*；位姿不新鲜就不开船
+            if not self._sync_cmd_from_pose():
+                data['reason'] = 'stale pose (PoseInfo > 0.5 s)'
+                self.get_logger().warn(
+                    f'/task/execute "{name}": not_ready — 没有新鲜 PoseInfo')
+                return finish(False, 'not_ready')
+
+            # 5) 阻塞执行（与 /task/exec 相同语义，只是结果会回传）
+            # 起跑前在锁内复查 cancel/退出：这两件事都可能刚好发生在
+            # "goal 被接受"与"execute 真正开始"之间，若盲目把 stopped 复位，
+            # 已经取消的任务还会把船开出去。
+            with self._execute_lock:
+                abort_run = (self._execute_cancel_requested
+                             or self._shutdown_requested)
+                if not abort_run:
+                    self.stopped = False
+                    self.running = True
+                    self._action_task_name = name
+            if abort_run:
+                data['reason'] = ('cancelled before start'
+                                  if self._execute_cancel_requested
+                                  else 'shutting down')
+                return finish(False, 'cancelled', terminal='canceled')
+
+            self._task_timeout_override = override
+            self._task_hold_on_timeout = True
+            self._last_action_code = 0
+            self._last_action_message = ''
+            self._last_action_final_pose = []
+            try:
+                success = self._execute_task(name, params)
+            except Exception as exc:
+                self.get_logger().error(
+                    f'/task/execute "{name}" 执行异常: {exc}')
+                data['reason'] = f'exception: {exc}'
+                return finish(False, f'failed:{type(exc).__name__}: {exc}')
+
+            # 6) 终态：取消优先于"成功"（cancel 可能在 handler 返回后才到）
+            if self._execute_cancel_requested or goal_handle.is_cancel_requested:
+                data['reason'] = 'cancelled'
+                return finish(False, 'cancelled', terminal='canceled')
+            if success:
+                self.get_logger().info(f'/task/execute "{name}": SUCCESS')
+                return finish(True, '', terminal='succeed')
+            self.get_logger().warn(f'/task/execute "{name}": FAILED')
+            message = str(data.get('reason') or 'task returned failure')
+            if not message.startswith('failed:'):
+                message = f'failed:{message}'
+            return finish(False, message)
+        finally:
+            # 无论走哪条路径（含提前 return / 异常）都要归还 busy 占位
+            self._task_timeout_override = -1.0
+            self._task_hold_on_timeout = False
+            self.running = False
+            with self._execute_lock:
+                self._action_executing = False
+                self._action_task_name = None
+
+    def request_shutdown(self, timeout: float = 3.0) -> None:
+        """退出收尾：停下列表，并**取消正在执行的 action goal**。
+
+        Same signal path as ``basic_motion`` (own SIGINT/SIGTERM handler, cleanup
+        in ``finally``), but it deliberately does **not** publish a thrust-zero:
+
+        ``/zit6/cmd/setpoint`` has exactly one writer -- ``basic_motion`` -- and
+        adding a second one here is precisely the class of bug this repo has
+        already paid for twice (B19: ``/zit6/state/vel`` with two writers;
+        P7/2026-10-12: two action goals writing the setpoint topic).  On Ctrl+C
+        ``basic_motion`` runs its own ``request_shutdown`` + ``emergency_stop``,
+        which first cancels the goal (the AUV brakes to a position hold) and then
+        zeroes thrust.  task_runner's job is only to stop asking for motion.
+
+        Cancelling matters even though ``ros2 launch`` kills both processes
+        together: during debugging task_runner is often restarted **alone**, and
+        without this the AUV would keep driving to its last target.
+        """
+        # 先抓句柄再置 stopped：`_send_action_goal` 一看到 stopped 就会往下走并
+        # 清空 `_active_goal_handle`，先置位会让这里读到 None 而漏掉取消。
+        goal_handle = self._active_goal_handle
+        self._shutdown_requested = True
+        self.stopped = True
+
+        # 退出把灯关掉（规范 §6.3）—— 与 basic_motion 退出时发推力归零同理：
+        # 别把灯留在亮着。放在两个早退分支**之前**，保证每条路径都会关灯。
+        self.set_indicator(INDICATOR_OFF)
+        self.pub_light.publish(UInt8(data=self.LIGHT_OFF))
+
+        if goal_handle is None:
+            self.get_logger().info('退出收尾: 没有正在执行的 action goal')
+            return
+
+        self.get_logger().info('退出收尾: 取消正在执行的 action goal')
+        if not self._cancel_goal(goal_handle, '节点退出'):
+            return
+
+        # 等它真的结束（basic_motion 收到 cancel 后会先原地保持再返回）。
+        # `_send_action_goal` 拿到结果后会清空 `_active_goal_handle`，即"跑完了"。
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < timeout:
+            if self._active_goal_handle is not goal_handle:
+                self.get_logger().info(
+                    f'退出收尾: goal 已结束（{time.monotonic() - t0:.2f}s）')
+                return
+            time.sleep(0.05)
+        self.get_logger().warning(
+            f'退出收尾: {timeout:.1f}s 内 goal 未确认结束，仍继续退出')
+
+    # ========================================================================
     # Status publishing
     # ========================================================================
 
     def _publish_status(self):
         msg = TaskStatus()
 
-        if self._debug_executing or (self._debug_mode and self.running):
+        if self._action_executing:
+            # /task/execute 单任务执行中（新路径；不影响旧的 /task/exec 显示）
+            msg.status = TaskStatus.STATUS_RUNNING
+            msg.current_task_name = self._action_task_name or ''
+            msg.total_tasks = 1
+            msg.current_task_index = 0
+            msg.error_message = '[TASK ACTION]'
+        elif self._debug_executing or (self._debug_mode and self.running):
             # Debug mode: single task executing
             msg.status = TaskStatus.STATUS_RUNNING
             msg.current_task_name = self._debug_task_name or 'unknown'
@@ -1250,8 +2079,49 @@ def main(args=None):
     rclpy.init(args=args)
     node = TaskRunnerNode()
 
+    # ── 执行器 ─────────────────────────────────────────────────────────────
+    # 必须用 MultiThreadedExecutor：`/task/execute` 的 execute_callback 是
+    # **阻塞**的（内部要轮询 BasicMotion future 直到任务结束），而默认的单线程
+    # 执行器只有一条线程 —— 它会一边阻塞在 action 回调里、一边再也处理不了
+    # 订阅/setpoint 响应，future 永远不完成，任务直接卡死。多线程下 action
+    # 回调只占一条线程，订阅/服务/定时器在其它线程继续跑。
+    # 4 条线程：action execute + 订阅/服务 + 定时器 + 余量。
+    executor = MultiThreadedExecutor(num_threads=4)
+    executor.add_node(node)
+
+    # ── 信号处理（与 basic_motion 同一套做法）──────────────────────────────
+    # `rclpy.init()` 默认装的 SIGINT 处理器会在 `spin()` 返回**之前**就 shutdown
+    # 上下文，于是 `finally` 里的收尾（要发 DDS 取消请求）没法工作。撤掉它换成
+    # 只抛 KeyboardInterrupt 的版本，shutdown 留给 finally。
+    try:
+        rclpy.signals.uninstall_signal_handlers()
+    except Exception as exc:
+        node.get_logger().warning(f'无法撤销 rclpy 信号处理器: {exc}')
+
+    interrupt_count = [0]
+
+    def _on_signal(signum, _frame):
+        interrupt_count[0] += 1
+        if interrupt_count[0] > 1:
+            # 第二次信号：用户不耐烦了。恢复默认处置硬退出，否则收尾卡住时
+            # 连 Ctrl+C 都杀不掉。
+            node.get_logger().warning('再次收到中断信号，强制退出')
+            signal.signal(signum, signal.SIG_DFL)
+            os.kill(os.getpid(), signum)
+            return
+        raise KeyboardInterrupt
+
+    for _sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            signal.signal(_sig, _on_signal)
+        except ValueError:
+            pass          # 不在主线程时装不上，忽略（正常启动不会走到这里）
+
     if not node._debug_mode:
-        # Normal mode: load default tasks and start immediately
+        # Normal mode: load the default list and start immediately.
+        # `load_tasks` validates as well as parses: a typo'd task name or a
+        # malformed file is caught here, before anything moves, instead of
+        # silently skipping a step mid-run.
         default_path = os.path.join(
             get_package_share_directory('uv_task'), 'config', 'tasks.json'
         )
@@ -1261,6 +2131,10 @@ def main(args=None):
                 thread = threading.Thread(target=node.run_task_list, daemon=True)
                 thread.start()
                 node.get_logger().info(f'Auto-started task list ({len(node.tasks)} tasks)')
+            else:
+                node.get_logger().error(
+                    'Task list 未启动（加载/校验失败，原因见上）。'
+                    '修好后用 /task/run 重新启动。')
     else:
         node.get_logger().info(
             'Debug mode active: auto-start skipped. '
@@ -1268,10 +2142,14 @@ def main(args=None):
         )
 
     try:
-        rclpy.spin(node)
+        executor.spin()
     except KeyboardInterrupt:
-        pass
+        node.get_logger().info('收到中断信号，开始收尾')
     finally:
+        # 顺序与 basic_motion 一致：先让正在执行的命令让位（否则
+        # executor.shutdown() 要等任务 handler 跑完），再关执行器。
+        node.request_shutdown()
+        executor.shutdown()
         node.destroy_node()
         rclpy.shutdown()
 

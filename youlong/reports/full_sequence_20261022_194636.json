@@ -1,0 +1,209 @@
+{
+  "episode": "/home/origin/YouLong_AUV_Control_System/youlong/episodes/2026-10-22T19-46-49_mission",
+  "run_log": "/home/origin/YouLong_AUV_Control_System/youlong/runs/20261022_194636_77412/agent.log",
+  "scope": "full integrated run from the normal start",
+  "minimum_parallax_deg": 5.0,
+  "odom_front_filter_alpha": 0.25,
+  "steps_recorded": 87,
+  "phase": "complete",
+  "gate_traversals": 4,
+  "blue_hover_checkpoints": 2,
+  "contacts": [
+    {
+      "step": 70,
+      "id": 1,
+      "t": 1792671200.5232773,
+      "color": "blue",
+      "body": "pole",
+      "force_n": 770.884
+    },
+    {
+      "step": 77,
+      "id": 2,
+      "t": 1792671307.0386992,
+      "color": "red",
+      "body": "ball",
+      "force_n": 0.119
+    },
+    {
+      "step": 84,
+      "id": 3,
+      "t": 1792671425.5344114,
+      "color": "yellow",
+      "body": "ball",
+      "force_n": 1.664
+    }
+  ],
+  "source_modes": [
+    "held_odom_estimate",
+    "stereo_fallback"
+  ],
+  "gate_reviews": [
+    {
+      "version": "2026-10-21.1",
+      "ok": false,
+      "decision": "hold",
+      "reason": "classifier output invalid or truncated",
+      "model": "Qwen/Qwen3.5-9B",
+      "latency_ms": 74308.2,
+      "usage": {
+        "prompt_tokens": 2586,
+        "completion_tokens": 2560,
+        "total_tokens": 5146
+      },
+      "image_sha256": "1ae3931adcfcdb6c02070cecd50c36ccf93041054a4c74022b5ff4cd7afc9a9b",
+      "reasoning_requested": true,
+      "reasoning_returned": true,
+      "accepted": false
+    },
+    {
+      "version": "2026-10-21.1",
+      "ok": false,
+      "decision": "hold",
+      "reason": "classifier output invalid or truncated",
+      "model": "Qwen/Qwen3.5-9B",
+      "latency_ms": 110628.7,
+      "usage": {
+        "prompt_tokens": 2455,
+        "completion_tokens": 2560,
+        "total_tokens": 5015
+      },
+      "image_sha256": "ab095342103ada25bb9c91ea9e0719a7f54be59c6dff46e5d6ea21efe35958b2",
+      "reasoning_requested": true,
+      "reasoning_returned": true,
+      "accepted": false
+    },
+    {
+      "version": "2026-10-21.1",
+      "ok": true,
+      "decision": "go",
+      "reason": "Visual evidence confirms clear gate entry with correct alignment and no obstructions.",
+      "model": "Qwen/Qwen3.5-9B",
+      "latency_ms": 112599.1,
+      "usage": {
+        "prompt_tokens": 2667,
+        "completion_tokens": 2560,
+        "total_tokens": 5227
+      },
+      "image_sha256": "4ab930e0790e59ab6c41761f5e113101bcb04989d8f289327395bfbe77e7cfab",
+      "reasoning_requested": true,
+      "reasoning_returned": true,
+      "certainty": "high",
+      "opening_visible": true,
+      "both_boundaries_visible": true,
+      "correct_approach": true,
+      "aligned": true,
+      "corridor_clear": true,
+      "obstruction_visible": false,
+      "view": "left",
+      "post_centers": [
+        0.335,
+        0.842
+      ],
+      "evidence": "Gate clearly visible with green left and red right posts, matching return direction. AUV aligned with gate opening. Path clear.",
+      "accepted": true
+    },
+    {
+      "version": "2026-10-21.1",
+      "ok": true,
+      "decision": "hold",
+      "reason": "The visual evidence shows a solid barrier structure rather than a gate opening. The red/black post and the right-side post do not define a clear passage. The AUV is not aligned with a visible opening.",
+      "model": "Qwen/Qwen3.5-9B",
+      "latency_ms": 43632.7,
+      "usage": {
+        "prompt_tokens": 2495,
+        "completion_tokens": 733,
+        "total_tokens": 3228
+      },
+      "image_sha256": "e8d8b8a7811e0dc84789072031d10c150fca897e0008884dfc6c1bea5fb82de4",
+      "reasoning_requested": true,
+      "reasoning_returned": true,
+      "certainty": "high",
+      "opening_visible": false,
+      "both_boundaries_visible": false,
+      "correct_approach": false,
+      "aligned": false,
+      "corridor_clear": false,
+      "obstruction_visible": true,
+      "view": "left",
+      "post_centers": null,
+      "evidence": "A single red/black striped post dominates the foreground left. A dark vertical post is visible on the far right edge. The space between them is not a clear gate opening; it appears to be a solid wall or barrier section. The AUV is at x=12.8, approaching the gate at x=16.0, but the visual evidence does not show a traversable gap between the visible posts.",
+      "accepted": false
+    },
+    {
+      "version": "2026-10-21.1",
+      "ok": false,
+      "decision": "hold",
+      "reason": "classifier output invalid or truncated",
+      "model": "Qwen/Qwen3.5-9B",
+      "latency_ms": 75317.0,
+      "usage": {
+        "prompt_tokens": 2974,
+        "completion_tokens": 2560,
+        "total_tokens": 5534
+      },
+      "image_sha256": "f01bad80ea16c3f6f492c55ffc25f35bd7750babcd49170c02d4e58102be6529",
+      "reasoning_requested": true,
+      "reasoning_returned": true,
+      "accepted": false
+    },
+    {
+      "version": "2026-10-21.1",
+      "ok": false,
+      "decision": "hold",
+      "reason": "classifier output invalid or truncated",
+      "model": "Qwen/Qwen3.5-9B",
+      "latency_ms": 21045.5,
+      "usage": {
+        "prompt_tokens": 2871,
+        "completion_tokens": 693,
+        "total_tokens": 3564
+      },
+      "image_sha256": "b9ddc197d0a3fe6b00f5afb3da4e4ea20af44535f7302383803d395bdfc91c17",
+      "reasoning_requested": true,
+      "reasoning_returned": true,
+      "accepted": false
+    },
+    {
+      "version": "2026-10-21.1",
+      "ok": false,
+      "decision": "hold",
+      "reason": "classifier request failed",
+      "model": "Qwen/Qwen3.5-9B",
+      "latency_ms": 120103.3,
+      "usage": {},
+      "image_sha256": "3b948a73e273acfae219ba3a7f1d8a81fca01b47864d8e9dae4f53add2e12518",
+      "reasoning_requested": true,
+      "error_type": "ReadTimeout",
+      "status_code": null,
+      "accepted": false
+    }
+  ],
+  "invalid_output_count": 8,
+  "wall_elapsed_s": 1857.1,
+  "review_wait_s": 557.6,
+  "result": {
+    "status": "success",
+    "report": "Gate/drum cycle and blue-red-yellow flare contacts verified. Ball dislodgement was not scored."
+  },
+  "ball_drop_verified": false,
+  "payload_actuation_verified": false,
+  "alignment_results": [
+    {
+      "step": 23,
+      "updates": 200,
+      "measurement_frames": 149,
+      "elapsed_s": 10.783
+    },
+    {
+      "step": 55,
+      "updates": 200,
+      "measurement_frames": 157,
+      "elapsed_s": 10.904
+    }
+  ],
+  "final_hold_verified": true,
+  "failed_skill_steps": [],
+  "decision_count": 87,
+  "executed_action_count": 86
+}

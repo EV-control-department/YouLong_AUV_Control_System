@@ -1,0 +1,18 @@
+{
+  "status": "offline_checks_passed",
+  "stonefish_runtime_tested": false,
+  "body_count": 35,
+  "collision_triangles": 14224,
+  "checks": [
+    "Every physical mesh: closed, oriented, positive-volume components, finite coordinates and triangular faces",
+    "Navigation and qualification portal centre rays remain open",
+    "Four concave drum colliders: open mouths, rays hit internal bottom surfaces",
+    "Entry XMLs: recursive includes, unique names, material/look references, mesh and texture paths, scene separation",
+    "Gate clear width maintained at collision boundary; dynamic ball masses exceed displaced-water mass"
+  ],
+  "runtime_checks_required": [
+    "Load finals and qualification with your installed matching Stonefish/stonefish_ros2 version on Linux.",
+    "Drop-test ball must fall through blue drum opening and settle at internal floor.",
+    "Verify rod-ball stability, AUV contacts, optical appearance and camera/sonar feeds at selected timestep."
+  ]
+}

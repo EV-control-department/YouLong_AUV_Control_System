@@ -1,0 +1,125 @@
+{
+  "weights": "/home/origin/YouLong_AUV_Control_System/datasets/sauvc_segment_v1/runs/yolo11n_seg/weights/best.pt",
+  "task": "segment",
+  "names": {
+    "0": "blue_drump",
+    "1": "blue_stick",
+    "2": "gate_green_stick",
+    "3": "gate_red_stick",
+    "4": "red_drump",
+    "5": "red_stick",
+    "6": "yellow_flag",
+    "7": "yellow_stick",
+    "8": "golf_ball",
+    "9": "start_frame",
+    "10": "pinger"
+  },
+  "test_metrics": {
+    "metrics/precision(B)": 0.8528229364289523,
+    "metrics/recall(B)": 0.7338191101891925,
+    "metrics/mAP50(B)": 0.7945733758107862,
+    "metrics/mAP50-95(B)": 0.6338557603914637,
+    "metrics/precision(M)": 0.7526599594084651,
+    "metrics/recall(M)": 0.6301329170264236,
+    "metrics/mAP50(M)": 0.7088460579802057,
+    "metrics/mAP50-95(M)": 0.4542460447867095,
+    "fitness": 1.0881018051781732
+  },
+  "box_map50_per_class": {
+    "0": 0.7235186146929028,
+    "1": 0.8611316613184189,
+    "2": 0.8115922887255652,
+    "3": 0.8244166949172231,
+    "4": 0.8622674420975749,
+    "5": 0.8845551338459017,
+    "6": 0.7981005041960794,
+    "7": 0.8033886680471933,
+    "8": 0.9912943864414454,
+    "9": 0.2081750729696757,
+    "10": 0.9718666666666667
+  },
+  "mask_map50_per_class": {
+    "0": 0.7271930298302366,
+    "1": 0.7286151486757888,
+    "2": 0.8234790081368952,
+    "3": 0.7504567127533132,
+    "4": 0.8490647114039895,
+    "5": 0.7222839305769853,
+    "6": 0.7288355451047084,
+    "7": 0.6710305908864878,
+    "8": 0.8237344285434298,
+    "9": 0.0007468652037617555,
+    "10": 0.9718666666666667
+  },
+  "speed_ms": {
+    "preprocess": 0.7666378595079677,
+    "inference": 4.351396512391163,
+    "loss": 0.0006167148764561265,
+    "postprocess": 1.694274458680238
+  },
+  "dataset": {
+    "train": {
+      "images": 1694,
+      "instances": {
+        "3": 482,
+        "7": 501,
+        "2": 489,
+        "0": 389,
+        "4": 1289,
+        "6": 386,
+        "9": 384,
+        "1": 480,
+        "8": 760,
+        "5": 463,
+        "10": 151
+      },
+      "empty_images": 154
+    },
+    "val": {
+      "images": 484,
+      "instances": {
+        "3": 133,
+        "2": 131,
+        "1": 157,
+        "7": 142,
+        "0": 122,
+        "4": 406,
+        "6": 89,
+        "9": 91,
+        "8": 263,
+        "5": 130,
+        "10": 45
+      },
+      "empty_images": 44
+    },
+    "test": {
+      "images": 242,
+      "instances": {
+        "3": 65,
+        "2": 71,
+        "4": 191,
+        "7": 69,
+        "0": 64,
+        "6": 50,
+        "9": 50,
+        "1": 78,
+        "8": 108,
+        "5": 64,
+        "10": 23
+      },
+      "empty_images": 22
+    }
+  },
+  "live_verification": {
+    "gate_both_post_masks": true,
+    "blue_drum_mask": true,
+    "four_camera_channels": true,
+    "valid_pose_received": true
+  },
+  "known_limitations": [
+    "start_frame mask AP50 0.000747; not reliable",
+    "whole drum mask is not a bucket opening detector",
+    "no autonomous mission or localization accuracy validation"
+  ],
+  "epochs_completed": 50
+}

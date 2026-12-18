@@ -1,6 +1,33 @@
 <?xml version="1.0"?>
 <scenario>
 <arg name="robot_orientation" default="0.0 0.0 0.0"/>
+    <!--
+      ==========================================================================
+      物理模型说明（重构：可见外形 == 物理外形）
+      ==========================================================================
+      * 旧版用 3 个 internal_part 隐形圆筒提供浮力，其排水体积伸到外壳之外
+        （顶部比外壳高 0.19 m），导致整机永远浮不出水面，已全部删除。
+      * 现在浮力完全来自可见外壳本身：8 个 external_part 全部 buoyant="true"。
+      * Stonefish 求网格体积有两条路径：
+          实心(无 thickness) —— 个别网格会触发主轴求解 NaN（实测 AftBracket）；
+          薄壳(thickness>0) —— volume = 表面积 x thickness，稳定可靠。
+        故每个部件取 thickness = 封闭体积 / 表面积，使薄壳体积正好等于
+        该网格的封闭体积 ==> "排水的形状" == "看到的形状"。
+      * 浮力材：顶部 BuoyancyBlock（xy_buoyancy_block.obj，4.33 L）为泡沫，
+        质量 0.25 kg（约 58 kg/m^3）。
+      * 整机：排水 12.747 kg / 质量 12.417 kg / 剩余浮力 +0.330 kg（微微正浮力）；
+        浮心在重心之上 1.65 cm，CG_x 与 CB_x 对齐（稳定）。
+      * 质量分配(kg)：BuoyancyBlock 0.250 / RightSidePlate 1.536 / LeftSidePlate 1.536
+        / ForwardBracket 1.916 / AftBracket 0.211 / CoreEnclosure 3.076
+        / InsBasePlate 0.755 / BatteryPod 2.674 / 6x duct 0.464(按体积自动)。
+      * **左右对称（2026-10-10 修正）**：原先电池舱 battery_pod.obj 网格左右不对称
+        （y 跨度 −103.5..+130 mm，质心偏 13.25 mm），2.674 kg 偏心把 CG_y 拖到 −0.003 m，
+        侧倾力臂 CB_y−CG_y = +0.0015 m ⇒ 稳态横滚 ≈ 4.16°（仿真实测 −3.994°）。
+        现给 BatteryPod 的 compound_transform y=+0.01325 把质心/浮心一起拉回 y=0，
+        修后实测 roll = −0.0005°（横滚归零）。其余部件本来就是左右成对对称的。
+        注：只归零了质心，battery_pod.obj 网格**形状**仍是不对称的；要形状也对称得改 mesh 顶点。
+      ==========================================================================
+    -->
     <!-- 定义机器人实体: 名字通过宏传入, 不固定在世界坐标带物理属性, 忽略自碰撞 -->
     <robot name="$(arg robot_name)" fixed="false" self_collisions="false">
         <!-- 基础连杆 (Base Link): 机器人的主刚体结构。类型为复合结构(compound)，并在水下受物理规律约束(submerged) -->
@@ -8,18 +35,18 @@
             
             <!-- ====== 外部物理部件 (External Parts) ====== -->
 
-			<external_part name="BuoyancyBlock" type="model" physics="submerged" buoyant="false">
+			<external_part name="BuoyancyBlock" type="model" physics="submerged" buoyant="true">
 				<physical>
                     <!-- 指定 3D 碰撞/水动力网格模型及缩放比例 -->
 					<mesh filename="xy_buoyancy_block.obj" scale="0.001"/>
-                    <!-- 表面厚度，用于部分物理计算 -->
-					<thickness value="0.0015"/>
+				<!-- 薄壳厚度 = 封闭体积/表面积，使排水体积等于可见网格体积 -->
+				<thickness value="0.015899"/>
                     <!-- 该部件自身的局部原点系，相对于装配点的偏移（通常保持默认零即可） -->
 					<origin rpy="3.1415926 0.0 0" xyz="-0.00000 -0.00000 0.18"/>
 				</physical>
                 <!-- 材质：决定碰撞恢复系数、摩擦力等属性 -->
 				<material name="Fiberglass"/>
-				<mass value="1.5"/>
+				<mass value="0.25"/>
                 <!-- 外观效果：定义颜色与光泽等渲染属性 -->
 				<look name="yellow"/>
                 <!-- 该部件在整体机器人重心/几何中心 (Base LinkOrigin) 坐标系下的安装位置与姿态 (xyz, rpy) -->
@@ -27,54 +54,54 @@
 			</external_part>
 
 
-			<external_part name="RightSidePlate" type="model" physics="submerged" buoyant="false">
+			<external_part name="RightSidePlate" type="model" physics="submerged" buoyant="true">
 				<physical>
                     <!-- 指定 3D 碰撞/水动力网格模型及缩放比例 -->
 					<mesh filename="xy_right_sideplate.obj" scale="0.001"/>
-                    <!-- 表面厚度，用于部分物理计算 -->
-					<thickness value="0.0015"/>
+				<!-- 薄壳厚度 = 封闭体积/表面积，使排水体积等于可见网格体积 -->
+				<thickness value="0.004286"/>
                     <!-- 该部件自身的局部原点系，相对于装配点的偏移（通常保持默认零即可） -->
 					<origin rpy="3.1415926 0.0 3.14159" xyz="-0.00000 -0.00000 0.18"/>
 				</physical>
                 <!-- 材质：决定碰撞恢复系数、摩擦力等属性 -->
 				<material name="Fiberglass"/>
-				<mass value="0.75"/>
+				<mass value="1.536"/>
                 <!-- 外观效果：定义颜色与光泽等渲染属性 -->
 				<look name="white"/>
                 <!-- 该部件在整体机器人重心/几何中心 (Base LinkOrigin) 坐标系下的安装位置与姿态 (xyz, rpy) -->
 				<compound_transform rpy="0 0 3.14159" xyz="0 0 0"/>
 			</external_part>
 
-			<external_part name="LeftSidePlate" type="model" physics="submerged" buoyant="false">
+			<external_part name="LeftSidePlate" type="model" physics="submerged" buoyant="true">
 				<physical>
                     <!-- 指定 3D 碰撞/水动力网格模型及缩放比例 -->
 					<mesh filename="xy_left_sideplate.obj" scale="0.001"/>
-                    <!-- 表面厚度，用于部分物理计算 -->
-					<thickness value="0.0015"/>
+				<!-- 薄壳厚度 = 封闭体积/表面积，使排水体积等于可见网格体积 -->
+				<thickness value="0.004286"/>
                     <!-- 该部件自身的局部原点系，相对于装配点的偏移（通常保持默认零即可） -->
 					<origin rpy="3.1415926 0.0 3.14159" xyz="-0.00000 -0.00000 0.18"/>
 				</physical>
                 <!-- 材质：决定碰撞恢复系数、摩擦力等属性 -->
 				<material name="Fiberglass"/>
-				<mass value="0.75"/>
+				<mass value="1.536"/>
                 <!-- 外观效果：定义颜色与光泽等渲染属性 -->
 				<look name="white"/>
                 <!-- 该部件在整体机器人重心/几何中心 (Base LinkOrigin) 坐标系下的安装位置与姿态 (xyz, rpy) -->
 				<compound_transform rpy="0 0 3.14159" xyz="0 0 0"/>
 			</external_part>
 
-			<external_part name="ForwardBracket" type="model" physics="submerged" buoyant="false">
+			<external_part name="ForwardBracket" type="model" physics="submerged" buoyant="true">
 				<physical>
                     <!-- 指定 3D 碰撞/水动力网格模型及缩放比例 -->
 					<mesh filename="xy_forward_bracket.obj" scale="0.001"/>
-                    <!-- 表面厚度，用于部分物理计算 -->
-					<thickness value="0.0015"/>
+				<!-- 薄壳厚度 = 封闭体积/表面积，使排水体积等于可见网格体积 -->
+				<thickness value="0.003299"/>
                     <!-- 该部件自身的局部原点系，相对于装配点的偏移（通常保持默认零即可） -->
 					<origin rpy="3.1415926 0.0 3.14159" xyz="-0.00000 -0.00000 0.18"/>
 				</physical>
                 <!-- 材质：决定碰撞恢复系数、摩擦力等属性 -->
 				<material name="Fiberglass"/>
-				<mass value="0.25"/>
+				<mass value="1.916"/>
                 <!-- 外观效果：定义颜色与光泽等渲染属性 -->
 				<look name="white"/>
                 <!-- 该部件在整体机器人重心/几何中心 (Base LinkOrigin) 坐标系下的安装位置与姿态 (xyz, rpy) -->
@@ -82,76 +109,83 @@
 			</external_part>
 
 
-			<external_part name="AftBracket" type="model" physics="submerged" buoyant="false">
+			<external_part name="AftBracket" type="model" physics="submerged" buoyant="true">
 				<physical>
                     <!-- 指定 3D 碰撞/水动力网格模型及缩放比例 -->
 					<mesh filename="xy_aft_bracket.obj" scale="0.001"/>
-                    <!-- 表面厚度，用于部分物理计算 -->
-					<thickness value="0.0015"/>
+				<!-- 薄壳厚度 = 封闭体积/表面积，使排水体积等于可见网格体积 -->
+				<thickness value="0.003324"/>
                     <!-- 该部件自身的局部原点系，相对于装配点的偏移（通常保持默认零即可） -->
 					<origin rpy="3.1415926 0.0 3.14159" xyz="-0.00000 -0.00000 0.18"/>
 				</physical>
                 <!-- 材质：决定碰撞恢复系数、摩擦力等属性 -->
 				<material name="Fiberglass"/>
-				<mass value="0.25"/>
+				<mass value="0.211"/>
                 <!-- 外观效果：定义颜色与光泽等渲染属性 -->
 				<look name="white"/>
                 <!-- 该部件在整体机器人重心/几何中心 (Base LinkOrigin) 坐标系下的安装位置与姿态 (xyz, rpy) -->
 				<compound_transform rpy="0 0 3.14159" xyz="0 0 0"/>
 			</external_part>
 
-			<external_part name="CoreEnclosure" type="model" physics="submerged" buoyant="false">
+			<external_part name="CoreEnclosure" type="model" physics="submerged" buoyant="true">
 				<physical>
                     <!-- 指定 3D 碰撞/水动力网格模型及缩放比例 -->
 					<mesh filename="xy_core_enclosure.obj" scale="0.001"/>
-                    <!-- 表面厚度，用于部分物理计算 -->
-					<thickness value="0.0015"/>
+				<!-- 薄壳厚度 = 封闭体积/表面积，使排水体积等于可见网格体积 -->
+				<thickness value="0.025292"/>
                     <!-- 该部件自身的局部原点系，相对于装配点的偏移（通常保持默认零即可） -->
 					<origin rpy="3.1415926 0.0 3.14159" xyz="-0.00000 -0.00000 0.18"/>
 				</physical>
                 <!-- 材质：决定碰撞恢复系数、摩擦力等属性 -->
 				<material name="Fiberglass"/>
-				<mass value="0.25"/>
+				<mass value="3.076"/>
                 <!-- 外观效果：定义颜色与光泽等渲染属性 -->
 				<look name="white"/>
                 <!-- 该部件在整体机器人重心/几何中心 (Base LinkOrigin) 坐标系下的安装位置与姿态 (xyz, rpy) -->
 				<compound_transform rpy="0 0 3.14159" xyz="0 0 0"/>
 			</external_part>
 
-			<external_part name="InsBasePlate" type="model" physics="submerged" buoyant="false">
+			<external_part name="InsBasePlate" type="model" physics="submerged" buoyant="true">
 				<physical>
                     <!-- 指定 3D 碰撞/水动力网格模型及缩放比例 -->
 					<mesh filename="xy_ins_base_plate.obj" scale="0.001"/>
-                    <!-- 表面厚度，用于部分物理计算 -->
-					<thickness value="0.0015"/>
+				<!-- 薄壳厚度 = 封闭体积/表面积，使排水体积等于可见网格体积 -->
+				<thickness value="0.006269"/>
                     <!-- 该部件自身的局部原点系，相对于装配点的偏移（通常保持默认零即可） -->
 					<origin rpy="3.1415926 0.0 3.14159" xyz="-0.00000 -0.00000 0.18"/>
 				</physical>
                 <!-- 材质：决定碰撞恢复系数、摩擦力等属性 -->
 				<material name="Fiberglass"/>
-				<mass value="0.75"/>
+				<mass value="0.755"/>
                 <!-- 外观效果：定义颜色与光泽等渲染属性 -->
 				<look name="white"/>
                 <!-- 该部件在整体机器人重心/几何中心 (Base LinkOrigin) 坐标系下的安装位置与姿态 (xyz, rpy) -->
 				<compound_transform rpy="0 0 3.14159" xyz="0 0 0"/>
 			</external_part>
 
-			<external_part name="BatteryPod" type="model" physics="submerged" buoyant="false">
+			<external_part name="BatteryPod" type="model" physics="submerged" buoyant="true">
 				<physical>
                     <!-- 指定 3D 碰撞/水动力网格模型及缩放比例 -->
 					<mesh filename="battery_pod.obj" scale="0.001"/>
-                    <!-- 表面厚度，用于部分物理计算 -->
-					<thickness value="0.0015"/>
+				<!-- 薄壳厚度 = 封闭体积/表面积，使排水体积等于可见网格体积 -->
+				<thickness value="0.018110"/>
                     <!-- 该部件自身的局部原点系，相对于装配点的偏移（通常保持默认零即可） -->
 					<origin rpy="3.1415926 0.0 3.14159" xyz="-0.00000 -0.00000 0.18"/>
 				</physical>
                 <!-- 材质：决定碰撞恢复系数、摩擦力等属性 -->
 				<material name="Fiberglass"/>
-				<mass value="0.5"/>
+				<mass value="2.674"/>
                 <!-- 外观效果：定义颜色与光泽等渲染属性 -->
 				<look name="white"/>
-                <!-- 该部件在整体机器人重心/几何中心 (Base LinkOrigin) 坐标系下的安装位置与姿态 (xyz, rpy) -->
-				<compound_transform rpy="0 0 3.14159" xyz="0 0 0"/>
+                <!-- 该部件在整体机器人重心/几何中心 (Base LinkOrigin) 坐标系下的安装位置与姿态 (xyz, rpy)
+                     y=+0.01325：battery_pod.obj 网格本身**左右不对称**（y 跨度 −103.5..+130 mm，
+                     质心偏 +13.25 mm；经 rpy 翻转后机体系质心在 y=−0.01325 m）。2.674 kg 的偏心把
+                     整机 CG_y 拖到 −0.003 m、CB_y 到 −0.0015 m，侧倾力臂 CB_y−CG_y = +0.0015 m ⇒
+                     稳态横滚 atan(0.0015/0.0207) ≈ 4.16°（仿真实测 −3.994°，符号是 roll 正负约定）。
+                     这里补 +0.01325 把质心/浮心一起拉回 y=0，横滚归零。
+                     注意：网格**形状**仍是不对称的（本行只归零质心，未改 mesh 本身）；要形状也对称，
+                     得改 battery_pod.obj 顶点。 -->
+				<compound_transform rpy="0 0 3.14159" xyz="0 0.01325 0"/>
 			</external_part>
 
 			<external_part name="Port0" type="model" physics="submerged" buoyant="true">
@@ -214,36 +248,8 @@
 				<compound_transform rpy="0 0 0.785593" xyz="-0.16485 0.12935 0.1095"/>
 			</external_part>
 
-            <!-- ====== 内部物理部件 (Internal Parts) ====== -->
-            <!-- 内部部件通常表示密闭耐压舱，提供主要浮力和整船质量分布，用于严格校准重心(CG)和浮心(CB) -->
-			<internal_part name="BatteryCylinder" type="cylinder" physics="submerged" buoyant="true">
-                <!-- 定义形状和尺寸，这里是圆柱体 -->
-				<dimensions radius="0.065" height="0.3"/>
-				<origin rpy="0 0 3.14159" xyz="0 0 0"/>
-				<material name="Neutral"/>
-                <!-- 定义该舱室的质量 (如果设定好各个舱室的质量和偏移位置，求解器会自动积分算出整船的质量中心) -->
-				<mass value="7.2552"/>
-				<look name="manipulator"/>
-				<compound_transform rpy="0 1.571 3.14159" xyz="0.0495 0 0.1805"/>
-			</internal_part>
 
-			<internal_part name="PortCylinder" type="cylinder" physics="submerged" buoyant="true">
-				<dimensions radius="0.065" height="0.5"/>
-				<origin rpy="0 0 3.14159" xyz="0 0 0"/>
-				<material name="Neutral"/>
-				<mass value="2.5"/>
-				<look name="manipulator"/>
-				<compound_transform rpy="0 1.571 3.14159" xyz="0.0245 0.175 -0.1695"/>
-			</internal_part>
 
-			<internal_part name="StarboardCylinder" type="cylinder" physics="submerged" buoyant="true">
-				<dimensions radius="0.065" height="0.5"/>
-				<origin rpy="0 0 3.14159" xyz="0 0 0"/>
-				<material name="Neutral"/>
-				<mass value="2.5"/>
-				<look name="manipulator"/>
-				<compound_transform rpy="0 1.571 3.14159" xyz="0.0245 -0.175 -0.1695"/>
-			</internal_part>
 		</base_link>
         
 		
@@ -281,13 +287,15 @@
 			<ros_publisher topic="/auv/pressure"/>
 		</sensor>
 
-        <!-- DVL 多普勒计程仪，用于发送声波测量相对水底的速度 -->
+        <!-- DVL：四波束下视，离竖直 30°，方位 45/135/225/315（DVL 斜置，与实机一致） -->
 		<sensor name="dvl" type="dvl" rate="20.0">
 			<history samples="1000"/>
 			<link name="Vehicle"/>
-            <!-- rpy="3.1416 0.0 -0.785" 决定它斜向下照射的角度及偏航对齐 -->
-			<origin rpy="3.1416 0 -0.785003" xyz="-0.375 0 0.2"/>
-			<specs beam_angle="30.0"/> <!-- 波束俯仰角 -->
+            <!-- 传感器系与机体系对齐（rpy=0）：/auv/dvl 发布的就是机体系速度；z 与实机一致 -->
+			<origin rpy="0 0 0" xyz="-0.375 0 0.1"/>
+			<!-- beam_positive_z=true：波束沿传感器 +z（NED 下即向下）。默认 false 会让波束朝上，
+			     旧配置靠 180° 翻滚补偿，代价是速度系 y/z 翻转 -->
+			<specs beam_angle="30.0" beam_positive_z="true"/> <!-- 波束与传感器 z 轴夹角 -->
             <!-- 模拟范围: x,y,z方向最大测量速度均为9.0m/s，对地测量高度0.5米到81米 -->
 			<range velocity="9.0 9.0 9.0" altitude_min="0.5" altitude_max="81.0"/>
             <!-- 对水流层（如果无法打海底，打杂质跟踪水流）的要求 -->
@@ -297,24 +305,26 @@
 			<ros_publisher topic="/auv/dvl" altitude_topic="/auv/dvl_altitude"/>
 		</sensor>
 
-        <!-- 惯性导航单元 (IMU)，含九轴数据 -->
-		<sensor name="imu_filter" type="imu" rate="20.0">
+        <!-- 惯性导航单元 (IMU)，含九轴数据；200 Hz + 噪声注入（对齐 AQUA-SLAM 的 NoiseGyro=1e-3 / NoiseAcc=1e-2） -->
+		<sensor name="imu_filter" type="imu" rate="200.0">
 			<history samples="1000"/>
 			<link name="Vehicle"/>
 			<origin rpy="0 0 -2.65359e-06" xyz="0 0 0"/>
+			<!-- σ = 噪声密度 × √rate：1e-3×√200 = 0.0141 rad/s，1e-2×√200 = 0.1414 m/s² -->
+			<noise angle="0 0 0" angular_velocity="0.0141" linear_acceleration="0.1414"/>
 			<ros_publisher topic="/auv/imu"/>
 		</sensor>
 
-		<sensor name="front_cam_left" type="camera" rate="10.0">
+		<sensor name="front_cam_left" type="camera" rate="20.0">
 			<link name="Vehicle"/>
-			<origin rpy="1.5708 0 1.5708" xyz="0.23 -0.05 0.276"/>
+			<origin rpy="1.5708 0 1.5708" xyz="0.23 -0.05 0.076"/>
 			<specs resolution_x="1280" resolution_y="960" horizontal_fov="57.19"/>
 			<ros_publisher topic="/sim/front_cam/left"/>
 		</sensor>
 
-		<sensor name="front_cam_right" type="camera" rate="10.0">
+		<sensor name="front_cam_right" type="camera" rate="20.0">
 			<link name="Vehicle"/>
-			<origin rpy="1.5708 0 1.5708" xyz="0.23 0.05 0.276"/>
+			<origin rpy="1.5708 0 1.5708" xyz="0.23 0.05 0.076"/>
 			<specs resolution_x="1280" resolution_y="960" horizontal_fov="57.19"/>
 			<ros_publisher topic="/sim/front_cam/right"/>
 		</sensor>
@@ -324,16 +334,50 @@
 		     horizontal_fov 严格作用于宽度，垂直视场由宽高比推出（Stonefish OpenGLRealCamera）。 -->
 		<sensor name="down_cam_left" type="camera" rate="30.0">
 			<link name="Vehicle"/>
-			<origin rpy="0 0 1.5708" xyz="-0.13 -0.05 0.2645"/>
+			<origin rpy="0 0 1.5708" xyz="-0.13 -0.05 0.0645"/>
 			<specs resolution_x="1920" resolution_y="1080" horizontal_fov="87.19"/>
 			<ros_publisher topic="/sim/down_cam/left"/>
 		</sensor>
 
 		<sensor name="down_cam_right" type="camera" rate="30.0">
 			<link name="Vehicle"/>
-			<origin rpy="0 0 1.5708" xyz="-0.13 0.05 0.2645"/>
+			<origin rpy="0 0 1.5708" xyz="-0.13 0.05 0.0645"/>
 			<specs resolution_x="1920" resolution_y="1080" horizontal_fov="87.19"/>
 			<ros_publisher topic="/sim/down_cam/right"/>
+		</sensor>
+
+		<!-- ====== 线激光器 (line laser / 单线结构光) ======
+		     Stonefish 没有"激光"这类传感器。这里用 type="multibeam" 精确表示**一个光平面**：
+		     引擎源码的注释就是 "raycasting, single plane of beams"，它在传感器 xy 平面内打
+		     steps+1 条射线（Multibeam.cpp:45），打到海床上就是**一根线**。与相机的区别是它
+		     直接给出射线的三维距离（真值），不经过渲染，所以 console(无头) 模式也能跑。
+
+		     安装（FRD 机体系：x 前 / y 右舷 / z 下）：
+		       * 垂直向下：扇形中心射线 = 机体 +z
+		       * 线沿机体 y 轴（横跨航向；随 AUV 前进扫出海床剖面）：扇形平面 = 机体 y-z 平面
+		         故传感器 x 轴 = 机体 +z、y 轴 = 机体 +y、z 轴 = 机体 -x
+		         => <origin rpy="0 -1.5708 0">（纯俯仰 -90°），R_b_s = [[0,0,-1],[0,1,0],[1,0,0]]
+		       * x=+0.05：在下视双目（x=-0.13）前方 0.18 m。垂直向下的光平面与下视相机光轴
+		         **平行**，单目三角化因此是退化的（见 docs/frames/extrinsics_reference.md）；
+		         前移 0.18 m 是给将来"相机看条纹"留一条基线，本传感器的三维点不依赖相机。
+		       * z=+0.19：机体中心线最低面在 z≈0.18（InsBasePlate），两侧板底到 z=0.21
+		         （y=±0.18 的薄壁）。fov/2=43.6° 的射线在 y=±0.18 处已降到 z≈0.37，
+		         从侧板下方通过 —— 对全部 5726 个机体三角面离线求交验证过无自遮挡。
+		         <range distance_min="0.3"> 再加一道保护：射线从 0.3 m 外才起算。
+		     fov=87.19 与下视相机水平 FOV 相同；steps=959 => 960 条射线，在 3 m 站高上
+		     采样间隔约 4.8 mm（下视 1920 px 在同一高度约 2.5 mm/px）。
+		     <noise distance="0.002"> 是 2 mm 测距白噪声（真实线激光条纹提取+标定的量级）；
+		     要无噪声真值就改成 0.0。引擎在 historyLength<0 时仍保留最后一条样本
+		     （ScalarSensor::AddSampleToHistory），所以这里不需要 <history>。
+		-->
+		<sensor name="line_laser" type="multibeam" rate="30.0">
+			<link name="Vehicle"/>
+			<origin rpy="0 -1.5708 0" xyz="0.05 0 0.19"/>
+			<specs fov="87.19" steps="959"/>
+			<range distance_min="0.3" distance_max="15.0"/>
+			<noise distance="0.002"/>
+			<!-- 引擎发 LaserScan；三维点由 uv_sim 的 laser_sim 节点换算成 PointCloud2 -->
+			<ros_publisher topic="/auv/laser_scan"/>
 		</sensor>
 
 		<!-- ====== 执行机构 / 推进器 (Actuators/Thrusters) ====== -->

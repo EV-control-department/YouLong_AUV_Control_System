@@ -1,0 +1,29 @@
+{
+  "run": "youlong/runs/20261022_225702_141335",
+  "episode": "youlong/episodes/2026-10-22T22-57-15_mission",
+  "final": false,
+  "final_decision": {},
+  "elapsed_s": 104.12,
+  "phase": "acquire",
+  "gate_traversals": 0,
+  "blue_hover_checkpoints": 0,
+  "flare_completed": [],
+  "steps": 5,
+  "actions": 5,
+  "model_calls": 4,
+  "phase_authorizations": 1,
+  "local_continuations": 1,
+  "model_latency_s": 15.9,
+  "guard_overrides": 2,
+  "skills": {
+    "move_body": {
+      "calls": 5,
+      "wall_s": 87.67024397850037
+    }
+  },
+  "alignments": [],
+  "contacts": [],
+  "failures": [],
+  "gate_reviews": [],
+  "final_hold_verified": false
+}

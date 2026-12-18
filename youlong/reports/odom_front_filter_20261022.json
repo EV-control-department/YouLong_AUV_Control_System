@@ -1,0 +1,82 @@
+{
+  "episode": "youlong/episodes/2026-10-22T19-36-00_mission",
+  "filter": "EMA odom",
+  "alpha": 0.25,
+  "observations": [
+    {
+      "step": 1,
+      "position_odom": [
+        4.754,
+        0.196,
+        0.939
+      ],
+      "raw_position_odom": [
+        4.754,
+        0.196,
+        0.939
+      ],
+      "age_s": 0.657,
+      "filter_updates": 1,
+      "cached": false,
+      "action": {
+        "skill": "move_body",
+        "params": {
+          "dx": 1.577,
+          "dy": 0.132,
+          "dz": 0.009
+        }
+      }
+    },
+    {
+      "step": 2,
+      "position_odom": [
+        4.699,
+        0.192,
+        0.854
+      ],
+      "raw_position_odom": [
+        4.546,
+        0.178,
+        0.606
+      ],
+      "age_s": 0.51,
+      "filter_updates": 3,
+      "cached": false,
+      "action": {
+        "skill": "look_at_point",
+        "params": {
+          "x": 4.699,
+          "y": 0.192,
+          "frame": "odom",
+          "allow_behind": true
+        }
+      }
+    },
+    {
+      "step": 3,
+      "position_odom": [
+        4.708,
+        0.192,
+        0.808
+      ],
+      "raw_position_odom": [
+        4.736,
+        0.194,
+        0.669
+      ],
+      "age_s": 1.019,
+      "filter_updates": 4,
+      "cached": false,
+      "action": {
+        "skill": "bump_flare",
+        "params": {
+          "x": 11.013,
+          "y": -1.373,
+          "z": 0.72,
+          "class": "blue_stick",
+          "permit_id": "c6608cf0571d4e17ab392fa3bb3ab983"
+        }
+      }
+    }
+  ]
+}

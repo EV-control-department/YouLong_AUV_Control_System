@@ -1,0 +1,36 @@
+# Explicit opt-in profile for the CURRENT agent_test pool layout.
+# Rounded pre-launch poolside estimates; not live simulator ground truth.
+# Error bounds are conservative engineering assumptions, not measured accuracy.
+name: sauvc_2026_finals_poolside
+rulebook: https://sauvc.org/rulebook/
+rulebook_version: 6.1.0
+class_names:
+  0: blue_drump
+  1: blue_stick
+  2: gate_green_stick
+  3: gate_red_stick
+  4: red_drump
+  5: red_stick
+  6: yellow_flag
+  7: yellow_stick
+survey:
+  source: pre_launch_poolside_estimate_of_agent_test_layout
+  frame: map
+  pool: {x_min: 0.0, x_max: 25.0, y_min: -8.0, y_max: 8.0, bottom_z: 1.6, depth_error_m: 0.1}
+  gate: {x: 16.0, y: 2.0, x_error_m: 0.75, y_error_m: 0.5, width_m: 1.5, opening_height_m: 1.0}
+  target_area: {x: 22.0, y: 0.0, error_m: 2.0}
+  obstacles:
+    - {name: orange_flare, x: 6.0, y: 0.5, radius_m: 0.15, error_m: 0.5}
+    - {name: red_flare, x: 13.0, y: 1.5, radius_m: 0.15, error_m: 0.4}
+    - {name: blue_flare, x: 10.5, y: 1.5, radius_m: 0.15, error_m: 0.4}
+    - {name: yellow_flare, x: 11.5, y: -2.0, radius_m: 0.15, error_m: 0.4}
+vehicle: {half_length_m: 0.6, radius_m: 0.25, half_height_m: 0.15}
+mission:
+  search_depth_m: 0.8
+  crossing_depth_m: 1.05
+  transit_end_x: 10.0
+  bypass_y: -0.75
+  staging_x: 14.3
+  observation_min_x: 20.0
+  max_observation_x: 22.5
+  stage_steps: {dive: 4, transit: 16, acquire: 30, align: 10, cross: 12, verify: 4, observe: 10, complete: 3}

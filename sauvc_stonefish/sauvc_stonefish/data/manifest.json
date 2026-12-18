@@ -1,0 +1,1364 @@
+{
+  "schema_version": 1,
+  "units": "metres",
+  "frame_conversion": {
+    "matrix": [
+      [
+        1,
+        0,
+        0
+      ],
+      [
+        0,
+        -1,
+        0
+      ],
+      [
+        0,
+        0,
+        -1
+      ]
+    ],
+    "water_z": 0
+  },
+  "spawn_recommendation_ned": {
+    "xyz": [
+      0.7,
+      0,
+      0.45
+    ],
+    "rpy": [
+      0,
+      0,
+      0
+    ],
+    "note": "Vehicle centre. Verify your vehicle extents against the starting zone and pool depth."
+  },
+  "assumptions": [
+    "NED geographic origin 0,0 is a placeholder, not the venue geolocation.",
+    "Water is an infinite Stonefish ocean with physical pool walls, not a bounded CFD fluid.",
+    "Thin rods are rigid fixed obstacles; golf balls are separate submerged dynamic spheres by default.",
+    "No AUV, robot sensor, communication modem, pinger waveform, scorekeeper or gripper is supplied.",
+    "Pinger housing is geometric only; nominal 45kHz marker is metadata, not an acoustic signal.",
+    "Material, friction, lighting, Jerlov and ball-mass defaults are uncalibrated."
+  ],
+  "pinger": {
+    "body": "pinger_housing",
+    "nominal_frequency_hz": 45000,
+    "simulation": "geometry_only"
+  },
+  "bodies": [
+    {
+      "name": "pool_floor_0",
+      "semantic_id": 1,
+      "scenes": [
+        "finals",
+        "qualification"
+      ],
+      "dynamic": false,
+      "material": "sauvc_Concrete",
+      "texture": "pool_floor",
+      "convex": true,
+      "anchor_blender": [
+        6.25,
+        0,
+        -1.85
+      ],
+      "pose_ned": [
+        6.25,
+        0,
+        1.85
+      ],
+      "collision_local_aabb_blender": [
+        [
+          -6.25,
+          -8.0,
+          -0.0
+        ],
+        [
+          6.25,
+          8.0,
+          0.6500000000000001
+        ]
+      ],
+      "visual_triangles": 12,
+      "collision_triangles": 12,
+      "visual": "meshes/pool_floor_0_visual.obj",
+      "collision": "meshes/pool_floor_0_collision.obj"
+    },
+    {
+      "name": "pool_floor_1",
+      "semantic_id": 1,
+      "scenes": [
+        "finals",
+        "qualification"
+      ],
+      "dynamic": false,
+      "material": "sauvc_Concrete",
+      "texture": "pool_floor",
+      "convex": true,
+      "anchor_blender": [
+        18.75,
+        0,
+        -1.85
+      ],
+      "pose_ned": [
+        18.75,
+        0,
+        1.85
+      ],
+      "collision_local_aabb_blender": [
+        [
+          -6.25,
+          -8.0,
+          -0.0
+        ],
+        [
+          6.25,
+          8.0,
+          0.6500000000000001
+        ]
+      ],
+      "visual_triangles": 12,
+      "collision_triangles": 12,
+      "visual": "meshes/pool_floor_1_visual.obj",
+      "collision": "meshes/pool_floor_1_collision.obj"
+    },
+    {
+      "name": "pool_wall_north",
+      "semantic_id": 2,
+      "scenes": [
+        "finals",
+        "qualification"
+      ],
+      "dynamic": false,
+      "material": "sauvc_Concrete",
+      "texture": "pool_tile",
+      "convex": true,
+      "anchor_blender": [
+        12.5,
+        8.12,
+        -0.7100000000000001
+      ],
+      "pose_ned": [
+        12.5,
+        -8.12,
+        0.7100000000000001
+      ],
+      "collision_local_aabb_blender": [
+        [
+          -12.5,
+          -0.12,
+          -0.89
+        ],
+        [
+          12.5,
+          0.12,
+          0.89
+        ]
+      ],
+      "visual_triangles": 12,
+      "collision_triangles": 12,
+      "visual": "meshes/pool_wall_north_visual.obj",
+      "collision": "meshes/pool_wall_north_collision.obj"
+    },
+    {
+      "name": "pool_wall_south",
+      "semantic_id": 2,
+      "scenes": [
+        "finals",
+        "qualification"
+      ],
+      "dynamic": false,
+      "material": "sauvc_Concrete",
+      "texture": "pool_tile",
+      "convex": true,
+      "anchor_blender": [
+        12.5,
+        -8.12,
+        -0.7100000000000001
+      ],
+      "pose_ned": [
+        12.5,
+        8.12,
+        0.7100000000000001
+      ],
+      "collision_local_aabb_blender": [
+        [
+          -12.5,
+          -0.12,
+          -0.89
+        ],
+        [
+          12.5,
+          0.12,
+          0.89
+        ]
+      ],
+      "visual_triangles": 12,
+      "collision_triangles": 12,
+      "visual": "meshes/pool_wall_south_visual.obj",
+      "collision": "meshes/pool_wall_south_collision.obj"
+    },
+    {
+      "name": "pool_wall_start",
+      "semantic_id": 2,
+      "scenes": [
+        "finals",
+        "qualification"
+      ],
+      "dynamic": false,
+      "material": "sauvc_Concrete",
+      "texture": "pool_tile",
+      "convex": true,
+      "anchor_blender": [
+        -0.12,
+        0,
+        -0.7100000000000001
+      ],
+      "pose_ned": [
+        -0.12,
+        0,
+        0.7100000000000001
+      ],
+      "collision_local_aabb_blender": [
+        [
+          -0.12,
+          -8.24,
+          -0.89
+        ],
+        [
+          0.12,
+          8.24,
+          0.89
+        ]
+      ],
+      "visual_triangles": 12,
+      "collision_triangles": 12,
+      "visual": "meshes/pool_wall_start_visual.obj",
+      "collision": "meshes/pool_wall_start_collision.obj"
+    },
+    {
+      "name": "pool_wall_target",
+      "semantic_id": 2,
+      "scenes": [
+        "finals",
+        "qualification"
+      ],
+      "dynamic": false,
+      "material": "sauvc_Concrete",
+      "texture": "pool_tile",
+      "convex": true,
+      "anchor_blender": [
+        25.12,
+        0,
+        -0.7100000000000001
+      ],
+      "pose_ned": [
+        25.12,
+        0,
+        0.7100000000000001
+      ],
+      "collision_local_aabb_blender": [
+        [
+          -0.12,
+          -8.24,
+          -0.89
+        ],
+        [
+          0.12,
+          8.24,
+          0.89
+        ]
+      ],
+      "visual_triangles": 12,
+      "collision_triangles": 12,
+      "visual": "meshes/pool_wall_target_visual.obj",
+      "collision": "meshes/pool_wall_target_collision.obj"
+    },
+    {
+      "name": "deck_south",
+      "semantic_id": 3,
+      "scenes": [
+        "finals",
+        "qualification"
+      ],
+      "dynamic": false,
+      "material": "sauvc_Concrete",
+      "texture": "palette",
+      "convex": true,
+      "anchor_blender": [
+        12.5,
+        -9.2,
+        0.03
+      ],
+      "pose_ned": [
+        12.5,
+        9.2,
+        -0.03
+      ],
+      "collision_local_aabb_blender": [
+        [
+          -14.5,
+          -0.95,
+          -0.07
+        ],
+        [
+          14.5,
+          0.95,
+          0.07
+        ]
+      ],
+      "visual_triangles": 12,
+      "collision_triangles": 12,
+      "visual": "meshes/deck_south_visual.obj",
+      "collision": "meshes/deck_south_collision.obj"
+    },
+    {
+      "name": "deck_north",
+      "semantic_id": 3,
+      "scenes": [
+        "finals",
+        "qualification"
+      ],
+      "dynamic": false,
+      "material": "sauvc_Concrete",
+      "texture": "palette",
+      "convex": true,
+      "anchor_blender": [
+        12.5,
+        9.2,
+        0.03
+      ],
+      "pose_ned": [
+        12.5,
+        -9.2,
+        -0.03
+      ],
+      "collision_local_aabb_blender": [
+        [
+          -14.5,
+          -0.95,
+          -0.07
+        ],
+        [
+          14.5,
+          0.95,
+          0.07
+        ]
+      ],
+      "visual_triangles": 12,
+      "collision_triangles": 12,
+      "visual": "meshes/deck_north_visual.obj",
+      "collision": "meshes/deck_north_collision.obj"
+    },
+    {
+      "name": "deck_start",
+      "semantic_id": 3,
+      "scenes": [
+        "finals",
+        "qualification"
+      ],
+      "dynamic": false,
+      "material": "sauvc_Concrete",
+      "texture": "palette",
+      "convex": true,
+      "anchor_blender": [
+        -1.2,
+        0,
+        0.03
+      ],
+      "pose_ned": [
+        -1.2,
+        0,
+        -0.03
+      ],
+      "collision_local_aabb_blender": [
+        [
+          -0.95,
+          -8.25,
+          -0.07
+        ],
+        [
+          0.95,
+          8.25,
+          0.07
+        ]
+      ],
+      "visual_triangles": 12,
+      "collision_triangles": 12,
+      "visual": "meshes/deck_start_visual.obj",
+      "collision": "meshes/deck_start_collision.obj"
+    },
+    {
+      "name": "deck_target",
+      "semantic_id": 3,
+      "scenes": [
+        "finals",
+        "qualification"
+      ],
+      "dynamic": false,
+      "material": "sauvc_Concrete",
+      "texture": "palette",
+      "convex": true,
+      "anchor_blender": [
+        26.2,
+        0,
+        0.03
+      ],
+      "pose_ned": [
+        26.2,
+        0,
+        -0.03
+      ],
+      "collision_local_aabb_blender": [
+        [
+          -0.95,
+          -8.25,
+          -0.07
+        ],
+        [
+          0.95,
+          8.25,
+          0.07
+        ]
+      ],
+      "visual_triangles": 12,
+      "collision_triangles": 12,
+      "visual": "meshes/deck_target_visual.obj",
+      "collision": "meshes/deck_target_collision.obj"
+    },
+    {
+      "name": "coping_north",
+      "semantic_id": 3,
+      "scenes": [
+        "finals",
+        "qualification"
+      ],
+      "dynamic": false,
+      "material": "sauvc_Concrete",
+      "texture": "palette",
+      "convex": true,
+      "anchor_blender": [
+        12.5,
+        8.06,
+        0.17
+      ],
+      "pose_ned": [
+        12.5,
+        -8.06,
+        -0.17
+      ],
+      "collision_local_aabb_blender": [
+        [
+          -12.32,
+          -0.21,
+          -0.07
+        ],
+        [
+          12.32,
+          0.21,
+          0.07
+        ]
+      ],
+      "visual_triangles": 12,
+      "collision_triangles": 12,
+      "visual": "meshes/coping_north_visual.obj",
+      "collision": "meshes/coping_north_collision.obj"
+    },
+    {
+      "name": "coping_south",
+      "semantic_id": 3,
+      "scenes": [
+        "finals",
+        "qualification"
+      ],
+      "dynamic": false,
+      "material": "sauvc_Concrete",
+      "texture": "palette",
+      "convex": true,
+      "anchor_blender": [
+        12.5,
+        -8.06,
+        0.17
+      ],
+      "pose_ned": [
+        12.5,
+        8.06,
+        -0.17
+      ],
+      "collision_local_aabb_blender": [
+        [
+          -12.32,
+          -0.21,
+          -0.07
+        ],
+        [
+          12.32,
+          0.21,
+          0.07
+        ]
+      ],
+      "visual_triangles": 12,
+      "collision_triangles": 12,
+      "visual": "meshes/coping_south_visual.obj",
+      "collision": "meshes/coping_south_collision.obj"
+    },
+    {
+      "name": "coping_start",
+      "semantic_id": 3,
+      "scenes": [
+        "finals",
+        "qualification"
+      ],
+      "dynamic": false,
+      "material": "sauvc_Concrete",
+      "texture": "palette",
+      "convex": true,
+      "anchor_blender": [
+        -0.06,
+        0,
+        0.17
+      ],
+      "pose_ned": [
+        -0.06,
+        0,
+        -0.17
+      ],
+      "collision_local_aabb_blender": [
+        [
+          -0.21,
+          -8.27,
+          -0.07
+        ],
+        [
+          0.21,
+          8.27,
+          0.07
+        ]
+      ],
+      "visual_triangles": 12,
+      "collision_triangles": 12,
+      "visual": "meshes/coping_start_visual.obj",
+      "collision": "meshes/coping_start_collision.obj"
+    },
+    {
+      "name": "coping_target",
+      "semantic_id": 3,
+      "scenes": [
+        "finals",
+        "qualification"
+      ],
+      "dynamic": false,
+      "material": "sauvc_Concrete",
+      "texture": "palette",
+      "convex": true,
+      "anchor_blender": [
+        25.06,
+        0,
+        0.17
+      ],
+      "pose_ned": [
+        25.06,
+        0,
+        -0.17
+      ],
+      "collision_local_aabb_blender": [
+        [
+          -0.21,
+          -8.27,
+          -0.07
+        ],
+        [
+          0.21,
+          8.27,
+          0.07
+        ]
+      ],
+      "visual_triangles": 12,
+      "collision_triangles": 12,
+      "visual": "meshes/coping_target_visual.obj",
+      "collision": "meshes/coping_target_collision.obj"
+    },
+    {
+      "name": "navigation_gate",
+      "semantic_id": 10,
+      "scenes": [
+        "finals"
+      ],
+      "dynamic": false,
+      "material": "sauvc_PVC",
+      "texture": "palette",
+      "convex": false,
+      "anchor_blender": [
+        16.0,
+        0.0,
+        -1.488
+      ],
+      "pose_ned": [
+        16.0,
+        -0.0,
+        1.488
+      ],
+      "collision_local_aabb_blender": [
+        [
+          -0.16,
+          -0.86,
+          -0.005120000000000001
+        ],
+        [
+          0.16,
+          0.86,
+          1.04
+        ]
+      ],
+      "visual_triangles": 300,
+      "collision_triangles": 60,
+      "visual": "meshes/navigation_gate_visual.obj",
+      "collision": "meshes/navigation_gate_collision.obj"
+    },
+    {
+      "name": "orange_obstacle",
+      "semantic_id": 20,
+      "scenes": [
+        "finals"
+      ],
+      "dynamic": false,
+      "material": "sauvc_PVC",
+      "texture": "palette",
+      "convex": true,
+      "anchor_blender": [
+        6.0,
+        1.0,
+        -0.696
+      ],
+      "pose_ned": [
+        6.0,
+        -1.0,
+        0.696
+      ],
+      "collision_local_aabb_blender": [
+        [
+          -0.075,
+          -0.075,
+          -0.696
+        ],
+        [
+          0.075,
+          0.075,
+          0.696
+        ]
+      ],
+      "visual_triangles": 384,
+      "collision_triangles": 128,
+      "visual": "meshes/orange_obstacle_visual.obj",
+      "collision": "meshes/orange_obstacle_collision.obj"
+    },
+    {
+      "name": "start_frame",
+      "semantic_id": 11,
+      "scenes": [
+        "finals"
+      ],
+      "dynamic": false,
+      "material": "sauvc_PVC",
+      "texture": "palette",
+      "convex": false,
+      "anchor_blender": [
+        0,
+        0,
+        0
+      ],
+      "pose_ned": [
+        0,
+        0,
+        0
+      ],
+      "collision_local_aabb_blender": [
+        [
+          0.0,
+          -0.7000000000000001,
+          0.0
+        ],
+        [
+          1.4,
+          0.7000000000000001,
+          0.05
+        ]
+      ],
+      "visual_triangles": 384,
+      "collision_triangles": 384,
+      "visual": "meshes/start_frame_visual.obj",
+      "collision": "meshes/start_frame_collision.obj"
+    },
+    {
+      "name": "flare_blue",
+      "semantic_id": 30,
+      "scenes": [
+        "finals"
+      ],
+      "dynamic": false,
+      "material": "sauvc_PVC",
+      "texture": "palette",
+      "convex": false,
+      "anchor_blender": [
+        11.0,
+        1.4,
+        -1.552
+      ],
+      "pose_ned": [
+        11.0,
+        -1.4,
+        1.552
+      ],
+      "collision_local_aabb_blender": [
+        [
+          -0.055,
+          -0.055,
+          -0.0017600000000000011
+        ],
+        [
+          0.055,
+          0.055,
+          0.8
+        ]
+      ],
+      "visual_triangles": 512,
+      "collision_triangles": 192,
+      "visual": "meshes/flare_blue_visual.obj",
+      "collision": "meshes/flare_blue_collision.obj"
+    },
+    {
+      "name": "golf_ball_blue",
+      "semantic_id": 40,
+      "scenes": [
+        "finals"
+      ],
+      "dynamic": true,
+      "material": "sauvc_GolfBall",
+      "texture": "palette",
+      "convex": false,
+      "anchor_blender": [
+        11.0,
+        1.4,
+        -0.73055
+      ],
+      "pose_ned": [
+        11.0,
+        -1.4,
+        0.73055
+      ],
+      "collision_local_aabb_blender": [
+        [
+          -0.02135,
+          -0.02135,
+          -0.02135
+        ],
+        [
+          0.02135,
+          0.02135,
+          0.02135
+        ]
+      ],
+      "visual_triangles": 2208,
+      "collision_triangles": 2208,
+      "visual": "meshes/golf_ball_blue_visual.obj",
+      "collision": "meshes/golf_ball_blue_collision.obj"
+    },
+    {
+      "name": "flare_red",
+      "semantic_id": 31,
+      "scenes": [
+        "finals"
+      ],
+      "dynamic": false,
+      "material": "sauvc_PVC",
+      "texture": "palette",
+      "convex": false,
+      "anchor_blender": [
+        13.5,
+        2.1,
+        -1.568
+      ],
+      "pose_ned": [
+        13.5,
+        -2.1,
+        1.568
+      ],
+      "collision_local_aabb_blender": [
+        [
+          -0.055,
+          -0.055,
+          -0.0017600000000000011
+        ],
+        [
+          0.055,
+          0.055,
+          0.8
+        ]
+      ],
+      "visual_triangles": 512,
+      "collision_triangles": 192,
+      "visual": "meshes/flare_red_visual.obj",
+      "collision": "meshes/flare_red_collision.obj"
+    },
+    {
+      "name": "golf_ball_red",
+      "semantic_id": 41,
+      "scenes": [
+        "finals"
+      ],
+      "dynamic": true,
+      "material": "sauvc_GolfBall",
+      "texture": "palette",
+      "convex": false,
+      "anchor_blender": [
+        13.5,
+        2.1,
+        -0.74655
+      ],
+      "pose_ned": [
+        13.5,
+        -2.1,
+        0.74655
+      ],
+      "collision_local_aabb_blender": [
+        [
+          -0.02135,
+          -0.02135,
+          -0.02135
+        ],
+        [
+          0.02135,
+          0.02135,
+          0.02135
+        ]
+      ],
+      "visual_triangles": 2208,
+      "collision_triangles": 2208,
+      "visual": "meshes/golf_ball_red_visual.obj",
+      "collision": "meshes/golf_ball_red_collision.obj"
+    },
+    {
+      "name": "flare_yellow",
+      "semantic_id": 32,
+      "scenes": [
+        "finals"
+      ],
+      "dynamic": false,
+      "material": "sauvc_PVC",
+      "texture": "palette",
+      "convex": false,
+      "anchor_blender": [
+        11.8,
+        -4.3,
+        -1.5776000000000001
+      ],
+      "pose_ned": [
+        11.8,
+        4.3,
+        1.5776000000000001
+      ],
+      "collision_local_aabb_blender": [
+        [
+          -0.055,
+          -0.055,
+          -0.0017600000000000011
+        ],
+        [
+          0.055,
+          0.055,
+          0.8
+        ]
+      ],
+      "visual_triangles": 512,
+      "collision_triangles": 192,
+      "visual": "meshes/flare_yellow_visual.obj",
+      "collision": "meshes/flare_yellow_collision.obj"
+    },
+    {
+      "name": "golf_ball_yellow",
+      "semantic_id": 42,
+      "scenes": [
+        "finals"
+      ],
+      "dynamic": true,
+      "material": "sauvc_GolfBall",
+      "texture": "palette",
+      "convex": false,
+      "anchor_blender": [
+        11.8,
+        -4.3,
+        -0.7561500000000001
+      ],
+      "pose_ned": [
+        11.8,
+        4.3,
+        0.7561500000000001
+      ],
+      "collision_local_aabb_blender": [
+        [
+          -0.02135,
+          -0.02135,
+          -0.02135
+        ],
+        [
+          0.02135,
+          0.02135,
+          0.02135
+        ]
+      ],
+      "visual_triangles": 2208,
+      "collision_triangles": 2208,
+      "visual": "meshes/golf_ball_yellow_visual.obj",
+      "collision": "meshes/golf_ball_yellow_collision.obj"
+    },
+    {
+      "name": "drum_01_blue",
+      "semantic_id": 50,
+      "scenes": [
+        "finals"
+      ],
+      "dynamic": false,
+      "material": "sauvc_PVC",
+      "texture": "palette",
+      "convex": false,
+      "anchor_blender": [
+        24.1,
+        4.8,
+        -1.2288
+      ],
+      "pose_ned": [
+        24.1,
+        -4.8,
+        1.2288
+      ],
+      "collision_local_aabb_blender": [
+        [
+          -0.3094416064358821,
+          -0.3,
+          -0.009595088571655261
+        ],
+        [
+          0.29984651786422684,
+          0.3,
+          0.3094416064358821
+        ]
+      ],
+      "visual_triangles": 1536,
+      "collision_triangles": 384,
+      "visual": "meshes/drum_01_blue_visual.obj",
+      "collision": "meshes/drum_01_blue_collision.obj"
+    },
+    {
+      "name": "drum_02_red",
+      "semantic_id": 51,
+      "scenes": [
+        "finals"
+      ],
+      "dynamic": false,
+      "material": "sauvc_PVC",
+      "texture": "palette",
+      "convex": false,
+      "anchor_blender": [
+        24.1,
+        2.4,
+        -1.2288
+      ],
+      "pose_ned": [
+        24.1,
+        -2.4,
+        1.2288
+      ],
+      "collision_local_aabb_blender": [
+        [
+          -0.3094416064358821,
+          -0.3,
+          -0.009595088571655261
+        ],
+        [
+          0.29984651786422684,
+          0.3,
+          0.3094416064358821
+        ]
+      ],
+      "visual_triangles": 1536,
+      "collision_triangles": 384,
+      "visual": "meshes/drum_02_red_visual.obj",
+      "collision": "meshes/drum_02_red_collision.obj"
+    },
+    {
+      "name": "pinger_housing",
+      "semantic_id": 60,
+      "scenes": [
+        "finals"
+      ],
+      "dynamic": false,
+      "material": "sauvc_Steel",
+      "texture": "palette",
+      "convex": true,
+      "anchor_blender": [
+        24.1,
+        2.4,
+        -1.2288
+      ],
+      "pose_ned": [
+        24.1,
+        -2.4,
+        1.2288
+      ],
+      "collision_local_aabb_blender": [
+        [
+          -0.02318813071483354,
+          -0.022,
+          0.016815545438383595
+        ],
+        [
+          0.02318813071483354,
+          0.022,
+          0.0931844545616164
+        ]
+      ],
+      "visual_triangles": 128,
+      "collision_triangles": 128,
+      "visual": "meshes/pinger_housing_visual.obj",
+      "collision": "meshes/pinger_housing_collision.obj"
+    },
+    {
+      "name": "drum_03_red",
+      "semantic_id": 52,
+      "scenes": [
+        "finals"
+      ],
+      "dynamic": false,
+      "material": "sauvc_PVC",
+      "texture": "palette",
+      "convex": false,
+      "anchor_blender": [
+        24.1,
+        0.0,
+        -1.2288
+      ],
+      "pose_ned": [
+        24.1,
+        -0.0,
+        1.2288
+      ],
+      "collision_local_aabb_blender": [
+        [
+          -0.3094416064358821,
+          -0.3,
+          -0.009595088571655261
+        ],
+        [
+          0.29984651786422684,
+          0.3,
+          0.3094416064358821
+        ]
+      ],
+      "visual_triangles": 1536,
+      "collision_triangles": 384,
+      "visual": "meshes/drum_03_red_visual.obj",
+      "collision": "meshes/drum_03_red_collision.obj"
+    },
+    {
+      "name": "drum_04_red",
+      "semantic_id": 53,
+      "scenes": [
+        "finals"
+      ],
+      "dynamic": false,
+      "material": "sauvc_PVC",
+      "texture": "palette",
+      "convex": false,
+      "anchor_blender": [
+        24.1,
+        -2.4,
+        -1.2288
+      ],
+      "pose_ned": [
+        24.1,
+        2.4,
+        1.2288
+      ],
+      "collision_local_aabb_blender": [
+        [
+          -0.3094416064358821,
+          -0.3,
+          -0.009595088571655261
+        ],
+        [
+          0.29984651786422684,
+          0.3,
+          0.3094416064358821
+        ]
+      ],
+      "visual_triangles": 1536,
+      "collision_triangles": 384,
+      "visual": "meshes/drum_04_red_visual.obj",
+      "collision": "meshes/drum_04_red_collision.obj"
+    },
+    {
+      "name": "qualification_gate_0",
+      "semantic_id": 70,
+      "scenes": [
+        "qualification"
+      ],
+      "dynamic": false,
+      "material": "sauvc_PVC",
+      "texture": "palette",
+      "convex": false,
+      "anchor_blender": [
+        10.0,
+        -4.0,
+        0
+      ],
+      "pose_ned": [
+        10.0,
+        4.0,
+        0
+      ],
+      "collision_local_aabb_blender": [
+        [
+          -0.02,
+          -0.79,
+          -1.52
+        ],
+        [
+          0.02,
+          0.79,
+          0.04
+        ]
+      ],
+      "visual_triangles": 84,
+      "collision_triangles": 36,
+      "visual": "meshes/qualification_gate_0_visual.obj",
+      "collision": "meshes/qualification_gate_0_collision.obj"
+    },
+    {
+      "name": "qualification_start_0",
+      "semantic_id": 72,
+      "scenes": [
+        "qualification"
+      ],
+      "dynamic": false,
+      "material": "sauvc_PVC",
+      "texture": "palette",
+      "convex": true,
+      "anchor_blender": [
+        0,
+        -4.0,
+        -0.12
+      ],
+      "pose_ned": [
+        0,
+        4.0,
+        0.12
+      ],
+      "collision_local_aabb_blender": [
+        [
+          -0.006,
+          -0.5,
+          -0.12
+        ],
+        [
+          0.006,
+          0.5,
+          0.12
+        ]
+      ],
+      "visual_triangles": 12,
+      "collision_triangles": 12,
+      "visual": "meshes/qualification_start_0_visual.obj",
+      "collision": "meshes/qualification_start_0_collision.obj"
+    },
+    {
+      "name": "qualification_gate_1",
+      "semantic_id": 71,
+      "scenes": [
+        "qualification"
+      ],
+      "dynamic": false,
+      "material": "sauvc_PVC",
+      "texture": "palette",
+      "convex": false,
+      "anchor_blender": [
+        10.0,
+        4.0,
+        0
+      ],
+      "pose_ned": [
+        10.0,
+        -4.0,
+        0
+      ],
+      "collision_local_aabb_blender": [
+        [
+          -0.02,
+          -0.79,
+          -1.52
+        ],
+        [
+          0.02,
+          0.79,
+          0.04
+        ]
+      ],
+      "visual_triangles": 84,
+      "collision_triangles": 36,
+      "visual": "meshes/qualification_gate_1_visual.obj",
+      "collision": "meshes/qualification_gate_1_collision.obj"
+    },
+    {
+      "name": "qualification_start_1",
+      "semantic_id": 73,
+      "scenes": [
+        "qualification"
+      ],
+      "dynamic": false,
+      "material": "sauvc_PVC",
+      "texture": "palette",
+      "convex": true,
+      "anchor_blender": [
+        0,
+        4.0,
+        -0.12
+      ],
+      "pose_ned": [
+        0,
+        -4.0,
+        0.12
+      ],
+      "collision_local_aabb_blender": [
+        [
+          -0.006,
+          -0.5,
+          -0.12
+        ],
+        [
+          0.006,
+          0.5,
+          0.12
+        ]
+      ],
+      "visual_triangles": 12,
+      "collision_triangles": 12,
+      "visual": "meshes/qualification_start_1_visual.obj",
+      "collision": "meshes/qualification_start_1_collision.obj"
+    },
+    {
+      "name": "venue_context",
+      "semantic_id": 4,
+      "scenes": [
+        "finals",
+        "qualification"
+      ],
+      "dynamic": false,
+      "material": "sauvc_Concrete",
+      "texture": "palette",
+      "convex": false,
+      "anchor_blender": [
+        0,
+        0,
+        0
+      ],
+      "pose_ned": [
+        0,
+        0,
+        0
+      ],
+      "collision_local_aabb_blender": [
+        [
+          -2.0,
+          9.0,
+          0.0
+        ],
+        [
+          27.0,
+          10.39,
+          3.8
+        ]
+      ],
+      "visual_triangles": 2028,
+      "collision_triangles": 2028,
+      "visual": "meshes/venue_context_visual.obj",
+      "collision": "meshes/venue_context_collision.obj"
+    },
+    {
+      "name": "ladder_0",
+      "semantic_id": 5,
+      "scenes": [
+        "finals",
+        "qualification"
+      ],
+      "dynamic": false,
+      "material": "sauvc_Steel",
+      "texture": "palette",
+      "convex": false,
+      "anchor_blender": [
+        2.4,
+        0,
+        0
+      ],
+      "pose_ned": [
+        2.4,
+        0,
+        0
+      ],
+      "collision_local_aabb_blender": [
+        [
+          -0.275,
+          -8.673861999450875,
+          -0.95
+        ],
+        [
+          0.275,
+          -7.755,
+          0.7429786257504514
+        ]
+      ],
+      "visual_triangles": 1248,
+      "collision_triangles": 1248,
+      "visual": "meshes/ladder_0_visual.obj",
+      "collision": "meshes/ladder_0_collision.obj"
+    },
+    {
+      "name": "ladder_1",
+      "semantic_id": 5,
+      "scenes": [
+        "finals",
+        "qualification"
+      ],
+      "dynamic": false,
+      "material": "sauvc_Steel",
+      "texture": "palette",
+      "convex": false,
+      "anchor_blender": [
+        21.4,
+        0,
+        0
+      ],
+      "pose_ned": [
+        21.4,
+        0,
+        0
+      ],
+      "collision_local_aabb_blender": [
+        [
+          -0.275,
+          -8.673861999450875,
+          -0.95
+        ],
+        [
+          0.275,
+          -7.755,
+          0.7429786257504514
+        ]
+      ],
+      "visual_triangles": 1248,
+      "collision_triangles": 1248,
+      "visual": "meshes/ladder_1_visual.obj",
+      "collision": "meshes/ladder_1_collision.obj"
+    }
+  ]
+}

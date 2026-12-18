@@ -1,0 +1,234 @@
+{
+  "samples": [
+    {
+      "step": 2,
+      "phase": "transit",
+      "repeat": 0,
+      "compact": false,
+      "ok": true,
+      "action_valid": true,
+      "latency_ms": 11572.3,
+      "usage": {
+        "prompt_tokens": 11159,
+        "completion_tokens": 124,
+        "total_tokens": 11283
+      },
+      "skill": "move_body",
+      "model": "Qwen/Qwen3.5-9B"
+    },
+    {
+      "step": 2,
+      "phase": "transit",
+      "repeat": 0,
+      "compact": true,
+      "ok": true,
+      "action_valid": true,
+      "latency_ms": 3560.0,
+      "usage": {
+        "prompt_tokens": 5418,
+        "completion_tokens": 55,
+        "total_tokens": 5473
+      },
+      "skill": "move_body",
+      "model": "Qwen/Qwen3.5-9B"
+    },
+    {
+      "step": 2,
+      "phase": "transit",
+      "repeat": 1,
+      "compact": true,
+      "ok": true,
+      "action_valid": true,
+      "latency_ms": 4165.0,
+      "usage": {
+        "prompt_tokens": 5418,
+        "completion_tokens": 55,
+        "total_tokens": 5473
+      },
+      "skill": "move_body",
+      "model": "Qwen/Qwen3.5-9B"
+    },
+    {
+      "step": 2,
+      "phase": "transit",
+      "repeat": 1,
+      "compact": false,
+      "ok": true,
+      "action_valid": true,
+      "latency_ms": 4242.4,
+      "usage": {
+        "prompt_tokens": 11159,
+        "completion_tokens": 124,
+        "total_tokens": 11283
+      },
+      "skill": "move_body",
+      "model": "Qwen/Qwen3.5-9B"
+    },
+    {
+      "step": 2,
+      "phase": "transit",
+      "repeat": 2,
+      "compact": false,
+      "ok": true,
+      "action_valid": true,
+      "latency_ms": 5223.3,
+      "usage": {
+        "prompt_tokens": 11159,
+        "completion_tokens": 87,
+        "total_tokens": 11246
+      },
+      "skill": "move_body",
+      "model": "Qwen/Qwen3.5-9B"
+    },
+    {
+      "step": 2,
+      "phase": "transit",
+      "repeat": 2,
+      "compact": true,
+      "ok": true,
+      "action_valid": true,
+      "latency_ms": 4008.6,
+      "usage": {
+        "prompt_tokens": 5418,
+        "completion_tokens": 55,
+        "total_tokens": 5473
+      },
+      "skill": "move_body",
+      "model": "Qwen/Qwen3.5-9B"
+    },
+    {
+      "step": 10,
+      "phase": "align",
+      "repeat": 0,
+      "compact": false,
+      "ok": true,
+      "action_valid": true,
+      "latency_ms": 5114.0,
+      "usage": {
+        "prompt_tokens": 11626,
+        "completion_tokens": 86,
+        "total_tokens": 11712
+      },
+      "skill": "move_body",
+      "model": "Qwen/Qwen3.5-9B"
+    },
+    {
+      "step": 10,
+      "phase": "align",
+      "repeat": 0,
+      "compact": true,
+      "ok": true,
+      "action_valid": true,
+      "latency_ms": 5802.8,
+      "usage": {
+        "prompt_tokens": 9227,
+        "completion_tokens": 127,
+        "total_tokens": 9354
+      },
+      "skill": "move_body",
+      "model": "Qwen/Qwen3.5-9B"
+    },
+    {
+      "step": 10,
+      "phase": "align",
+      "repeat": 1,
+      "compact": true,
+      "ok": true,
+      "action_valid": true,
+      "latency_ms": 5912.6,
+      "usage": {
+        "prompt_tokens": 9227,
+        "completion_tokens": 89,
+        "total_tokens": 9316
+      },
+      "skill": "move_body",
+      "model": "Qwen/Qwen3.5-9B"
+    },
+    {
+      "step": 10,
+      "phase": "align",
+      "repeat": 1,
+      "compact": false,
+      "ok": true,
+      "action_valid": true,
+      "latency_ms": 7633.2,
+      "usage": {
+        "prompt_tokens": 11626,
+        "completion_tokens": 88,
+        "total_tokens": 11714
+      },
+      "skill": "move_body",
+      "model": "Qwen/Qwen3.5-9B"
+    },
+    {
+      "step": 10,
+      "phase": "align",
+      "repeat": 2,
+      "compact": false,
+      "ok": true,
+      "action_valid": true,
+      "latency_ms": 6866.8,
+      "usage": {
+        "prompt_tokens": 11626,
+        "completion_tokens": 88,
+        "total_tokens": 11714
+      },
+      "skill": "move_body",
+      "model": "Qwen/Qwen3.5-9B"
+    },
+    {
+      "step": 10,
+      "phase": "align",
+      "repeat": 2,
+      "compact": true,
+      "ok": true,
+      "action_valid": true,
+      "latency_ms": 4498.4,
+      "usage": {
+        "prompt_tokens": 9227,
+        "completion_tokens": 89,
+        "total_tokens": 9316
+      },
+      "skill": "move_body",
+      "model": "Qwen/Qwen3.5-9B"
+    }
+  ],
+  "summaries": [
+    {
+      "step": 2,
+      "compact": false,
+      "samples": 3,
+      "median_latency_ms": 5223.3,
+      "max_latency_ms": 11572.3,
+      "median_prompt_tokens": 11159,
+      "valid_actions": 3
+    },
+    {
+      "step": 2,
+      "compact": true,
+      "samples": 3,
+      "median_latency_ms": 4008.6,
+      "max_latency_ms": 4165.0,
+      "median_prompt_tokens": 5418,
+      "valid_actions": 3
+    },
+    {
+      "step": 10,
+      "compact": false,
+      "samples": 3,
+      "median_latency_ms": 6866.8,
+      "max_latency_ms": 7633.2,
+      "median_prompt_tokens": 11626,
+      "valid_actions": 3
+    },
+    {
+      "step": 10,
+      "compact": true,
+      "samples": 3,
+      "median_latency_ms": 5802.8,
+      "max_latency_ms": 5912.6,
+      "median_prompt_tokens": 9227,
+      "valid_actions": 3
+    }
+  ]
+}
