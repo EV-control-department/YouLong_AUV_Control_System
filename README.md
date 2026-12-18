@@ -6,14 +6,14 @@
 
 ### 系统栈（自底向上）
 
-| 层 | 包 | 说明 |
-|---|---|---|
-| 仿真 | `stonefish_ros2` (C++) | Stonefish 1.6 水下物理仿真，无 GPU 模式 |
-| 硬件管理 | `uv_hm` | SIM：级联 PID + 推力分配 → 6 推进器；实机：hw_manager 占位 |
-| 运动控制 | `uv_control` | 运动 API：SET / WMOVE / BMOVE / TRAVEL |
-| 感知 | `uv_perception` | YOLO 目标检测 + 单目射线求交 3D 定位 |
-| 导航 | `uv_nav` | A* 路径规划 + 避障路径跟踪 |
-| 任务 | `uv_task` | JSON 竞赛任务顺序执行 |
+| 层       | 包                       | 说明                                                        |
+| -------- | ------------------------ | ----------------------------------------------------------- |
+| 仿真     | `stonefish_ros2` (C++) | Stonefish 1.6 水下物理仿真，无 GPU 模式                     |
+| 硬件管理 | `uv_hm`                | SIM：级联 PID + 推力分配 → 6 推进器；实机：hw_manager 占位 |
+| 运动控制 | `uv_control`           | 运动 API：SET / WMOVE / BMOVE / TRAVEL                      |
+| 感知     | `uv_perception`        | YOLO 目标检测 + 单目射线求交 3D 定位                        |
+| 导航     | `uv_nav`               | A* 路径规划 + 避障路径跟踪                                  |
+| 任务     | `uv_task`              | JSON 竞赛任务顺序执行                                       |
 
 ### 工作区结构
 
@@ -51,6 +51,28 @@ cd workspace_sim
 colcon build && source install/setup.bash
 ros2 launch uv_sim_bringup sim_bringup.py
 ```
+
+### SAUVC 2027 Stonefish 场景
+
+在仓库根目录加载工作区后，可分别启动决赛和资格赛。示例关闭默认视觉识别模型，保留仿真相机与运动控制接口。
+
+```bash
+source /opt/ros/jazzy/setup.bash
+source workspace_auv/install/local_setup.bash
+source workspace_sim/install/local_setup.bash
+
+# 决赛
+ros2 launch uv_sim_bringup sim_bringup.py \
+  scenario_desc:=sauvc_2027_finals.scn simulation_rate:=240.0 enable_ai:=false
+
+# 资格赛
+ros2 launch uv_sim_bringup sim_bringup.py \
+  scenario_desc:=sauvc_2027_qualification.scn simulation_rate:=240.0 enable_ai:=false
+```
+
+两个场景均使用巡云 AUV、50 × 25 m 泳池和 NED 坐标。决赛从水面起始框内出发，包含底置红绿条纹门、橙色障碍杆、绿垫上的四个开口桶、三色信标杆及其动态高尔夫球，以及带水下蓝标的 2 × 2 m 上浮框。资格赛从 A 道墙边的水下练习点出发，可练习完整穿门、掉头和返穿。尺寸依据 [SAUVC 2027 规则书 2027.4.1](https://sauvc.org/rulebook/) 第 7–9 节。
+
+场景采用 2 m 平底水深、一组固定的道具坐标和固定在水面的上浮框。决赛入口内的 `drum.scn` 和 `flare.scn` 引用带有摆放参数，可直接修改训练布局。三色杆用可沿航向倾倒的单轴底铰近似，碰杆和碰球事件接入现有的 `/sim/flare_contacts`。红桶内的 pinger 为几何外壳。投取球机构、声学信号和裁判计分需由对应的车辆或任务模块提供。
 
 ## 一键部署到 AUV 电脑
 

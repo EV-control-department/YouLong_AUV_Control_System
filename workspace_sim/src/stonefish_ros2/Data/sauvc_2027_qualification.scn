@@ -1,0 +1,23 @@
+<?xml version="1.0"?>
+<scenario>
+  <!-- SAUVC 2027.4.1 §7, §8.1. Practise outbound, U-turn and return in Lane A. -->
+
+  <include file="sauvc_2027/pool.scn"/>
+
+  <include file="sauvc_2027/qualification_lane.scn">
+    <arg name="name" value="QualGateA"/>
+    <arg name="y" value="-13"/>
+  </include>
+
+  <include file="sauvc_2027/qualification_lane.scn">
+    <arg name="name" value="QualGateB"/>
+    <arg name="y" value="-17"/>
+  </include>
+
+  <!-- Submerged practice spawn just off the starting wall. -->
+  <include file="xunyun_fixed.scn">
+    <arg name="robot_name" value="GIRONA500"/>
+    <arg name="robot_position" value="0.45 -13 0.55"/>
+    <arg name="robot_orientation" value="0 0 0"/>
+  </include>
+</scenario>

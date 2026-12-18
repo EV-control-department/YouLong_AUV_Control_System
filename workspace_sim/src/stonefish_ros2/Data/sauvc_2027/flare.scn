@@ -1,0 +1,50 @@
+<?xml version="1.0"?>
+<scenario>
+  <!-- A buoyant pole restores itself after tilting about the base pivot.
+       The unlatched ball can roll off when the AUV bumps the pole along X. -->
+  <robot name="$(arg name)" fixed="true" self_collisions="false">
+    <base_link name="Base" type="cylinder" physics="submerged" buoyant="false">
+      <dimensions radius="0.10" height="0.04"/>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <material name="PVC"/>
+      <look name="black"/>
+    </base_link>
+    <link name="Pole" type="cylinder" physics="submerged" buoyant="true">
+      <dimensions radius="0.008" height="0.76"/>
+      <origin xyz="0 0 -0.38" rpy="0 0 0"/>
+      <mass value="0.105"/>
+      <material name="PVC"/>
+      <look name="$(arg color)"/>
+    </link>
+    <joint name="Pivot" type="revolute">
+      <parent name="Base"/>
+      <child name="Pole"/>
+      <origin xyz="0 0 -0.02" rpy="0 0 0"/>
+      <axis xyz="0 1 0"/>
+      <limits min="-0.7" max="0.7"/>
+      <damping value="0.04"/>
+    </joint>
+    <world_transform xyz="$(arg x) $(arg y) 1.98" rpy="0 0 0"/>
+  </robot>
+
+  <dynamic name="$(arg name)GolfBall" type="sphere" physics="submerged" buoyant="true">
+    <dimensions radius="0.02135"/>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+    <mass value="0.04593"/>
+    <material name="Plastic"/>
+    <look name="white"/>
+    <world_transform xyz="$(arg x) $(arg y) 1.17865" rpy="0 0 0"/>
+  </dynamic>
+
+  <contact name="$(arg name)PoleContact">
+    <first_body name="GIRONA500/Vehicle" display="force"/>
+    <second_body name="$(arg name)/Pole"/>
+    <ros_publisher topic="/sim/contact/$(arg color)/pole"/>
+  </contact>
+
+  <contact name="$(arg name)BallContact">
+    <first_body name="GIRONA500/Vehicle" display="force"/>
+    <second_body name="$(arg name)GolfBall"/>
+    <ros_publisher topic="/sim/contact/$(arg color)/ball"/>
+  </contact>
+</scenario>
