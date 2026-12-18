@@ -1,0 +1,317 @@
+<?xml version="1.0"?>
+<scenario>
+  <!-- SAUVC 2027.4.1 §8–9. Prop coordinates give one repeatable training layout. -->
+
+  <include file="sauvc_2027/pool.scn"/>
+
+  <include file="sauvc_2027/qualification_lane.scn">
+    <arg name="name" value="QualGateA"/>
+    <arg name="y" value="-13"/>
+  </include>
+
+  <include file="sauvc_2027/qualification_lane.scn">
+    <arg name="name" value="QualGateB"/>
+    <arg name="y" value="-17"/>
+  </include>
+
+  <!-- Starting frame outer bounds: X=[0,1.4], Y=[-0.7,0.7]. -->
+
+  <static name="StartingZoneShore" type="box">
+    <dimensions xyz="0.04 1.4 0.04"/>
+    <material name="PVC"/>
+    <look name="white"/>
+    <world_transform xyz="0.02 0 0" rpy="0 0 0"/>
+  </static>
+
+  <static name="StartingZoneFar" type="box">
+    <dimensions xyz="0.04 1.4 0.04"/>
+    <material name="PVC"/>
+    <look name="white"/>
+    <world_transform xyz="1.38 0 0" rpy="0 0 0"/>
+  </static>
+
+  <static name="StartingZonePort" type="box">
+    <dimensions xyz="1.32 0.04 0.04"/>
+    <material name="PVC"/>
+    <look name="white"/>
+    <world_transform xyz="0.70 -0.68 0" rpy="0 0 0"/>
+  </static>
+
+  <static name="StartingZoneStarboard" type="box">
+    <dimensions xyz="1.32 0.04 0.04"/>
+    <material name="PVC"/>
+    <look name="white"/>
+    <world_transform xyz="0.70 0.68 0" rpy="0 0 0"/>
+  </static>
+
+  <!-- 1.5 m clear width, top 1.5 m above pool floor; X is 12 m beyond the start centre. -->
+
+  <static name="NavGateTop" type="box">
+    <dimensions xyz="0.06 1.62 0.06"/>
+    <material name="PVC"/>
+    <look name="white"/>
+    <world_transform xyz="12.70 0 0.53" rpy="0 0 0"/>
+  </static>
+
+  <static name="NavGatePort1" type="box">
+    <dimensions xyz="0.06 0.06 0.24"/>
+    <material name="PVC"/>
+    <look name="red"/>
+    <world_transform xyz="12.70 -0.78 0.68" rpy="0 0 0"/>
+  </static>
+
+  <static name="NavGatePort2" type="box">
+    <dimensions xyz="0.06 0.06 0.24"/>
+    <material name="PVC"/>
+    <look name="white"/>
+    <world_transform xyz="12.70 -0.78 0.92" rpy="0 0 0"/>
+  </static>
+
+  <static name="NavGatePort3" type="box">
+    <dimensions xyz="0.06 0.06 0.24"/>
+    <material name="PVC"/>
+    <look name="red"/>
+    <world_transform xyz="12.70 -0.78 1.16" rpy="0 0 0"/>
+  </static>
+
+  <static name="NavGatePort4" type="box">
+    <dimensions xyz="0.06 0.06 0.24"/>
+    <material name="PVC"/>
+    <look name="white"/>
+    <world_transform xyz="12.70 -0.78 1.4" rpy="0 0 0"/>
+  </static>
+
+  <static name="NavGatePort5" type="box">
+    <dimensions xyz="0.06 0.06 0.24"/>
+    <material name="PVC"/>
+    <look name="red"/>
+    <world_transform xyz="12.70 -0.78 1.64" rpy="0 0 0"/>
+  </static>
+
+  <static name="NavGatePort6" type="box">
+    <dimensions xyz="0.06 0.06 0.24"/>
+    <material name="PVC"/>
+    <look name="white"/>
+    <world_transform xyz="12.70 -0.78 1.88" rpy="0 0 0"/>
+  </static>
+
+  <static name="NavGateStarboard1" type="box">
+    <dimensions xyz="0.06 0.06 0.24"/>
+    <material name="PVC"/>
+    <look name="green"/>
+    <world_transform xyz="12.70 0.78 0.68" rpy="0 0 0"/>
+  </static>
+
+  <static name="NavGateStarboard2" type="box">
+    <dimensions xyz="0.06 0.06 0.24"/>
+    <material name="PVC"/>
+    <look name="white"/>
+    <world_transform xyz="12.70 0.78 0.92" rpy="0 0 0"/>
+  </static>
+
+  <static name="NavGateStarboard3" type="box">
+    <dimensions xyz="0.06 0.06 0.24"/>
+    <material name="PVC"/>
+    <look name="green"/>
+    <world_transform xyz="12.70 0.78 1.16" rpy="0 0 0"/>
+  </static>
+
+  <static name="NavGateStarboard4" type="box">
+    <dimensions xyz="0.06 0.06 0.24"/>
+    <material name="PVC"/>
+    <look name="white"/>
+    <world_transform xyz="12.70 0.78 1.4" rpy="0 0 0"/>
+  </static>
+
+  <static name="NavGateStarboard5" type="box">
+    <dimensions xyz="0.06 0.06 0.24"/>
+    <material name="PVC"/>
+    <look name="green"/>
+    <world_transform xyz="12.70 0.78 1.64" rpy="0 0 0"/>
+  </static>
+
+  <static name="NavGateStarboard6" type="box">
+    <dimensions xyz="0.06 0.06 0.24"/>
+    <material name="PVC"/>
+    <look name="white"/>
+    <world_transform xyz="12.70 0.78 1.88" rpy="0 0 0"/>
+  </static>
+
+  <!-- Navigation hazard: the 1.5 m orange flare is in the X=4–8 m band. -->
+
+  <static name="OrangeFlare" type="cylinder">
+    <dimensions radius="0.075" height="1.5"/>
+    <material name="PVC"/>
+    <look name="orange"/>
+    <world_transform xyz="6 0.9 1.25" rpy="0 0 0"/>
+  </static>
+
+  <contact name="OrangeFlareContact">
+    <first_body name="GIRONA500/Vehicle" display="force"/>
+    <second_body name="OrangeFlare"/>
+    <ros_publisher topic="/sim/contact/orange/pole"/>
+  </contact>
+
+  <!-- Green target mat: 8 m laterally by 2 m fore-aft. -->
+
+  <static name="TargetMat" type="box">
+    <dimensions xyz="2 8 0.01"/>
+    <material name="Plastic"/>
+    <look name="target_mat"/>
+    <world_transform xyz="23.5 0 1.995" rpy="0 0 0"/>
+  </static>
+
+  <include file="sauvc_2027/drum.scn">
+    <arg name="name" value="DrumRed1"/>
+    <arg name="color" value="red"/>
+    <arg name="x" value="23.5"/>
+    <arg name="y" value="-3"/>
+  </include>
+
+  <include file="sauvc_2027/drum.scn">
+    <arg name="name" value="DrumBlue"/>
+    <arg name="color" value="blue"/>
+    <arg name="x" value="23.5"/>
+    <arg name="y" value="-1"/>
+  </include>
+
+  <include file="sauvc_2027/drum.scn">
+    <arg name="name" value="DrumRedPinger"/>
+    <arg name="color" value="red"/>
+    <arg name="x" value="23.5"/>
+    <arg name="y" value="1"/>
+  </include>
+
+  <include file="sauvc_2027/drum.scn">
+    <arg name="name" value="DrumRed3"/>
+    <arg name="color" value="red"/>
+    <arg name="x" value="23.5"/>
+    <arg name="y" value="3"/>
+  </include>
+
+  <!-- 45 kHz pinger housing; acoustic signal is outside the scene model. -->
+
+  <static name="PingerHousing" type="cylinder">
+    <dimensions radius="0.022" height="0.075"/>
+    <material name="Plastic"/>
+    <look name="black"/>
+    <world_transform xyz="23.5 1.18 1.953" rpy="0 0 0"/>
+  </static>
+
+  <!-- Independent dynamic balls on the three communication flares. -->
+
+  <include file="sauvc_2027/flare.scn">
+    <arg name="name" value="CommFlareRed"/>
+    <arg name="color" value="red"/>
+    <arg name="x" value="16"/>
+    <arg name="y" value="-2.5"/>
+  </include>
+
+  <include file="sauvc_2027/flare.scn">
+    <arg name="name" value="CommFlareYellow"/>
+    <arg name="color" value="yellow"/>
+    <arg name="x" value="18"/>
+    <arg name="y" value="3.1"/>
+  </include>
+
+  <include file="sauvc_2027/flare.scn">
+    <arg name="name" value="CommFlareBlue"/>
+    <arg name="color" value="blue"/>
+    <arg name="x" value="20"/>
+    <arg name="y" value="-1.2"/>
+  </include>
+
+  <!-- Surfacing square: fixed at Z=0 beside the qualification gates. Outer size 2 m. -->
+
+  <static name="SurfacingSquareNear" type="cylinder">
+    <dimensions radius="0.03" height="2"/>
+    <material name="PVC"/>
+    <look name="white"/>
+    <world_transform xyz="9.03 -10 0" rpy="1.570796 0 0"/>
+  </static>
+
+  <static name="SurfacingSquareNearTie" type="cylinder">
+    <dimensions radius="0.003" height="0.24"/>
+    <material name="PVC"/>
+    <look name="white"/>
+    <world_transform xyz="9.03 -10 0.15" rpy="0 0 0"/>
+  </static>
+
+  <static name="SurfacingSquareNearMarker" type="box">
+    <dimensions xyz="0.02 0.18 0.06"/>
+    <material name="Plastic"/>
+    <look name="blue"/>
+    <world_transform xyz="9.03 -10 0.30" rpy="0 0 0"/>
+  </static>
+
+  <static name="SurfacingSquareFar" type="cylinder">
+    <dimensions radius="0.03" height="2"/>
+    <material name="PVC"/>
+    <look name="white"/>
+    <world_transform xyz="10.97 -10 0" rpy="1.570796 0 0"/>
+  </static>
+
+  <static name="SurfacingSquareFarTie" type="cylinder">
+    <dimensions radius="0.003" height="0.24"/>
+    <material name="PVC"/>
+    <look name="white"/>
+    <world_transform xyz="10.97 -10 0.15" rpy="0 0 0"/>
+  </static>
+
+  <static name="SurfacingSquareFarMarker" type="box">
+    <dimensions xyz="0.02 0.18 0.06"/>
+    <material name="Plastic"/>
+    <look name="blue"/>
+    <world_transform xyz="10.97 -10 0.30" rpy="0 0 0"/>
+  </static>
+
+  <static name="SurfacingSquarePort" type="cylinder">
+    <dimensions radius="0.03" height="2"/>
+    <material name="PVC"/>
+    <look name="white"/>
+    <world_transform xyz="10 -10.97 0" rpy="0 1.570796 0"/>
+  </static>
+
+  <static name="SurfacingSquarePortTie" type="cylinder">
+    <dimensions radius="0.003" height="0.24"/>
+    <material name="PVC"/>
+    <look name="white"/>
+    <world_transform xyz="10 -10.97 0.15" rpy="0 0 0"/>
+  </static>
+
+  <static name="SurfacingSquarePortMarker" type="box">
+    <dimensions xyz="0.18 0.02 0.06"/>
+    <material name="Plastic"/>
+    <look name="blue"/>
+    <world_transform xyz="10 -10.97 0.30" rpy="0 0 0"/>
+  </static>
+
+  <static name="SurfacingSquareStarboard" type="cylinder">
+    <dimensions radius="0.03" height="2"/>
+    <material name="PVC"/>
+    <look name="white"/>
+    <world_transform xyz="10 -9.03 0" rpy="0 1.570796 0"/>
+  </static>
+
+  <static name="SurfacingSquareStarboardTie" type="cylinder">
+    <dimensions radius="0.003" height="0.24"/>
+    <material name="PVC"/>
+    <look name="white"/>
+    <world_transform xyz="10 -9.03 0.15" rpy="0 0 0"/>
+  </static>
+
+  <static name="SurfacingSquareStarboardMarker" type="box">
+    <dimensions xyz="0.18 0.02 0.06"/>
+    <material name="Plastic"/>
+    <look name="blue"/>
+    <world_transform xyz="10 -9.03 0.30" rpy="0 0 0"/>
+  </static>
+
+  <!-- Spawn at the surface inside the starting frame for autonomous diving. -->
+
+  <include file="xunyun_fixed.scn">
+    <arg name="robot_name" value="GIRONA500"/>
+    <arg name="robot_position" value="9.3 0 1.1"/>
+    <arg name="robot_orientation" value="0 0 0"/>
+  </include>
+</scenario>
