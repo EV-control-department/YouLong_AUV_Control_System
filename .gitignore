@@ -81,3 +81,7 @@ REASONIX.md
 # Archive extraction metadata
 __MACOSX/
 ._*
+
+# SAUVC 2027 local Mac import and Stonefish preview workspace
+/sauvc_2027_mac_import/
+/visualization/sauvc_2027_v020/
