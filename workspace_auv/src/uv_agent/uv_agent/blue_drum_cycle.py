@@ -7,7 +7,7 @@ from copy import deepcopy
 from dataclasses import replace
 import math
 
-from .mission_guard import MissionGuard, action, front_pair, map_pose, wrap, segment_distance, long_motion_ready, motion_policy
+from .mission_guard import MissionGuard, action, map_pose, wrap, segment_distance, long_motion_ready, motion_policy
 from .policy import Decision
 from .recovery import ProgressWatch
 

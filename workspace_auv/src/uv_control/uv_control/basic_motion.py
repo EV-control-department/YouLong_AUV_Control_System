@@ -83,7 +83,7 @@ from zit6_interfaces.msg import ZitSetpoint, ZitStatus, ZitOdom
 from zit6_interfaces.srv import SetOrigin
 from uv_msgs.action import BasicMotion
 from uv_msgs.msg import PoseInfo
-from uv_control.coordinate import Coordinate, wrap_deg, wrap_rad
+from uv_control.coordinate import Coordinate, wrap_deg
 
 # ═════════════════════════════════════════════════════════════════════════════
 # ZIT6 control_key 常量
@@ -105,17 +105,6 @@ CK_FORCE_BODY = 0x12     # 推力 + 机体系
 #: 速度命令**必须**有界：MCU 会一直执行最后一条速度目标，不设上限就等于
 #: "一旦发出去就永远往前走"。
 DEFAULT_DURATION = 10.0
-
-# ═════════════════════════════════════════════════════════════════════════════
-# 轴掩码
-# ═════════════════════════════════════════════════════════════════════════════
-AX_X = 0x01
-AX_Y = 0x02
-AX_Z = 0x04
-AX_RZ = 0x20
-AX_XY = AX_X | AX_Y
-AX_XYZ = AX_X | AX_Y | AX_Z
-AX_ALL = AX_X | AX_Y | AX_Z | AX_RZ
 
 # ═════════════════════════════════════════════════════════════════════════════
 # MVP 超时 / 安全（接口冻结见 docs/agent/mvp_interfaces.md §2）
@@ -286,7 +275,6 @@ class BasicMotionNode(Node):
         )
         self._action_goal_handle = None
         self._action_target = None       # 绝对目标 {x, y, z, yaw}，用于反馈
-        self._action_axes = None         # 当前 action 的生效轴，用于反馈
         # 速度/推力命令的"上一目标"，供 `axes` 目标融合使用（与位置类的
         # self._target 同理，但两者量纲不同，不能共用）。也用于反馈里的
         # velocity_target。
@@ -329,7 +317,9 @@ class BasicMotionNode(Node):
         self.pub_heartbeat = self.create_publisher(
             UInt32, '/basic_motion/heartbeat', 10)
         self._heartbeat_seq = 0
-        self.create_timer(HEARTBEAT_PERIOD, self._heartbeat_cb)
+        self._heartbeat_group = MutuallyExclusiveCallbackGroup()
+        self.create_timer(HEARTBEAT_PERIOD, self._heartbeat_cb,
+                          callback_group=self._heartbeat_group)
 
         # 第三道防线：把"停船"从"客户端 cancel"提升为服务端能力，任何上层
         # 崩溃都能被兜底（Trigger 服务，幂等）。锁存 estop 期间新 goal 被 REJECT。

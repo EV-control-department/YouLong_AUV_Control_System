@@ -9,7 +9,6 @@ import threading
 import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
-from std_srvs.srv import Trigger
 
 from uv_msgs.msg import ObjectPositionArray, PoseInfo, Waypoint, WaypointPath
 from uv_msgs.srv import RunTask

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Deterministic Stonefish assets. Python standard library only; Blender is NOT needed."""
-import argparse, collections, copy, hashlib, json, math, os, random, struct, zlib
+import argparse, copy, json, math, struct, zlib
 from pathlib import Path
 import xml.etree.ElementTree as ET
 BASE=Path(__file__).resolve().parents[1]

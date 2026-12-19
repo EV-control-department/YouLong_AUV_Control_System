@@ -44,7 +44,7 @@ from uv_perception.localization_quality import localization_geometry
 #   workspace_sim/src/uv_sim/test/test_frames_geometry.py 现在从场景现算并与本表数值对拍。
 #
 # N1（2026-09-15 已决）：下面的 offset z（前视 0.076、下视 0.0645）是**权威值**——
-#   本文件、line_follower.py、arrow_surfacer.py 三个模块与 docs/perception.md 都用它；
+#   任务对准使用 stereo_alignment.py 的下视相机偏移。
 #   仿真场景 xunyun_fixed.scn 原先写 0.276/0.2645（多算 0.2 m），已改齐到这里。
 #   offset 直接决定射线原点（见 _pose_cb / 多射线交会），改它必须同步改场景并重跑
 #   `python3 workspace_sim/tools/derive_extrinsics.py --out` + pytest。

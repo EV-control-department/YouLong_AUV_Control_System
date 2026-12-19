@@ -278,7 +278,6 @@ class HwManagerNode(Node):
     def _status_cb(self, msg: ZitStatus):
         """Receive ZitStatus from MCU (10Hz). Run startup state machine."""
         with self._status_lock:
-            old_phase = self._startup_phase
             self._mcu_status = msg
             self._indicator_mcu_at=time.monotonic()
             self._last_status_time = self.get_clock().now()

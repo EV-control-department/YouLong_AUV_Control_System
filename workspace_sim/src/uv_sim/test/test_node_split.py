@@ -115,6 +115,8 @@ EXPECTED_ADDED_ENDPOINTS = {
     ("/skill/heartbeat", "发布", "std_msgs.msg.UInt32"),
     ("/supervisor/status", "发布", "std_msgs.msg.String"),
     ("/task/status", "订阅", "uv_msgs.msg.TaskStatus"),
+    # Temporary Stonefish ball dropper servo command (bridged from /zit6/cmd/servo id=1).
+    ("/auv/dropper_servo", "发布", "std_msgs.msg.Float64"),
 }
 
 #: The only launch arguments of ``bridge_launch.py`` that switch modes.  A second

@@ -41,7 +41,6 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
     QMainWindow,
     QPushButton,
@@ -296,7 +295,6 @@ class ROS2Node(Node):
 
         # 节点列表轮询
         self._node_timer = self.create_timer(2.0, self._poll_nodes)
-        self._node_poll_count = 0
 
     def publish_force(self, fx: float, fy: float, fz: float, mz: float):
         """发布 Body-Frame 推力命令（线程安全）。"""
@@ -382,7 +380,6 @@ class ROS2Node(Node):
                     continue
                 nodes.append({"full_name": full, "namespace": ns})
             self._q.put(("nodes", nodes))
-            self._node_poll_count += 1
         except Exception:
             pass  # rclpy 偶尔在退出时抛异常
 
@@ -434,11 +431,9 @@ class AUVGraphicsItem(QGraphicsItem):
 
     def __init__(self):
         super().__init__()
-        self._yaw_deg = 0.0
 
     def set_yaw(self, yaw_deg: float):
         """yaw 度，NED 约定（0°=北，顺时针正）。直接用在 Qt 坐标系。"""
-        self._yaw_deg = yaw_deg
         self.setRotation(yaw_deg)
         self.update()
 
@@ -466,14 +461,11 @@ class ObjectGraphicsItem(QGraphicsItem):
 
     def __init__(self, class_id: int, instance_id: int = 0):
         super().__init__()
-        self._class_id = class_id
-        self._instance_id = instance_id
         color = OBJECT_COLORS.get(class_id, DEFAULT_OBJECT_COLOR)
         self._brush = QBrush(color)
         self._pen = QPen(color.darker(150), 1.5)
 
-        # 标签: class_id:instance_id + 名称
-        name = CLASS_NAMES.get(class_id, f"?")
+        # 标签: class_id:instance_id
         self._label = QGraphicsTextItem(self)
         self._label.setDefaultTextColor(color)
         self._label.setFont(QFont("Monospace", 8, QFont.Weight.Bold))
@@ -941,7 +933,6 @@ class ControlPanel(QWidget):
         super().__init__()
         self._publish = publish_cb
         self._force_magnitude = 10.0  # 满量程百分比
-        self._active_button: Optional[str] = None
         self._setup_ui()
 
     def _setup_ui(self):
@@ -1007,7 +998,6 @@ class ControlPanel(QWidget):
 
     def _on_press(self, name: str):
         """按钮按下：发送对应力。"""
-        self._active_button = name
         coeffs = self._FORCE_MAP[name]
         mag = self._force_magnitude / 100.0
         self._publish(
@@ -1019,7 +1009,6 @@ class ControlPanel(QWidget):
 
     def _on_release(self):
         """按钮释放：发送零力。"""
-        self._active_button = None
         self._publish(0.0, 0.0, 0.0, 0.0)
 
 

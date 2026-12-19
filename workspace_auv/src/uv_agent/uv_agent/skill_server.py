@@ -162,7 +162,7 @@ class SkillServerNode(Node):
             with open(path, 'r', encoding='utf-8') as fh:
                 data = yaml.safe_load(fh) or {}
             return data if isinstance(data, dict) else {}
-        except Exception as exc:  # noqa: BLE001
+        except Exception:  # noqa: BLE001
             return {}
 
     # ---- subscriptions -----------------------------------------------------

@@ -12,6 +12,7 @@ setup(
         ('share/' + package_name + '/launch', ['launch/task_launch.py']),
         ('share/' + package_name + '/config', [
             'config/tasks.json',
+            'config/tasks_wuurc.json',
         ]),
     ],
     install_requires=['setuptools'],

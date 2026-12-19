@@ -104,6 +104,7 @@
 | `/zit6/cmd/setpoint` | `zit6_interfaces/ZitSetpoint` | 发布 | `basic_motion` | — | SIL | `workspace_auv/src/uv_control/uv_control/basic_motion.py:create_publisher` | 运动设定值。`type_mask` 置 1 跳过该轴，偏航为 bit 5 |
 | `/zit6/cmd/setpoint` | `zit6_interfaces/ZitSetpoint` | 订阅 | — | `mcu_sim` | SIL | `workspace_sim/src/uv_sim/uv_sim/mcu_sim.py:create_subscription` | HIL 下由 MCU 经 micro-ROS 订阅 |
 | `/auv/thrusters_cmd` | `std_msgs/Float64MultiArray` | 发布 | `mcu_sim` | — | 两者 | `workspace_sim/src/uv_sim/uv_sim/mcu_sim.py:create_publisher` | 6 推进器归一化 [−1, 1]，直接驱动 Stonefish（SIL 由 PID 算；HIL 转发 MCU 的力） |
+| `/auv/dropper_servo` | `std_msgs/Float64` | 发布 | `mcu_sim` | — | SIL | `workspace_sim/src/uv_sim/uv_sim/mcu_sim.py:create_publisher` | 临时投球器舵机位置指令（rad），驱动 `xunyun_dropper.scn` 的 `DropperDoorJoint`（由 `/zit6/cmd/servo` `servo_id=1` 转发） |
 | `/zit6/cmd/light` | `std_msgs/UInt8` | 发布 | `hw_manager` | — | 两者 | `workspace_auv/src/uv_hm/uv_hm/hw_manager.py:create_publisher` | `1`=红 **`2`=绿 `3`=黄**（2026-10-13 更正：此前写 `2`=黄 `3`=绿，与 `task_runner.LIGHT_GREEN=2` / `LIGHT_YELLOW=3` 及实机相反）。**灯语与状态机见 `interfaces/indicator_light.md`** |
 | `/zit6/cmd/light` | `std_msgs/UInt8` | 订阅 | — | `mcu_sim` | SIL | `workspace_sim/src/uv_sim/uv_sim/mcu_sim.py:create_subscription` | mcu_sim 记账；indicator_sim 同时订阅并驱动 Stonefish 三路灯服务 |
 | `/zit6/cmd/servo` | `zit6_interfaces/ZitServo` | 发布 | `task_runner` | — | 两者 | `workspace_auv/src/uv_task/uv_task/task_runner.py:create_publisher` | servo_id 为 1 或 2，angle 为弧度 |
@@ -171,6 +172,8 @@
 | `/perception/detection/down_right` | `uv_msgs/DetectionArray` | 订阅 | — | `agent`（`uv_agent`） | 两者 | `workspace_auv/src/uv_agent/uv_agent/agent_node.py:create_subscription` | 同上 |
 | `/perception/detection/down_left` | `uv_msgs/DetectionArray` | 订阅 | — | `task_runner` | 两者 | `workspace_auv/src/uv_task/uv_task/task_runner.py:create_subscription` | 任务内联检测（`{cam}` 展开，仅下视两路） |
 | `/perception/detection/down_right` | `uv_msgs/DetectionArray` | 订阅 | — | `task_runner` | 两者 | `workspace_auv/src/uv_task/uv_task/task_runner.py:create_subscription` | |
+| `/perception/detection/front_left` | `uv_msgs/DetectionArray` | 订阅 | — | `task_runner` | 两者 | `workspace_auv/src/uv_task/uv_task/orange_flare_avoider.py:create_subscription; workspace_auv/src/uv_task/uv_task/gate_passer.py:create_subscription; workspace_auv/src/uv_task/uv_task/drum_approacher.py:create_subscription` | SAUVC 导航与蓝桶接近子任务（`avoid_orange_flare` / `pass_gate` / `approach_blue_drum` 运行期间建立，结束后销毁） |
+| `/perception/detection/front_right` | `uv_msgs/DetectionArray` | 订阅 | — | `task_runner` | 两者 | `workspace_auv/src/uv_task/uv_task/orange_flare_avoider.py:create_subscription; workspace_auv/src/uv_task/uv_task/gate_passer.py:create_subscription; workspace_auv/src/uv_task/uv_task/drum_approacher.py:create_subscription` | 同上 |
 | `/perception/line/front_left` | `uv_msgs/LineState` | 订阅 | — | `task_runner` | 两者 | `workspace_auv/src/uv_task/uv_task/line_follower.py:create_subscription` | 巡线任务；订阅在 `LineFollower(self, p)` 里建立（`task_runner.py:1011`） |
 | `/perception/line/down_left` | `uv_msgs/LineState` | 订阅 | — | `task_runner` | 两者 | `workspace_auv/src/uv_task/uv_task/line_follower.py:create_subscription` | 同上 |
 | `/perception/line/down_left` | `uv_msgs/LineState` | 订阅 | — | `agent`（`uv_agent`） | 两者 | `workspace_auv/src/uv_agent/uv_agent/agent_node.py:create_subscription` | 进 observation（下视两路；`{cam}` f-string 展开） |
@@ -184,7 +187,6 @@
 | `/perception/aruco/ids` | `std_msgs/Int32MultiArray` | 发布 | `vision` | — | 两者 | `workspace_auv/src/uv_perception/uv_perception/vision.py:create_publisher` | ArUco ID 列表 |
 | `/perception/objects` | `uv_msgs/ObjectPositionArray` | 发布 | `position` | — | 两者 | `workspace_auv/src/uv_perception/uv_perception/position.py:create_publisher` | 3D 世界坐标（含 `instance_id`） |
 | `/perception/objects` | `uv_msgs/ObjectPositionArray` | 订阅 | — | `navigator` | 两者 | `workspace_auv/src/uv_nav/uv_nav/navigator.py:create_subscription` | |
-| `/perception/objects` | `uv_msgs/ObjectPositionArray` | 订阅 | — | `task_runner` | 两者 | `workspace_auv/src/uv_task/uv_task/task_runner.py:create_subscription` | |
 | `/perception/objects` | `uv_msgs/ObjectPositionArray` | 订阅 | — | `agent`（`uv_agent`） | 两者 | `workspace_auv/src/uv_agent/uv_agent/agent_node.py:create_subscription` | agent 观测 / `align_to_class`、`approach_object` 技能输入（`skill_server` 侧按年龄过滤） |
 | `/perception/objects` | `uv_msgs/ObjectPositionArray` | 订阅 | — | `skill_server`（`uv_agent`） | 两者 | `workspace_auv/src/uv_agent/uv_agent/skill_server.py:create_subscription` | agent 观测 / `align_to_class`、`approach_object` 技能输入（`skill_server` 侧按年龄过滤） |
 
@@ -269,6 +271,12 @@
 | `/perception/annotated/down_left` | `sensor_msgs/Image` | 订阅 | **无（缺口）** | GUI | 两者 | `visualization/auv_visualizer.py:create_subscription` | 同上 |
 | `/perception/annotated/down_right` | `sensor_msgs/Image` | 订阅 | **无（缺口）** | GUI | 两者 | `visualization/auv_visualizer.py:create_subscription` | 同上 |
 | `/zit6/cmd/setpoint` | `zit6_interfaces/ZitSetpoint` | 发布 | GUI | — | 两者 | `visualization/auv_visualizer.py:create_publisher` | 遥控面板（与 `basic_motion` 争用同一话题） |
+| `/rosout` | `rcl_interfaces/Log` | 订阅 | — | Workbench | 两者 | `visualization/workbench.py:create_subscription` | 分节点实时日志聚合与录制回放 |
+| `/basic_motion/pose_info` | `uv_msgs/PoseInfo` | 订阅 | — | Workbench | 两者 | `visualization/workbench.py:create_subscription` | 工作台 2D 地图位姿/轨迹/录制 |
+| `/perception/objects` | `uv_msgs/ObjectPositionArray` | 订阅 | — | Workbench | 两者 | `visualization/workbench.py:create_subscription` | 工作台 2D 地图感知目标叠加 |
+| `/task/status` | `uv_msgs/TaskStatus` | 订阅 | — | Workbench | 两者 | `visualization/workbench.py:create_subscription` | 工作台任务进度与时间轴事件 |
+| `/zit6/state/status` | `zit6_interfaces/ZitStatus` | 订阅 | — | Workbench | 两者 | `visualization/workbench.py:create_subscription` | 工作台 MCU 解锁/电压/控制层级 |
+| `/hw/indicator_status` | `std_msgs/String` | 订阅 | — | Workbench | 两者 | `visualization/workbench.py:create_subscription` | 工作台硬件指示灯状态 |
 
 ## 8. HIL 专属（⏸ 暂缓，当前阶段不做验收）
 

@@ -99,7 +99,7 @@ ROS2SimulationManager.h      publishBaseLinkTransform_(false)                 �
 **后果**：任何消费者都不能靠 TF 查外参；必须读
 `config/extrinsics/xunyun.yaml`（仿真）或实机测量表。
 `position.py` 就是自己带 `CAM_PARAMS` 外参的例子。
-`line_follower.py`／`arrow_surfacer.py` 还各自带了一份下视相机 offset——N1 就是这么来的。
+下视任务对准统一调用 `uv_task/stereo_alignment.py`，由 `task_runner` 传入相机安装高度 `align_camera_offset_z`。
 
 **里程计 twist 的系**：`pose` 在 `header.frame_id`（`world_ned`），`twist` 在
 `child_frame_id`（机体系）。口诀：**pose 跟 header，twist 跟 child**。

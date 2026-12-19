@@ -6,7 +6,6 @@ tracked locally (not from external topics).
 """
 
 import bisect
-import glob
 import json
 import math
 import os
@@ -17,7 +16,6 @@ import threading
 import time
 from collections import deque
 
-import numpy as np
 import rclpy
 import rclpy.signals
 from ament_index_python.packages import get_package_share_directory
@@ -34,16 +32,14 @@ from std_srvs.srv import Trigger
 from zit6_interfaces.msg import ZitPushrod, ZitStatus, ZitServo, ZitServoState
 
 from uv_msgs.action import BasicMotion, ExecuteSkill
-from uv_msgs.msg import DetectionArray, ObjectPositionArray, PoseInfo, TaskStatus
+from uv_msgs.msg import DetectionArray, PoseInfo, TaskStatus
 from uv_msgs.srv import ExecTask, RunTask
 
-from uv_task.arrow_surfacer import (
-    _DOWN_CX, _DOWN_CY, _DOWN_FX, _DOWN_FY,
-    _DOWN_OFFSET_LEFT, _DOWN_OFFSET_RIGHT, _DOWN_OPTICAL_TO_BODY,
-    _euler_to_rotation_matrix, _ray_intersection_midpoint,
-)
 from uv_task.arrow_surfacer import ArrowSurfacer
+from uv_task.drum_approacher import DrumApproacher
+from uv_task.gate_passer import GatePasser
 from uv_task.line_follower import LineFollower, _apply_body_delta
+from uv_task.orange_flare_avoider import OrangeFlareAvoider
 
 
 def _cmd_type_names() -> dict:
@@ -146,6 +142,7 @@ AGENT_DENIED_TASKS = frozenset({
     'bforce', 'wforce', 'bvelocity', 'wvelocity',
     'follow_line', 'arrow_surface', 'drop_beacon', 'take_water_sample',
     'get_sample', 'release_sampler',
+    'avoid_orange_flare', 'pass_gate', 'approach_blue_drum',
 })
 
 
@@ -184,7 +181,6 @@ class TaskRunnerNode(Node):
         self._cmd_y = 0.0
         self._cmd_z = 0.0
         self._cmd_yaw = 0.0
-        self.objects = ObjectPositionArray()
 
         # ── 下视感知（release_sampler 对齐用）──
         self._perception_lock = threading.RLock()
@@ -227,7 +223,6 @@ class TaskRunnerNode(Node):
         #: 原地保持，不能让 MCU 继续追最后目标（round-2 finding 6）。
         self._task_hold_on_timeout = False
         self._last_action_code = 0
-        self._last_action_message = ''
         self._last_action_final_pose = []
         self._execute_lock = threading.Lock()
         #: 退出收尾已开始：execute_callback 不得再把 stopped 复位。
@@ -289,6 +284,9 @@ class TaskRunnerNode(Node):
             'take_water_sample': self._task_take_water_sample,
             'get_sample': self._task_get_sample,
             'release_sampler': self._task_release_sampler,
+            'avoid_orange_flare': self._task_avoid_orange_flare,
+            'pass_gate': self._task_pass_gate,
+            'approach_blue_drum': self._task_approach_blue_drum,
         }
 
         # Action client
@@ -297,8 +295,6 @@ class TaskRunnerNode(Node):
             self.get_logger().error('BasicMotion action server not available!')
 
         # Subscribers
-        self.create_subscription(
-            ObjectPositionArray, '/perception/objects', self._objects_cb, 10)
         for cam in ('down_left', 'down_right'):
             self.create_subscription(
                 DetectionArray, f'/perception/detection/{cam}',
@@ -358,9 +354,6 @@ class TaskRunnerNode(Node):
         self.get_logger().info('TaskRunner node started')
         self.get_logger().info(f'Debug mode: {self._debug_mode}')
         self.get_logger().info(f'指示灯状态机初始: {self._indicator_state}')
-
-    def _objects_cb(self, msg: ObjectPositionArray):
-        self.objects = msg
 
     def _det_cb(self, camera_name: str, msg: DetectionArray):
         with self._perception_lock:
@@ -452,10 +445,6 @@ class TaskRunnerNode(Node):
     # 其它状态下**只有** 20 Hz 定时器发，任务侧的 set_light() 被丢弃并首次告警。
     # 任一时刻只有一个发射方，所以「单一写者」纪律没有被破坏 —— 它只是把
     # 「谁能发」从代码位置改成了显式模式。
-
-    def _publish_light(self, color: int, label: str) -> None:
-        """真正发布灯光字节的**唯一**出口（直通路径与定时器都走这里）。"""
-        self.pub_light.publish(UInt8(data=int(color)))
 
     def set_indicator(self, state: str) -> None:
         """切换指示灯状态（幂等：重复设置同一状态不重启动画相位）。
@@ -1000,12 +989,10 @@ class TaskRunnerNode(Node):
         result = result_future.result().result
         try:
             self._last_action_code = int(getattr(result, 'code', 0))
-            self._last_action_message = str(getattr(result, 'message', ''))
             self._last_action_final_pose = [float(v) for v in
                                             (getattr(result, 'final_pose', []) or [])]
         except Exception:
             self._last_action_code = 0
-            self._last_action_message = ''
             self._last_action_final_pose = []
         if not result.success:
             t_str = ', '.join(f'{v:.2f}' for v in target)
@@ -1120,15 +1107,22 @@ class TaskRunnerNode(Node):
         return self._do_start()
 
     def _do_start(self) -> bool:
-        """发送 START action goal，初始化 odom 原点。"""
+        """发送 START action goal，初始化 odom 原点（启动竞态自动重试）。"""
         self.light_off()
-        success, msg = self._send_action_goal(
-            BasicMotion.Goal.START, [0.0, 0.0, 0.0, 0.0], timeout=0)
-        if success:
-            self._cmd_x = self._cmd_y = self._cmd_z = self._cmd_yaw = 0.0
-        else:
-            self.get_logger().error(f'START failed: {msg}')
-        return success
+        for attempt in range(1, 11):
+            if self.stopped:
+                return False
+            success, msg = self._send_action_goal(
+                BasicMotion.Goal.START, [0.0, 0.0, 0.0, 0.0], timeout=0)
+            if success:
+                self._cmd_x = self._cmd_y = self._cmd_z = self._cmd_yaw = 0.0
+                return True
+            if attempt < 10 and not self.stopped:
+                self.get_logger().warn(
+                    f'START attempt {attempt}/10 failed ({msg}), retrying in 1.0s...')
+                time.sleep(1.0)
+        self.get_logger().error(f'START failed after retries: {msg}')
+        return False
 
     # --- SET tasks (absolute positioning) ---
 
@@ -1483,44 +1477,6 @@ class TaskRunnerNode(Node):
 
     # --- Special tasks ---
 
-    def _move_to_nearest_object_xy(self, class_id: int) -> bool:
-        """SET 绝对定位到 class_id 最近物体的 XY 坐标。
-
-        使用 self.objects (ObjectPositionArray) 获取 3D 位置，
-        成功后更新 self._cmd_x/_cmd_y。
-        """
-        nearest = None
-        min_dist = float('inf')
-        for obj in self.objects.objects:
-            if obj.class_id == class_id:
-                dx = obj.world_x - self._cmd_x
-                dy = obj.world_y - self._cmd_y
-                dist = math.sqrt(dx * dx + dy * dy)
-                if dist < min_dist:
-                    min_dist = dist
-                    nearest = obj
-
-        if nearest is None:
-            self.get_logger().warn(
-                f'_move_to_nearest_object_xy: no object class_id={class_id}')
-            return False
-
-        self.get_logger().info(
-            f'_move_to_nearest_object_xy: class_id={class_id} '
-            f'at ({nearest.world_x:.2f}, {nearest.world_y:.2f}) '
-            f'dist={min_dist:.2f}m')
-
-        success, msg = self._send_action_goal(
-            BasicMotion.Goal.SET,
-            [nearest.world_x, nearest.world_y, self._cmd_z, self._cmd_yaw],
-            'xy', timeout=15.0, quiet=True)
-        if success:
-            self._cmd_x = nearest.world_x
-            self._cmd_y = nearest.world_y
-        else:
-            self.get_logger().warn(
-                f'_move_to_nearest_object_xy failed: {msg}')
-        return success
 
     def _task_navigate(self, p: dict) -> bool:
         x = p.get('x', self._cmd_x)
@@ -1555,12 +1511,120 @@ class TaskRunnerNode(Node):
         finally:
             surfacer.destroy()
 
+    def _task_avoid_orange_flare(self, p: dict) -> bool:
+        """执行 SAUVC 躲避橙色障碍杆任务 — 创建 OrangeFlareAvoider 子对象并运行。"""
+        avoider = OrangeFlareAvoider(self, p)
+        try:
+            return avoider.execute()
+        finally:
+            avoider.destroy()
+
+    def _task_pass_gate(self, p: dict) -> bool:
+        """执行 SAUVC 找门+对准+穿门任务 — 创建 GatePasser 子对象并运行。"""
+        passer = GatePasser(self, p)
+        try:
+            return passer.execute()
+        finally:
+            passer.destroy()
+
+    def _task_approach_blue_drum(self, p: dict) -> bool:
+        """执行 SAUVC 蓝桶接近+Yaw对准+防撞抬升任务 — 创建 DrumApproacher 子对象并运行。"""
+        approacher = DrumApproacher(self, p)
+        try:
+            return approacher.execute()
+        finally:
+            approacher.destroy()
+
     # ── 投信标 / 采水 / 释放取水器 ─────────────────────────────────
 
     def _task_drop_beacon(self, p: dict) -> bool:
+        """可选下视对准 + 机体系偏置微调 + 稳态 + 舵机开仓投球。
+
+        不传 ``align_class_id`` / ``drop_offset_*`` 时保持原有纯舵机触发行为。
+        """
+        align_cid = int(p.get('align_class_id', -1))
+        align_depth = p.get('align_depth', None)
+        drop_depth = p.get('drop_depth', None)
+        drop_offset_x = float(p.get('drop_offset_x', 0.0))
+        drop_offset_y = float(p.get('drop_offset_y', 0.0))
+        drop_settle_s = max(0.0, float(p.get('drop_settle_s', 0.0)))
+        servo_id = int(p.get('servo_id', 1))
         angle = float(p.get('angle_rad', self.ANGLE_DROP_BEACON))
-        self.set_servo(angle, 'drop beacon', p.get('servo_id', 1))
+        reset_delay = max(0.0, float(p.get('servo_reset_delay', 0.0)))
+        reset_angle = float(p.get('servo_reset_angle', self.ANGLE_INIT))
+
+        if align_depth is not None:
+            az = float(align_depth)
+            self.get_logger().info(f'🎯 drop_beacon: setting align_depth -> z={az:.2f}m')
+            ok, msg = self._send_action_goal(
+                BasicMotion.Goal.SET,
+                [self._cmd_x, self._cmd_y, az, self._cmd_yaw],
+                'z',
+                timeout=25.0,
+            )
+            if ok:
+                self._cmd_z = az
+            else:
+                self.get_logger().warn(f'drop_beacon: align_depth SET failed: {msg}')
+
+        if align_cid >= 0:
+            self.get_logger().info(
+                f'🎯 drop_beacon: downward stereo aligning to class_id={align_cid}')
+            if not self._align_to_class(align_cid, f'drop target (cid={align_cid})'):
+                self.get_logger().warn(
+                    'drop_beacon: downward align did not fully converge, '
+                    'continuing with current pose')
+
+        if drop_depth is not None:
+            dz = float(drop_depth)
+            self.get_logger().info(f'🎯 drop_beacon: setting drop_depth -> z={dz:.2f}m')
+            ok, msg = self._send_action_goal(
+                BasicMotion.Goal.SET,
+                [self._cmd_x, self._cmd_y, dz, self._cmd_yaw],
+                'z',
+                timeout=25.0,
+            )
+            if ok:
+                self._cmd_z = dz
+            else:
+                self.get_logger().warn(f'drop_beacon: drop_depth SET failed: {msg}')
+
+        if abs(drop_offset_x) > 1e-4 or abs(drop_offset_y) > 1e-4:
+            self.get_logger().info(
+                f'🎯 drop_beacon: BMOVE drop offset '
+                f'(dx={drop_offset_x:+.3f}m, dy={drop_offset_y:+.3f}m)')
+            ok, msg = self._send_action_goal(
+                BasicMotion.Goal.BMOVE,
+                [drop_offset_x, drop_offset_y, 0.0, 0.0],
+                'xy',
+                timeout=15.0,
+                quiet=True,
+            )
+            if ok:
+                yaw_rad = math.radians(self._cmd_yaw)
+                self._cmd_x += drop_offset_x * math.cos(yaw_rad) - drop_offset_y * math.sin(yaw_rad)
+                self._cmd_y += drop_offset_x * math.sin(yaw_rad) + drop_offset_y * math.cos(yaw_rad)
+            else:
+                self.get_logger().warn(f'drop_beacon: BMOVE offset failed: {msg}')
+
+        if drop_settle_s > 0.0:
+            self._send_action_goal(
+                BasicMotion.Goal.STAY, [0.0, 0.0, 0.0, 0.0], '', timeout=3.0, quiet=True)
+            t_end = time.monotonic() + drop_settle_s
+            while time.monotonic() < t_end and not self.stopped:
+                time.sleep(min(0.1, max(0.01, t_end - time.monotonic())))
+            if self.stopped:
+                return False
+
+        self.set_servo(angle, 'drop beacon', servo_id)
         self.get_logger().info('🔫 Beacon servo command sent')
+
+        if reset_delay > 0.0:
+            t_end = time.monotonic() + reset_delay
+            while time.monotonic() < t_end and not self.stopped:
+                time.sleep(min(0.1, max(0.01, t_end - time.monotonic())))
+            if not self.stopped:
+                self.set_servo(reset_angle, 'reset dropper servo', servo_id)
         return True
 
     def _task_take_water_sample(self, p: dict) -> bool:
@@ -1631,6 +1695,13 @@ class TaskRunnerNode(Node):
 
     def _run_task_cb(self, request, response):
         if request.start:
+            if self.running:
+                self.get_logger().warn(
+                    'Service /task/run rejected: task list already running')
+                response.success = False
+                response.message = 'Task list already running; call /task/stop first'
+                return response
+
             path = request.task_name
             if not os.path.isabs(path):
                 default = os.path.join(
@@ -1961,7 +2032,6 @@ class TaskRunnerNode(Node):
             self._task_timeout_override = override
             self._task_hold_on_timeout = True
             self._last_action_code = 0
-            self._last_action_message = ''
             self._last_action_final_pose = []
             try:
                 success = self._execute_task(name, params)

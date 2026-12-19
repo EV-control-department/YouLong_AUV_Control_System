@@ -30,7 +30,6 @@ from uv_sim.geometry import (  # noqa: E402
     beam_inversion_sensitivity,
     beam_velocity_to_body,
     check_rotation,
-    dvl_beam_azimuths_from_scene,
     dvl_beam_directions,
     euler_rpy_to_matrix,
     invert_rigid,
@@ -49,9 +48,7 @@ BEAM_ANGLE_DEG = 30.0     # scene <specs beam_angle>, off vertical
 BETA_DEG = (45.0, 135.0, 225.0, 315.0)
 
 # Camera window positions in the body frame.  These are the authoritative ones
-# (N1, resolved 2026-09-15): position.py / line_follower.py / arrow_surfacer.py
-# and docs/perception.md all use them, so the scene <origin> was corrected to
-# match.  Changing the scene's camera z must fail these tests on purpose.
+# Keep the scene, perception offsets and active task triangulation consistent.
 FRONT_CAMERA_XYZ = (0.23, -0.05, 0.076)
 DOWN_CAMERA_XYZ = (-0.13, -0.05, 0.0645)
 
@@ -435,13 +432,7 @@ def test_dvl_lever_arm_tool_reads_the_extrinsics_file() -> None:
 # N1: the camera offsets are one number used in four places
 # --------------------------------------------------------------------------- #
 def test_camera_offsets_agree_between_position_and_the_task_modules() -> None:
-    """N1 (resolved 2026-09-15): one offset, four modules, one value.
-
-    ``position.py`` ray-casts from ``CAM_PARAMS[*]['offset']``; ``line_follower``
-    and ``arrow_surfacer`` project down-camera detections with their own copies.
-    If they ever disagree, the 3D fix and the line follower believe different
-    geometry -- so pin all four to the same numbers.
-    """
+    """Check the perception offsets and reconstruct a known point in the task path."""
     base = REPO_ROOT / "workspace_auv" / "src"
     position = (base / "uv_perception" / "uv_perception" / "position.py").read_text(
         encoding="utf-8"
@@ -455,10 +446,19 @@ def test_camera_offsets_agree_between_position_and_the_task_modules() -> None:
     ):
         assert literal in position, f"position.py no longer has {literal}"
 
-    for name in ("line_follower.py", "arrow_surfacer.py"):
-        text = (base / "uv_task" / "uv_task" / name).read_text(encoding="utf-8")
-        assert "np.array([-0.13, -0.05, 0.0645])" in text, f"{name} disagrees on down-left"
-        assert "np.array([-0.13, 0.05, 0.0645])" in text, f"{name} disagrees on down-right"
+    path = base / "uv_task" / "uv_task" / "stereo_alignment.py"
+    spec = importlib.util.spec_from_file_location("stereo_alignment", path)
+    stereo = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(stereo)
+
+    # A point 1 m below the midpoint of the two camera windows.
+    pose = (0.0,) * 6
+    x, y, z = DOWN_CAMERA_XYZ
+    fx = 960 / math.tan(math.radians(87.19) / 2)
+    left = (960 - y * fx, 540)
+    right = (960 + y * fx, 540)
+    point = stereo.triangulate(left, right, pose, pose, (1920, 1080))
+    assert point == pytest.approx((x, 0.0, z + 1.0), abs=1e-9)
 
 
 def test_scene_camera_z_matches_the_authoritative_offsets() -> None:

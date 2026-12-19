@@ -1,0 +1,30 @@
+{
+  "weights": "/home/origin/YouLong_AUV_Control_System/datasets/sauvc_2027_blender_v1/runs/yolo11n_det/weights/best.pt",
+  "exported_pt": "/home/origin/YouLong_AUV_Control_System/workspace_auv/src/datas/SAUVC_2027_yolo11n.pt",
+  "scene": "sauvc_2027_mac_import (Blender)",
+  "epochs": 60,
+  "precision": 0.9406,
+  "recall": 0.9771,
+  "mAP50": 0.9846,
+  "mAP50_95": 0.8416,
+  "per_class_mAP50": {
+    "blue_drump": 0.995,
+    "blue_stick": 0.995,
+    "gate_green_stick": 0.995,
+    "gate_red_stick": 0.995,
+    "red_drump": 0.9942,
+    "red_stick": 0.995,
+    "yellow_flag": 0.9565,
+    "yellow_stick": 0.951
+  },
+  "class_names": {
+    "0": "blue_drump",
+    "1": "blue_stick",
+    "2": "gate_green_stick",
+    "3": "gate_red_stick",
+    "4": "red_drump",
+    "5": "red_stick",
+    "6": "yellow_flag",
+    "7": "yellow_stick"
+  }
+}

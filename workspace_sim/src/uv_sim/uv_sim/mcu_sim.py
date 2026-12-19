@@ -33,7 +33,7 @@ from uv_sim.zit_odom import Navigation
 from nav_msgs.msg import Odometry
 from rclpy.node import Node
 from sensor_msgs.msg import Imu
-from std_msgs.msg import Float64MultiArray, UInt8, UInt32, Float32MultiArray
+from std_msgs.msg import Float64, Float64MultiArray, UInt8, UInt32, Float32MultiArray
 
 from zit6_interfaces.msg import ZitSetpoint, ZitStatus, ZitOdom, ZitServo, ZitServoState
 from zit6_interfaces.srv import GetParams, UpdateParams, SetOrigin
@@ -119,6 +119,7 @@ class McuSimNode(Node):
         self._arm_count = 0
         self._servo = ZitServoState()
         self._servo_pub = self.create_publisher(ZitServoState, '/zit6/state/servo', 10)
+        self._dropper_servo_pub = self.create_publisher(Float64, '/auv/dropper_servo', 10)
         self.create_timer(0.2, lambda: self._servo_pub.publish(self._servo))
         self._odom_pub = self.create_publisher(ZitOdom, '/zit6/state/odom', 10)
         self.create_service(SetOrigin, '/zit6/cmd/setorigin', self._set_origin)
@@ -177,6 +178,10 @@ class McuSimNode(Node):
     def _servo_cb(self, msg: ZitServo) -> None:
         if msg.servo_id in (1, 2) and math.isfinite(msg.angle):
             setattr(self._servo, f'servo{msg.servo_id}_angle', msg.angle)
+            if msg.servo_id == 1:
+                pub = getattr(self, '_dropper_servo_pub', None)
+                if pub is not None:
+                    pub.publish(Float64(data=float(msg.angle)))
 
     def _set_origin(self, request, response):
         result = self._nav.set_origin(self._controller, time.monotonic(), response)

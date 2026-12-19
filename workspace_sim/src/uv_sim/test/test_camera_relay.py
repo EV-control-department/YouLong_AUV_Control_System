@@ -200,3 +200,47 @@ def test_publish_counters_track_every_topic(ros_context) -> None:
         }
     finally:
         node.destroy_node()
+
+
+def test_single_eye_update_never_stitches_stale_partner(ros_context) -> None:
+    """After one synced pair, a new left frame alone must wait for a matching right frame."""
+    node = _node(ros_context, "camera_relay_no_stale")
+    bridge = CvBridge()
+    try:
+        recorders = _install_recorders(node)
+        node._front_left_img_cb(_image(bridge, width=8, stamp_sec=1))
+        node._front_right_img_cb(_image(bridge, width=8, stamp_sec=1))
+        node._relay_tick()
+        assert len(recorders["front_stitched"].messages) == 1
+
+        # Only left updates to t=2 -> must NOT stitch left(t=2) with stale right(t=1)
+        node._front_left_img_cb(_image(bridge, width=8, stamp_sec=2))
+        node._relay_tick()
+        assert len(recorders["front_stitched"].messages) == 1
+
+        # Once right catches up to t=2 -> stitches exactly once
+        node._front_right_img_cb(_image(bridge, width=8, stamp_sec=2))
+        node._relay_tick()
+        assert len(recorders["front_stitched"].messages) == 2
+        assert recorders["front_stitched"].messages[-1].header.stamp.sec == 2
+    finally:
+        node.destroy_node()
+
+
+def test_desynced_timestamps_are_not_stitched(ros_context) -> None:
+    """Two fresh frames whose stamps differ by >25ms must not be stitched together."""
+    node = _node(ros_context, "camera_relay_stamp_sync")
+    bridge = CvBridge()
+    try:
+        recorders = _install_recorders(node)
+        node._front_left_img_cb(_image(bridge, width=8, stamp_sec=1))
+        node._front_right_img_cb(_image(bridge, width=8, stamp_sec=2))
+        node._relay_tick()
+        assert recorders["front_stitched"].messages == []
+
+        # Left catches up to t=2 -> now synced pair stitches
+        node._front_left_img_cb(_image(bridge, width=8, stamp_sec=2))
+        node._relay_tick()
+        assert len(recorders["front_stitched"].messages) == 1
+    finally:
+        node.destroy_node()

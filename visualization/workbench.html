@@ -1,0 +1,1529 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>YouLong AUV Workbench — Live & Replay</title>
+<style>
+:root {
+  --bg: #0b1120;
+  --panel: #111a2e;
+  --panel-2: #16223a;
+  --border: #243450;
+  --text: #e2e8f0;
+  --muted: #94a3b8;
+  --accent: #38bdf8;
+  --accent-2: #0ea5e9;
+  --ok: #22c55e;
+  --warn: #f59e0b;
+  --err: #ef4444;
+  --purple: #a855f7;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans SC", sans-serif;
+}
+* { box-sizing: border-box; }
+html, body {
+  margin: 0; padding: 0; height: 100%; overflow: hidden;
+  background: var(--bg); color: var(--text); font-family: var(--sans); font-size: 13px;
+}
+button, select, input {
+  font-family: inherit; font-size: 12px; color: var(--text);
+  background: var(--panel-2); border: 1px solid var(--border);
+  border-radius: 5px; padding: 4px 8px; outline: none;
+}
+button { cursor: pointer; transition: background 0.12s, border-color 0.12s; white-space: nowrap; }
+button:hover { background: #1e2f4f; border-color: #3b537e; }
+button.primary { background: #0369a1; border-color: #0284c7; }
+button.primary:hover { background: #0284c7; }
+button.ok { background: #15803d; border-color: #16a34a; }
+button.ok:hover { background: #16a34a; }
+button.warn { background: #b45309; border-color: #d97706; }
+button.warn:hover { background: #d97706; }
+button.danger { background: #b91c1c; border-color: #dc2626; font-weight: 600; }
+button.danger:hover { background: #dc2626; }
+button.active { background: #0369a1; border-color: var(--accent); color: #fff; }
+button.rec-on { background: #991b1c; border-color: #ef4444; color: #fecaca; animation: pulse 1.6s infinite; }
+@keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.65; } }
+
+/* Layout */
+#app { display: flex; flex-direction: column; height: 100vh; }
+header.topbar {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 6px 10px; background: var(--panel); border-bottom: 1px solid var(--border);
+  min-height: 44px;
+}
+.brand { font-weight: 700; font-size: 14px; color: var(--accent); letter-spacing: 0.3px; margin-right: 4px; }
+.mode-tabs { display: inline-flex; background: var(--bg); padding: 2px; border-radius: 6px; border: 1px solid var(--border); }
+.mode-tabs button { border: none; background: transparent; padding: 4px 10px; border-radius: 4px; font-weight: 600; color: var(--muted); }
+.mode-tabs button.active { background: #0369a1; color: #fff; }
+.pill {
+  display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px;
+  border-radius: 999px; background: var(--panel-2); border: 1px solid var(--border);
+  font-size: 11px; color: var(--muted);
+}
+.pill strong { color: var(--text); font-weight: 600; }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); display: inline-block; }
+.dot.ok { background: var(--ok); box-shadow: 0 0 6px var(--ok); }
+.dot.warn { background: var(--warn); }
+.dot.err { background: var(--err); }
+.spacer { flex: 1; }
+.bar-group { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+.hidden { display: none !important; }
+
+/* Replay Transport Bar */
+#replay-bar {
+  display: flex; align-items: center; gap: 8px; padding: 6px 12px;
+  background: #0e1930; border-bottom: 1px solid var(--border);
+}
+.timeline-wrap { flex: 1; position: relative; display: flex; flex-direction: column; gap: 3px; }
+#replay-slider { width: 100%; accent-color: var(--accent); cursor: pointer; margin: 0; padding: 0; border: none; background: transparent; }
+#event-track { position: relative; height: 8px; background: #09101f; border-radius: 4px; overflow: hidden; }
+.ev-mark { position: absolute; top: 0; bottom: 0; width: 3px; cursor: pointer; opacity: 0.9; }
+.ev-mark.task { background: var(--accent); width: 4px; }
+.ev-mark.warn { background: var(--warn); }
+.ev-mark.error { background: var(--err); width: 4px; }
+.time-readout { font-family: var(--mono); font-size: 12px; min-width: 118px; text-align: center; color: var(--accent); }
+
+/* Main Split */
+#workspace { flex: 1; display: flex; min-height: 0; overflow: hidden; }
+#left-col { width: 46%; min-width: 340px; display: flex; flex-direction: column; border-right: 1px solid var(--border); min-height: 0; }
+#splitter { width: 5px; cursor: col-resize; background: transparent; flex-shrink: 0; }
+#splitter:hover, #splitter.dragging { background: var(--accent); }
+#right-col { flex: 1; min-width: 360px; display: flex; flex-direction: column; min-height: 0; }
+
+/* Map Section */
+.section-bar {
+  display: flex; align-items: center; gap: 6px; padding: 5px 8px;
+  background: var(--panel); border-bottom: 1px solid var(--border); flex-wrap: wrap;
+}
+.section-title { font-weight: 600; font-size: 12px; color: var(--text); margin-right: 4px; }
+#map-stage {
+  flex: 1; position: relative; display: flex; min-height: 220px; background: #091322; overflow: hidden;
+}
+#map-canvas { flex: 1; width: 100%; height: 100%; display: block; cursor: grab; }
+#map-canvas:active { cursor: grabbing; }
+#depth-bar-wrap {
+  width: 44px; background: #0c1729; border-left: 1px solid var(--border);
+  display: flex; flex-direction: column; align-items: center; padding: 6px 4px; font-size: 10px; color: var(--muted);
+}
+#depth-track {
+  flex: 1; width: 14px; background: linear-gradient(to bottom, #0ea5e933, #0284c766, #1e3a8acc);
+  border: 1px solid var(--border); border-radius: 7px; position: relative; margin: 4px 0;
+}
+#depth-marker {
+  position: absolute; left: -4px; right: -4px; height: 6px; border-radius: 3px;
+  background: #38bdf8; border: 1px solid #fff; top: 0; transform: translateY(-50%);
+}
+#depth-target {
+  position: absolute; left: -3px; right: -3px; height: 2px; background: #facc15; top: 0;
+}
+#map-legend {
+  position: absolute; left: 8px; bottom: 8px; background: rgba(11,17,32,0.82);
+  border: 1px solid var(--border); border-radius: 5px; padding: 4px 7px;
+  font-size: 10px; color: var(--muted); pointer-events: none; display: flex; gap: 8px; flex-wrap: wrap;
+}
+.leg-item { display: inline-flex; align-items: center; gap: 4px; }
+.swatch { width: 8px; height: 8px; border-radius: 2px; display: inline-block; }
+
+/* Telemetry Grid */
+#telemetry-grid {
+  display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px;
+  padding: 6px 8px; background: var(--panel); border-top: 1px solid var(--border);
+}
+.t-card { background: var(--bg); border: 1px solid var(--border); border-radius: 5px; padding: 5px 7px; }
+.t-label { font-size: 10px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.4px; }
+.t-val { font-family: var(--mono); font-size: 12px; color: var(--text); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* Camera Drawer */
+#cam-drawer {
+  display: grid; grid-template-columns: 1fr 1fr; gap: 6px;
+  padding: 6px 8px; background: #09101f; border-top: 1px solid var(--border);
+}
+.cam-box { background: var(--panel); border: 1px solid var(--border); border-radius: 5px; overflow: hidden; }
+.cam-title { font-size: 11px; color: var(--muted); padding: 3px 7px; border-bottom: 1px solid var(--border); }
+.cam-box img { width: 100%; height: 150px; object-fit: contain; display: block; background: #000; }
+
+/* Right Column: Per-Node Log Workbench */
+#log-body { flex: 1; display: flex; min-height: 0; overflow: hidden; }
+#node-sidebar {
+  width: 195px; min-width: 150px; background: var(--panel);
+  border-right: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0;
+}
+#node-filter { margin: 6px; width: calc(100% - 12px); }
+#node-list { flex: 1; overflow-y: auto; padding: 0 5px 6px 5px; display: flex; flex-direction: column; gap: 3px; }
+.node-item {
+  display: flex; align-items: center; gap: 6px; padding: 5px 7px;
+  border-radius: 5px; cursor: pointer; border: 1px solid transparent;
+  background: transparent; text-align: left; width: 100%;
+}
+.node-item:hover { background: var(--panel-2); }
+.node-item.selected { background: #0c2b4a; border-color: var(--accent); }
+.node-name { flex: 1; font-family: var(--mono); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.badge { font-family: var(--mono); font-size: 10px; padding: 1px 5px; border-radius: 999px; background: #1e293b; color: var(--muted); }
+.badge.warn { background: #78350f; color: #fde68a; }
+.badge.err { background: #7f1d1d; color: #fecaca; }
+
+/* Log Panes Grid */
+#log-panes { flex: 1; display: grid; gap: 4px; padding: 4px; background: #070c17; min-height: 0; overflow: hidden; }
+#log-panes.grid-1 { grid-template-columns: 1fr; grid-template-rows: 1fr; }
+#log-panes.grid-2 { grid-template-columns: 1fr 1fr; grid-template-rows: 1fr; }
+#log-panes.grid-4 { grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 1fr; }
+.log-pane {
+  display: flex; flex-direction: column; background: var(--bg);
+  border: 1px solid var(--border); border-radius: 6px; min-height: 0; overflow: hidden;
+}
+.log-pane.focused { border-color: var(--accent); }
+.pane-bar {
+  display: flex; align-items: center; gap: 4px; padding: 4px 6px;
+  background: var(--panel); border-bottom: 1px solid var(--border); flex-wrap: wrap;
+}
+.pane-bar select { max-width: 150px; }
+.pane-bar input.pane-q { flex: 1; min-width: 75px; }
+.pane-lines {
+  flex: 1; overflow-y: auto; padding: 4px 6px;
+  font-family: var(--mono); font-size: 11.5px; line-height: 1.42;
+}
+.log-row { display: flex; gap: 6px; padding: 1px 2px; border-radius: 3px; word-break: break-word; }
+.log-row:hover { background: rgba(56, 189, 248, 0.08); }
+.log-ts { color: #64748b; flex-shrink: 0; }
+.log-lvl { font-weight: 700; width: 38px; flex-shrink: 0; }
+.lvl-10 { color: #94a3b8; }
+.lvl-20 { color: #38bdf8; }
+.lvl-30 { color: #fbbf24; }
+.lvl-40, .lvl-50 { color: #f87171; }
+.row-30 { background: rgba(245, 158, 11, 0.07); }
+.row-40, .row-50 { background: rgba(239, 68, 68, 0.12); }
+.log-node-tag { color: #a78bfa; flex-shrink: 0; }
+.log-msg { color: var(--text); white-space: pre-wrap; flex: 1; }
+.empty-hint { color: var(--muted); padding: 18px; text-align: center; font-style: italic; }
+
+/* Toast & Modal */
+#toast {
+  position: fixed; right: 16px; bottom: 16px; z-index: 99;
+  background: #0f172a; border: 1px solid var(--accent); color: var(--text);
+  padding: 8px 14px; border-radius: 7px; font-size: 12px; display: none;
+  box-shadow: 0 8px 24px rgba(0,0,0,0.45);
+}
+.modal-bg {
+  position: fixed; inset: 0; background: rgba(0,0,0,0.65); z-index: 90;
+  display: flex; align-items: center; justify-content: center;
+}
+.modal {
+  background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+  padding: 14px; width: 420px; max-width: 92vw; display: flex; flex-direction: column; gap: 8px;
+}
+.modal h3 { margin: 0; font-size: 14px; color: var(--accent); }
+.modal label { font-size: 11px; color: var(--muted); display: flex; flex-direction: column; gap: 3px; }
+.modal textarea {
+  font-family: var(--mono); font-size: 12px; background: var(--bg); color: var(--text);
+  border: 1px solid var(--border); border-radius: 5px; padding: 6px; min-height: 80px;
+}
+.modal-actions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 4px; }
+</style>
+</head>
+<body>
+<div id="app">
+  <!-- TOP BAR -->
+  <header class="topbar">
+    <span class="brand">YOULONG WORKBENCH</span>
+    <div class="mode-tabs">
+      <button id="tab-live" class="active" onclick="setMode('live')">● LIVE 实时</button>
+      <button id="tab-replay" onclick="setMode('replay')">▶ REPLAY 回放</button>
+    </div>
+
+    <span class="pill"><span id="conn-dot" class="dot"></span><strong id="conn-txt">Connecting</strong></span>
+    <span class="pill" title="Hardware / hw_manager Indicator Light (/hw/indicator_status)"><span id="ind-dot" class="dot"></span>LED: <strong id="ind-txt">OFFLINE</strong></span>
+    <span class="pill">Scene: <strong id="scene-txt">—</strong></span>
+    <span class="pill" id="domain-pill">ROS_DOMAIN: <strong id="domain-txt">0</strong></span>
+    <span class="pill">Task: <strong id="task-pill-txt">IDLE</strong></span>
+
+    <div class="spacer"></div>
+
+    <!-- LIVE CONTROLS -->
+    <div id="live-controls" class="bar-group">
+      <label class="pill" style="cursor:pointer;" title="Also record rosbag2 alongside session.jsonl">
+        <input type="checkbox" id="chk-rosbag" style="margin:0;padding:0;"> rosbag2
+      </label>
+      <button id="btn-rec" onclick="toggleRecord()">● REC</button>
+      <button class="ok" onclick="sendCmd('task_run')">▶ Run</button>
+      <button class="warn" onclick="sendCmd('task_stop')">■ Stop</button>
+      <button onclick="sendCmd('motion_hold')">⏸ Hold</button>
+      <button class="danger" onclick="sendCmd('motion_estop')">⚡ E-STOP</button>
+      <button onclick="sendCmd('motion_clear_estop')">✓ Clear</button>
+      <button onclick="openExecModal()">⚙ Exec</button>
+      <button onclick="exportCurrentPng()" title="Export trajectory map PNG">📷 PNG</button>
+      <button onclick="exportCurrentCsv()" title="Export trajectory CSV">📄 CSV</button>
+    </div>
+
+    <!-- REPLAY CONTROLS -->
+    <div id="replay-controls" class="bar-group hidden">
+      <select id="run-select" style="min-width:220px;" onchange="loadSelectedRun()"></select>
+      <button onclick="refreshRuns(true)" title="Refresh run list">↻</button>
+      <input id="custom-run-path" placeholder="自定义路径 (rosbag2 / run dir)" style="width:190px;" />
+      <button onclick="loadCustomRun()">载入</button>
+      <button class="primary" onclick="exportCurrentPng()">📷 轨迹图</button>
+      <button onclick="exportCurrentCsv()">📄 CSV</button>
+      <button onclick="exportReplayLogs()">📝 日志</button>
+    </div>
+  </header>
+
+  <!-- REPLAY TRANSPORT BAR -->
+  <div id="replay-bar" class="hidden">
+    <button onclick="replaySeek(0)" title="Start">⏮</button>
+    <button onclick="replayStep(-2)">-2s</button>
+    <button id="btn-play" class="primary" onclick="togglePlay()">▶ 播放</button>
+    <button onclick="replayStep(2)">+2s</button>
+    <select id="replay-speed" onchange="replay.speed=parseFloat(this.value)">
+      <option value="0.5">0.5×</option>
+      <option value="1" selected>1×</option>
+      <option value="2">2×</option>
+      <option value="4">4×</option>
+      <option value="8">8×</option>
+    </select>
+    <div class="timeline-wrap">
+      <input type="range" id="replay-slider" min="0" max="100" step="0.05" value="0" oninput="onSliderInput(this.value)" />
+      <div id="event-track" title="Click event markers (cyan=task, amber=WARN, red=ERROR)"></div>
+    </div>
+    <span class="time-readout" id="replay-time">00:00.0 / 00:00.0</span>
+    <label class="pill" style="cursor:pointer;">
+      <input type="checkbox" id="chk-sync-logs" checked onchange="renderAllPanes(true)" style="margin:0;padding:0;"> 日志同步时间轴
+    </label>
+  </div>
+
+  <!-- MAIN WORKSPACE -->
+  <div id="workspace">
+    <!-- LEFT: 2D MAP + TELEMETRY + CAMERAS -->
+    <section id="left-col">
+      <div class="section-bar">
+        <span class="section-title">2D 泳池地图 (NED)</span>
+        <button onclick="focusMission()">聚焦任务区</button>
+        <button onclick="fitFullPool()">全景泳池</button>
+        <button id="btn-follow" onclick="toggleFollow()">跟随 AUV</button>
+        <button id="btn-objects" class="active" onclick="toggleObjects()">感知目标</button>
+        <button id="btn-clear-trail" onclick="clearTrail()">清轨迹</button>
+        <button onclick="downloadCanvasSnapshot()" title="Save current canvas view as PNG">截屏 PNG</button>
+        <div class="spacer"></div>
+        <button id="btn-cam-toggle" onclick="toggleCameras()">📹 相机</button>
+      </div>
+
+      <div id="map-stage">
+        <canvas id="map-canvas"></canvas>
+        <div id="depth-bar-wrap">
+          <span>0m</span>
+          <div id="depth-track">
+            <div id="depth-target" title="Target depth"></div>
+            <div id="depth-marker" title="AUV depth"></div>
+          </div>
+          <span id="depth-max-lbl">2m</span>
+          <span id="depth-val-lbl" style="color:var(--accent);font-family:var(--mono);margin-top:3px;">0.00</span>
+        </div>
+        <div id="map-legend">
+          <span class="leg-item"><span class="swatch" style="background:#38bdf8"></span>AUV / 轨迹</span>
+          <span class="leg-item"><span class="swatch" style="background:#f97316"></span>Orange Flare</span>
+          <span class="leg-item"><span class="swatch" style="background:#ef4444"></span>Red Post / Drum</span>
+          <span class="leg-item"><span class="swatch" style="background:#22c55e"></span>Green Post</span>
+          <span class="leg-item"><span class="swatch" style="background:#3b82f6"></span>Blue Drum</span>
+          <span class="leg-item"><span class="swatch" style="background:#f472b6"></span>感知3D目标</span>
+        </div>
+      </div>
+
+      <div id="telemetry-grid">
+        <div class="t-card"><div class="t-label">Map Pose (X, Y, Z)</div><div class="t-val" id="t-map">—</div></div>
+        <div class="t-card"><div class="t-label">Odom (X, Y, Z, Yaw)</div><div class="t-val" id="t-odom">—</div></div>
+        <div class="t-card"><div class="t-label">MCU / Battery</div><div class="t-val" id="t-mcu">—</div></div>
+        <div class="t-card"><div class="t-label">Task Progress</div><div class="t-val" id="t-task">—</div></div>
+      </div>
+
+      <div id="cam-drawer" class="hidden">
+        <div class="cam-box">
+          <div class="cam-title">Front Annotated (MJPEG)</div>
+          <img id="img-front" alt="front stream offline" />
+        </div>
+        <div class="cam-box">
+          <div class="cam-title">Down Annotated (MJPEG)</div>
+          <img id="img-down" alt="down stream offline" />
+        </div>
+      </div>
+    </section>
+
+    <div id="splitter"></div>
+
+    <!-- RIGHT: PER-NODE LOG WORKBENCH -->
+    <section id="right-col">
+      <div class="section-bar">
+        <span class="section-title">分节点日志工作台</span>
+        <button id="btn-grid-1" class="active" onclick="setGrid(1)">单窗格</button>
+        <button id="btn-grid-2" onclick="setGrid(2)">2分屏</button>
+        <button id="btn-grid-4" onclick="setGrid(4)">4分屏</button>
+        <span class="pill" id="pane-hint">点击左侧节点切换当前高亮窗格</span>
+        <div class="spacer"></div>
+        <button id="btn-clear-all-logs" onclick="clearLogs('__all__')">清空全部日志</button>
+      </div>
+
+      <div id="log-body">
+        <aside id="node-sidebar">
+          <input id="node-filter" placeholder="筛选节点名..." oninput="renderNodeList()" />
+          <div id="node-list"></div>
+        </aside>
+        <div id="log-panes" class="grid-1"></div>
+      </div>
+    </section>
+  </div>
+</div>
+
+<!-- DEBUG EXEC MODAL -->
+<div id="exec-modal" class="modal-bg hidden" onclick="if(event.target===this)closeExecModal()">
+  <div class="modal">
+    <h3>⚙ Debug Exec (/task/exec)</h3>
+    <label>任务名 (需以 --debug 启动)
+      <input id="exec-name" value="avoid_orange_flare" placeholder="e.g. avoid_orange_flare, pass_gate, wmovex" />
+    </label>
+    <label>JSON 参数
+      <textarea id="exec-params">{}</textarea>
+    </label>
+    <label>超时 (秒, 0 = 默认)
+      <input id="exec-timeout" type="number" value="0" step="1" />
+    </label>
+    <div class="modal-actions">
+      <button onclick="closeExecModal()">取消</button>
+      <button class="primary" onclick="submitExec()">执行</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast"></div>
+
+<script>
+// ---------------------------------------------------------------------------
+// Global State
+// ---------------------------------------------------------------------------
+let appMode = 'live'; // 'live' | 'replay'
+let sceneData = { arena: { x_min: 0, x_max: 25, y_min: -25, y_max: 25, z_min: 0, z_max: 2 }, objects: [] };
+let liveState = { pose: {}, trail: [], objects: [], task: {}, zit: {}, nodes: [], mjpeg_port: 8090, recording: {} };
+let showObjects = true;
+let followAuv = false;
+let camerasOpen = false;
+let initializedView = false;
+
+// Map camera transform (SAUVC 2027 Rulebook Figure 5 native orientation:
+//   Horizontal axis = +X (0..50m: Qualification Arenas left, Main Arena right)
+//   Vertical axis   = +Y (-12.5m Target Zone TOP, +12.5m Start Wall BOTTOM)
+const view = { cx: 29.0, cy: 0.0, scale: 20, dragging: false, lastX: 0, lastY: 0 };
+
+// Log panes state (up to 4 panes)
+let gridCount = 1;
+let focusedPane = 0;
+const defaultPaneNodes = ['__all__', 'task_runner', 'basic_motion', 'vision'];
+const panes = [0, 1, 2, 3].map(i => ({
+  idx: i,
+  node: defaultPaneNodes[i],
+  minLevel: 0,
+  q: '',
+  autoScroll: true,
+  lastSeq: 0,
+  entries: [],
+}));
+
+// Replay state
+const replay = {
+  runs: [],
+  session: null, // {id, kind, meta, scene, summary, frames, logs, nodes, events}
+  t: 0,
+  duration: 0,
+  playing: false,
+  speed: 1.0,
+  lastTickMs: 0,
+  lastLogRenderIdx: -1,
+};
+
+// ---------------------------------------------------------------------------
+// Utilities
+// ---------------------------------------------------------------------------
+function toast(msg, isErr = false) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.style.borderColor = isErr ? '#ef4444' : '#38bdf8';
+  el.style.display = 'block';
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => { el.style.display = 'none'; }, 3200);
+}
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function fmtClock(sec) {
+  const s = Math.max(0, Number(sec) || 0);
+  const m = Math.floor(s / 60);
+  const rem = (s - m * 60).toFixed(1).padStart(4, '0');
+  return `${String(m).padStart(2, '0')}:${rem}`;
+}
+
+// ---------------------------------------------------------------------------
+// Mode Switching
+// ---------------------------------------------------------------------------
+function setMode(mode) {
+  appMode = mode;
+  document.getElementById('tab-live').classList.toggle('active', mode === 'live');
+  document.getElementById('tab-replay').classList.toggle('active', mode === 'replay');
+  document.getElementById('live-controls').classList.toggle('hidden', mode !== 'live');
+  document.getElementById('replay-controls').classList.toggle('hidden', mode !== 'replay');
+  document.getElementById('replay-bar').classList.toggle('hidden', mode !== 'replay');
+  document.getElementById('btn-clear-trail').classList.toggle('hidden', mode !== 'live');
+  document.getElementById('btn-clear-all-logs').classList.toggle('hidden', mode !== 'live');
+  document.getElementById('btn-cam-toggle').classList.toggle('hidden', mode !== 'live');
+  if (mode !== 'live' && camerasOpen) toggleCameras();
+  if (mode === 'replay') {
+    replay.playing = false;
+    updatePlayBtn();
+    refreshRuns(false);
+  } else {
+    replay.playing = false;
+    panes.forEach(p => { p.lastSeq = 0; p.entries = []; });
+    fetchLiveScene().then(() => { renderNodeList(); pollAllPanes(); drawMap(); });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Live Polling & Commands
+// ---------------------------------------------------------------------------
+async function fetchLiveScene() {
+  try {
+    const res = await fetch('/api/scene');
+    if (res.ok) {
+      sceneData = await res.json();
+      if (!initializedView) {
+        focusMission();
+        initializedView = true;
+      }
+      updateDepthScale();
+    }
+  } catch (_) {}
+}
+
+async function pollLiveState() {
+  if (appMode !== 'live') return;
+  try {
+    const res = await fetch('/api/state');
+    if (!res.ok) throw new Error('http');
+    liveState = await res.json();
+
+    const dot = document.getElementById('conn-dot');
+    const txt = document.getElementById('conn-txt');
+    const age = liveState.pose?.age_s;
+    if (liveState.source === 'demo') {
+      dot.className = 'dot warn';
+      txt.textContent = 'DEMO 演示';
+    } else if (age !== undefined && age !== null && age < 2.0) {
+      dot.className = 'dot ok';
+      txt.textContent = 'ROS LIVE';
+    } else {
+      dot.className = 'dot warn';
+      txt.textContent = '等待位姿...';
+    }
+    document.getElementById('scene-txt').textContent = liveState.scene_source || '—';
+    document.getElementById('domain-txt').textContent = liveState.ros_domain_id ?? '0';
+
+    const rec = liveState.recording || {};
+    const recBtn = document.getElementById('btn-rec');
+    if (rec.active) {
+      recBtn.className = 'rec-on';
+      recBtn.textContent = `■ REC ${Math.floor(rec.duration_s || 0)}s` + (rec.has_rosbag ? ' +BAG' : '');
+    } else {
+      recBtn.className = '';
+      recBtn.textContent = '● REC';
+    }
+
+    updateTelemetryUI(liveState.pose, liveState.zit, liveState.task);
+    updateIndicatorUI(liveState.indicator);
+    renderNodeList();
+    drawMap();
+
+    // Auto-switch to replay if server started with --replay
+    if (liveState.initial_replay && !pollLiveState._didInitReplay) {
+      pollLiveState._didInitReplay = true;
+      setMode('replay');
+      await loadRunById(liveState.initial_replay);
+    }
+  } catch (_) {
+    document.getElementById('conn-dot').className = 'dot err';
+    document.getElementById('conn-txt').textContent = 'Offline';
+  }
+}
+
+async function sendCmd(action, payload = {}) {
+  try {
+    const res = await fetch(`/api/cmd/${action}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    toast(`${action}: ${data.message || (data.ok ? 'OK' : 'Failed')}`, !data.ok);
+  } catch (e) {
+    toast(`Command failed: ${e}`, true);
+  }
+}
+
+async function toggleRecord() {
+  const active = liveState.recording?.active;
+  const url = active ? '/api/record/stop' : '/api/record/start';
+  const body = active ? {} : { rosbag: document.getElementById('chk-rosbag').checked };
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json();
+    toast(data.message || 'Done', !data.ok);
+    pollLiveState();
+  } catch (e) {
+    toast(`Record error: ${e}`, true);
+  }
+}
+
+function clearTrail() { sendCmd('trail_clear'); }
+function clearLogs(node) {
+  sendCmd('logs_clear', { node }).then(() => {
+    panes.forEach(p => {
+      if (node === '__all__' || p.node === node) {
+        p.entries = []; p.lastSeq = 0;
+        renderPaneLines(p, true);
+      }
+    });
+  });
+}
+
+function openExecModal() { document.getElementById('exec-modal').classList.remove('hidden'); }
+function closeExecModal() { document.getElementById('exec-modal').classList.add('hidden'); }
+function submitExec() {
+  const name = document.getElementById('exec-name').value.trim();
+  const params = document.getElementById('exec-params').value.trim() || '{}';
+  const timeout = parseFloat(document.getElementById('exec-timeout').value || '0');
+  if (!name) return toast('请输入任务名', true);
+  closeExecModal();
+  sendCmd('task_exec', { task_name: name, params_json: params, timeout });
+}
+
+function toggleCameras() {
+  camerasOpen = !camerasOpen;
+  const drawer = document.getElementById('cam-drawer');
+  drawer.classList.toggle('hidden', !camerasOpen);
+  document.getElementById('btn-cam-toggle').classList.toggle('active', camerasOpen);
+  const port = liveState.mjpeg_port || 8090;
+  const host = location.hostname || '127.0.0.1';
+  if (camerasOpen) {
+    document.getElementById('img-front').src = `http://${host}:${port}/front_annotated?t=${Date.now()}`;
+    document.getElementById('img-down').src = `http://${host}:${port}/down_annotated?t=${Date.now()}`;
+  } else {
+    document.getElementById('img-front').src = '';
+    document.getElementById('img-down').src = '';
+  }
+  setTimeout(resizeCanvas, 30);
+}
+
+// ---------------------------------------------------------------------------
+// Replay Mode
+// ---------------------------------------------------------------------------
+async function refreshRuns(showToast = false) {
+  try {
+    const res = await fetch('/api/runs');
+    const data = await res.json();
+    replay.runs = data.runs || [];
+    const sel = document.getElementById('run-select');
+    const prev = sel.value;
+    sel.innerHTML = '';
+    if (!replay.runs.length) {
+      const opt = document.createElement('option');
+      opt.value = '';
+      opt.textContent = '(无已保存日志，请先在 Live 模式录制)';
+      sel.appendChild(opt);
+      return;
+    }
+    const tagMap = { workbench: '[WB]', rosbag2: '[BAG]', legacy_log: '[LOG]', custom: '[DIR]' };
+    replay.runs.forEach(r => {
+      const opt = document.createElement('option');
+      opt.value = r.id;
+      const dur = r.duration_s != null ? ` ${r.duration_s}s` : '';
+      const bag = r.has_rosbag && r.kind === 'workbench' ? '+BAG' : '';
+      opt.textContent = `${tagMap[r.kind] || '[RUN]'}${bag} ${r.id}${dur} (${r.size_kb}KB)`;
+      sel.appendChild(opt);
+    });
+    if (prev && replay.runs.some(r => r.id === prev)) {
+      sel.value = prev;
+    } else if (!replay.session) {
+      await loadRunById(replay.runs[0].id);
+    }
+    if (showToast) toast(`发现 ${replay.runs.length} 条历史记录`);
+  } catch (e) {
+    toast(`加载记录列表失败: ${e}`, true);
+  }
+}
+
+async function loadSelectedRun() {
+  const id = document.getElementById('run-select').value;
+  if (id) await loadRunById(id);
+}
+
+async function loadCustomRun() {
+  const raw = document.getElementById('custom-run-path').value.trim();
+  if (!raw) return toast('请输入 rosbag2 或日志目录路径', true);
+  try {
+    const res = await fetch('/api/runs/load', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: raw }),
+    });
+    const data = await res.json();
+    if (!data.ok) return toast(data.message || '载入失败', true);
+    await refreshRuns(false);
+    document.getElementById('run-select').value = data.id;
+    await loadRunById(data.id);
+  } catch (e) {
+    toast(`载入失败: ${e}`, true);
+  }
+}
+
+async function loadRunById(runId) {
+  toast(`正在载入 ${runId}...`);
+  try {
+    const res = await fetch(`/api/runs/${encodeURIComponent(runId)}/timeline`);
+    if (!res.ok) throw new Error((await res.json()).error || 'not found');
+    const sess = await res.json();
+    replay.session = sess;
+    replay.duration = Math.max(
+      sess.meta?.duration_s || 0,
+      sess.frames?.length ? sess.frames[sess.frames.length - 1].t : 0,
+      sess.logs?.length ? sess.logs[sess.logs.length - 1].t : 0
+    );
+    replay.t = replay.frames?.length ? 0 : replay.duration;
+    replay.playing = false;
+    updatePlayBtn();
+
+    sceneData = sess.scene || sceneData;
+    updateDepthScale();
+    focusMission();
+
+    const sel = document.getElementById('run-select');
+    if (sel.value !== sess.id && Array.from(sel.options).some(o => o.value === sess.id)) {
+      sel.value = sess.id;
+    }
+
+    document.getElementById('conn-dot').className = 'dot ok';
+    document.getElementById('conn-txt').textContent = `REPLAY (${sess.kind})`;
+    document.getElementById('scene-txt').textContent = sess.meta?.scene_name || '—';
+
+    const slider = document.getElementById('replay-slider');
+    slider.max = String(Math.max(0.1, replay.duration));
+    slider.value = String(replay.t);
+    renderEventTrack();
+    renderNodeList();
+    updateReplayAt(replay.t, true);
+    const sm = sess.summary || {};
+    toast(`已载入 ${sess.id}: ${sm.frame_count || 0} 位姿帧, ${sm.log_count || 0} 日志, ${sm.error_count || 0} 错误`);
+  } catch (e) {
+    toast(`载入 ${runId} 失败: ${e}`, true);
+  }
+}
+
+function renderEventTrack() {
+  const track = document.getElementById('event-track');
+  track.innerHTML = '';
+  if (!replay.session || replay.duration <= 0) return;
+  for (const ev of (replay.session.events || [])) {
+    const pct = Math.max(0, Math.min(100, (ev.t / replay.duration) * 100));
+    const el = document.createElement('div');
+    el.className = `ev-mark ${ev.kind || 'warn'}`;
+    el.style.left = `${pct}%`;
+    el.title = `[${fmtClock(ev.t)}] ${ev.label || ev.kind}`;
+    el.onclick = () => replaySeek(ev.t);
+    track.appendChild(el);
+  }
+}
+
+function togglePlay() {
+  if (!replay.session) return;
+  if (replay.t >= replay.duration - 0.05) replay.t = 0;
+  replay.playing = !replay.playing;
+  replay.lastTickMs = performance.now();
+  updatePlayBtn();
+}
+function updatePlayBtn() {
+  document.getElementById('btn-play').textContent = replay.playing ? '⏸ 暂停' : '▶ 播放';
+}
+function replaySeek(t) {
+  replay.t = Math.max(0, Math.min(replay.duration, t));
+  document.getElementById('replay-slider').value = String(replay.t);
+  updateReplayAt(replay.t, true);
+}
+function replayStep(dt) { replaySeek(replay.t + dt); }
+function onSliderInput(val) {
+  replay.playing = false;
+  updatePlayBtn();
+  replay.t = parseFloat(val) || 0;
+  updateReplayAt(replay.t, true);
+}
+
+function findFrameIndex(frames, t) {
+  if (!frames || !frames.length) return -1;
+  let lo = 0, hi = frames.length - 1, ans = 0;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (frames[mid].t <= t) { ans = mid; lo = mid + 1; }
+    else hi = mid - 1;
+  }
+  return ans;
+}
+
+function updateReplayAt(t, forceLogs = false) {
+  document.getElementById('replay-time').textContent =
+    `${fmtClock(t)} / ${fmtClock(replay.duration)}`;
+  if (!replay.session) return;
+  const frames = replay.session.frames || [];
+  const idx = findFrameIndex(frames, t);
+  if (idx >= 0) {
+    const fr = frames[idx];
+    updateTelemetryUI(fr.pose, fr.zit, fr.task);
+  } else {
+    updateTelemetryUI(null, null, null);
+  }
+  drawMap();
+  if (forceLogs) renderAllPanes(true);
+}
+
+function replayAnimLoop(nowMs) {
+  if (appMode === 'replay' && replay.playing && replay.session) {
+    const dt = Math.min(0.2, (nowMs - replay.lastTickMs) / 1000.0);
+    replay.lastTickMs = nowMs;
+    replay.t = Math.min(replay.duration, replay.t + dt * replay.speed);
+    document.getElementById('replay-slider').value = String(replay.t);
+    updateReplayAt(replay.t, true);
+    if (replay.t >= replay.duration) {
+      replay.playing = false;
+      updatePlayBtn();
+    }
+  }
+  requestAnimationFrame(replayAnimLoop);
+}
+
+// ---------------------------------------------------------------------------
+// Exports
+// ---------------------------------------------------------------------------
+function exportCurrentPng() {
+  if (appMode === 'replay' && replay.session) {
+    window.open(`/api/runs/${encodeURIComponent(replay.session.id)}/export/png`, '_blank');
+  } else {
+    window.open('/api/live/export/png', '_blank');
+  }
+}
+function exportCurrentCsv() {
+  if (appMode === 'replay' && replay.session) {
+    window.open(`/api/runs/${encodeURIComponent(replay.session.id)}/export/csv`, '_blank');
+  } else {
+    window.open('/api/live/export/csv', '_blank');
+  }
+}
+function exportReplayLogs() {
+  if (!replay.session) return;
+  const p = panes[focusedPane];
+  const node = encodeURIComponent(p.node || '__all__');
+  window.open(`/api/runs/${encodeURIComponent(replay.session.id)}/export/logs?node=${node}`, '_blank');
+}
+function downloadCanvasSnapshot() {
+  const canvas = document.getElementById('map-canvas');
+  const a = document.createElement('a');
+  a.download = `auv_map_${Date.now()}.png`;
+  a.href = canvas.toDataURL('image/png');
+  a.click();
+}
+
+// ---------------------------------------------------------------------------
+// Telemetry & Depth Bar
+// ---------------------------------------------------------------------------
+function updateDepthScale() {
+  const zmax = sceneData?.arena?.z_max || 2.0;
+  document.getElementById('depth-max-lbl').textContent = `${zmax}m`;
+}
+function updateIndicatorUI(ind) {
+  const dot = document.getElementById('ind-dot');
+  const txt = document.getElementById('ind-txt');
+  if (!dot || !txt) return;
+  if (!ind || !ind.connected) {
+    dot.className = 'dot';
+    dot.style.background = '#64748b';
+    dot.style.boxShadow = 'none';
+    txt.textContent = 'OFFLINE';
+    return;
+  }
+  const colorMap = {
+    0: ['#334155', 'none', 'OFF'],
+    1: ['#ef4444', '0 0 8px #ef4444', 'RED'],
+    2: ['#22c55e', '0 0 8px #22c55e', 'GREEN'],
+    3: ['#facc15', '0 0 8px #facc15', 'YELLOW'],
+  };
+  const c = colorMap[ind.color] || colorMap[0];
+  dot.className = 'dot';
+  dot.style.background = c[0];
+  dot.style.boxShadow = c[1];
+  const st = ind.state || ind.mode || c[2];
+  txt.textContent = `${c[2]} (${st})`;
+}
+function updateTelemetryUI(pose, zit, task) {
+  const mp = pose?.map;
+  const od = pose?.odom;
+  const tg = pose?.target_map;
+  document.getElementById('t-map').textContent = mp
+    ? `${mp[0].toFixed(2)}, ${mp[1].toFixed(2)}, ${mp[2].toFixed(2)}m` : '—';
+  document.getElementById('t-odom').textContent = od
+    ? `${od[0].toFixed(2)}, ${od[1].toFixed(2)}, ${od[2].toFixed(2)} | ${od[3].toFixed(1)}°` : '—';
+  document.getElementById('t-mcu').textContent = zit && zit.battery_voltage !== undefined
+    ? `${zit.is_armed ? 'ARMED' : 'SAFE'} ${zit.control_level_name || ''} | ${zit.battery_voltage}V`
+    : '—';
+  const tText = task && task.current_task_name
+    ? `${task.status_name || ''} [${task.current_task_index}/${task.total_tasks}] ${task.current_task_name}`
+    : (task?.status_name || 'IDLE');
+  document.getElementById('t-task').textContent = tText;
+  document.getElementById('task-pill-txt').textContent = tText;
+
+  // Depth bar
+  const zmax = Math.max(0.5, sceneData?.arena?.z_max || 2.0);
+  const z = mp ? mp[2] : (od ? od[2] : 0);
+  const zt = tg ? tg[2] : z;
+  document.getElementById('depth-marker').style.top = `${Math.max(0, Math.min(100, (z / zmax) * 100))}%`;
+  document.getElementById('depth-target').style.top = `${Math.max(0, Math.min(100, (zt / zmax) * 100))}%`;
+  document.getElementById('depth-val-lbl').textContent = `${(z || 0).toFixed(2)}m`;
+}
+
+// ---------------------------------------------------------------------------
+// 2D Arena Map Canvas (SAUVC 2027 Rulebook Figure 5 native NED orientation:
+//   Horizontal = +X (0..50m left->right), Vertical = +Y (-12.5 top -> +12.5 bottom))
+// ---------------------------------------------------------------------------
+const canvas = document.getElementById('map-canvas');
+const ctx = canvas.getContext('2d');
+
+function resizeCanvas() {
+  const rect = canvas.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.max(100, Math.floor(rect.width * dpr));
+  canvas.height = Math.max(100, Math.floor(rect.height * dpr));
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  drawMap();
+}
+window.addEventListener('resize', resizeCanvas);
+
+function w2s(wx, wy) {
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  return [w / 2 + (wx - view.cx) * view.scale, h / 2 + (wy - view.cy) * view.scale];
+}
+function focusMission() {
+  const a = sceneData?.arena || { x_min: 0, x_max: 50, y_min: -12.5, y_max: 12.5 };
+  const w = canvas.clientWidth || 600, h = canvas.clientHeight || 420;
+  const is50 = (a.x_max - a.x_min) > 35;
+  const xLo = is50 ? 9.5 : (a.x_min - 1);
+  const xHi = is50 ? 48.0 : (a.x_max + 1);
+  const yLo = a.y_min - 0.8;
+  const yHi = a.y_max + 0.8;
+  view.cx = (xLo + xHi) / 2;
+  view.cy = (yLo + yHi) / 2;
+  view.scale = Math.min(w / (xHi - xLo), h / (yHi - yLo)) * 0.94;
+  drawMap();
+}
+function fitFullPool() {
+  const a = sceneData?.arena || { x_min: 0, x_max: 50, y_min: -12.5, y_max: 12.5 };
+  const w = canvas.clientWidth || 600, h = canvas.clientHeight || 420;
+  view.cx = (a.x_min + a.x_max) / 2;
+  view.cy = (a.y_min + a.y_max) / 2;
+  view.scale = Math.min(w / (a.x_max - a.x_min + 2), h / (a.y_max - a.y_min + 2)) * 0.94;
+  drawMap();
+}
+function toggleFollow() {
+  followAuv = !followAuv;
+  document.getElementById('btn-follow').classList.toggle('active', followAuv);
+  drawMap();
+}
+function toggleObjects() {
+  showObjects = !showObjects;
+  document.getElementById('btn-objects').classList.toggle('active', showObjects);
+  drawMap();
+}
+
+canvas.addEventListener('wheel', e => {
+  e.preventDefault();
+  const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+  view.scale = Math.max(5, Math.min(240, view.scale * factor));
+  drawMap();
+}, { passive: false });
+canvas.addEventListener('mousedown', e => { view.dragging = true; view.lastX = e.clientX; view.lastY = e.clientY; });
+window.addEventListener('mouseup', () => { view.dragging = false; });
+window.addEventListener('mousemove', e => {
+  if (!view.dragging) return;
+  view.cx -= (e.clientX - view.lastX) / view.scale;
+  view.cy -= (e.clientY - view.lastY) / view.scale;
+  view.lastX = e.clientX; view.lastY = e.clientY;
+  followAuv = false;
+  document.getElementById('btn-follow').classList.remove('active');
+  drawMap();
+});
+
+const COLOR_HEX = {
+  red: '#ef4444', green: '#22c55e', blue: '#3b82f6', yellow: '#eab308',
+  orange: '#f97316', white: '#cbd5e1', black: '#475569', gray: '#94a3b8',
+  cyan: '#06b6d4', magenta: '#d946ef',
+};
+
+function getActiveMapData() {
+  if (appMode === 'replay' && replay.session) {
+    const frames = replay.session.frames || [];
+    const idx = findFrameIndex(frames, replay.t);
+    if (idx < 0) return { pose: null, trail: [], fullTrail: [], objects: [] };
+    const fullTrail = frames.map(f => f.pose?.map).filter(Boolean);
+    const trail = frames.slice(0, idx + 1).map(f => f.pose?.map).filter(Boolean);
+    return {
+      pose: frames[idx].pose,
+      trail,
+      fullTrail,
+      objects: frames[idx].objects || [],
+    };
+  }
+  return {
+    pose: liveState.pose,
+    trail: liveState.trail || [],
+    fullTrail: [],
+    objects: liveState.objects || [],
+  };
+}
+
+function drawMap() {
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  if (!w || !h) return;
+  const active = getActiveMapData();
+  if (followAuv && active.pose?.map) {
+    view.cx = active.pose.map[0];
+    view.cy = active.pose.map[1];
+  }
+
+  ctx.clearRect(0, 0, w, h);
+  ctx.fillStyle = '#091322';
+  ctx.fillRect(0, 0, w, h);
+
+  const a = sceneData?.arena || { x_min: 0, x_max: 50, y_min: -12.5, y_max: 12.5 };
+  const [pxL, pyT] = w2s(a.x_min, a.y_min);
+  const [pxR, pyB] = w2s(a.x_max, a.y_max);
+
+  // Pool water fill
+  ctx.fillStyle = '#0e223d';
+  ctx.fillRect(pxL, pyT, pxR - pxL, pyB - pyT);
+
+  // SAUVC 2027 Rulebook Figure 5 reference overlays (50m x 25m pool)
+  const is50x25 = (a.x_max - a.x_min) > 35;
+  if (is50x25) {
+    // Qualification / Main Arena divider at X = 10 m
+    const [sepX, sepT] = w2s(10.0, a.y_min);
+    const [, sepB] = w2s(10.0, a.y_max);
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
+    ctx.setLineDash([6, 4]); ctx.lineWidth = 1.2;
+    ctx.beginPath(); ctx.moveTo(sepX, sepT); ctx.lineTo(sepX, sepB); ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Orange obstacle band (~4m..8m ahead of start wall Y=12.5 -> Y in [4.5, 8.5])
+    const [oxL, oyT] = w2s(10.0, 4.5);
+    const [oxR, oyB] = w2s(a.x_max, 8.5);
+    ctx.fillStyle = 'rgba(249, 115, 22, 0.06)';
+    ctx.fillRect(oxL, oyT, oxR - oxL, oyB - oyT);
+
+    // Navigation Gate reference line at Y = 0.5
+    const [gL, gY] = w2s(10.0, 0.5);
+    const [gR] = w2s(a.x_max, 0.5);
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.25)';
+    ctx.setLineDash([5, 5]); ctx.lineWidth = 1.0;
+    ctx.beginPath(); ctx.moveTo(gL, gY); ctx.lineTo(gR, gY); ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  // Grid
+  ctx.strokeStyle = 'rgba(56, 189, 248, 0.11)';
+  ctx.lineWidth = 1;
+  ctx.font = '10px ' + getComputedStyle(document.body).getPropertyValue('--mono');
+  ctx.fillStyle = '#64748b';
+  const step = view.scale < 12 ? 5 : 2;
+  for (let gx = Math.ceil(a.x_min / step) * step; gx <= a.x_max; gx += step) {
+    const [sx] = w2s(gx, 0);
+    ctx.beginPath(); ctx.moveTo(sx, pyT); ctx.lineTo(sx, pyB); ctx.stroke();
+    ctx.fillText(`X=${gx}`, sx + 2, Math.min(h - 4, pyB - 4));
+  }
+  for (let gy = Math.ceil(a.y_min / step) * step; gy <= a.y_max; gy += step) {
+    const [, sy] = w2s(0, gy);
+    ctx.beginPath(); ctx.moveTo(pxL, sy); ctx.lineTo(pxR, sy); ctx.stroke();
+    ctx.fillText(`Y=${gy}`, Math.max(4, pxL + 3), sy - 2);
+  }
+
+  // Pool border
+  ctx.strokeStyle = '#38bdf8';
+  ctx.lineWidth = 1.8;
+  ctx.strokeRect(pxL, pyT, pxR - pxL, pyB - pyT);
+
+  const objs = sceneData?.objects || [];
+  const drawnLabels = new Set();
+
+  // Pass 1: target mat, start zone, surfacing square, qualification lanes
+  for (const obj of objs) {
+    const cat = obj.category || 'prop';
+    if (cat === 'wall' || cat === 'floor') continue;
+    const [sx, sy] = w2s(obj.x, obj.y);
+    const dims = obj.dimensions || [0.2, 0.2, 0.2];
+    const rw = Math.max(2, dims[0] * view.scale);
+    const rh = Math.max(2, dims[1] * view.scale);
+
+    if (cat === 'target') {
+      ctx.fillStyle = 'rgba(22, 163, 74, 0.38)';
+      ctx.strokeStyle = '#22c55e';
+      ctx.lineWidth = 1.5;
+      ctx.fillRect(sx - rw/2, sy - rh/2, rw, rh);
+      ctx.strokeRect(sx - rw/2, sy - rh/2, rw, rh);
+      if (!drawnLabels.has('mat')) {
+        ctx.fillStyle = '#86efac';
+        ctx.fillText('Target Zone (8×2m)', sx - 48, sy - rh/2 - 5);
+        drawnLabels.add('mat');
+      }
+    } else if (cat === 'zone') {
+      ctx.strokeStyle = '#e2e8f0';
+      ctx.lineWidth = 1.8;
+      ctx.strokeRect(sx - rw/2, sy - rh/2, rw, rh);
+      if (!drawnLabels.has('start')) {
+        ctx.fillStyle = '#e2e8f0';
+        ctx.fillText('Starting Zone', sx - 34, sy - rh/2 - 5);
+        drawnLabels.add('start');
+      }
+    } else if (cat === 'surfacing') {
+      const side = Math.max(8, 2.0 * view.scale);
+      ctx.strokeStyle = '#e2e8f0';
+      ctx.lineWidth = 1.8;
+      ctx.strokeRect(sx - side/2, sy - side/2, side, side);
+      // 4 blue corner markers
+      ctx.fillStyle = '#3b82f6';
+      for (const [cx, cy] of [[-1,-1],[1,-1],[-1,1],[1,1]]) {
+        ctx.fillRect(sx + cx*side/2 - 2.5, sy + cy*side/2 - 2.5, 5, 5);
+      }
+      if (!drawnLabels.has('surf')) {
+        ctx.fillStyle = '#93c5fd';
+        ctx.fillText('Surfacing Square', sx - 40, sy - side/2 - 5);
+        drawnLabels.add('surf');
+      }
+    } else if (cat === 'qual_start') {
+      ctx.fillStyle = '#eab308';
+      ctx.fillRect(sx - 2, sy - rh/2, 5, Math.max(6, rh));
+    } else if (cat === 'qual_gate') {
+      ctx.strokeStyle = '#cbd5e1';
+      ctx.lineWidth = 2.0;
+      ctx.beginPath(); ctx.moveTo(sx, sy - rh/2); ctx.lineTo(sx, sy + rh/2); ctx.stroke();
+      for (const py of [sy - rh/2, sy + rh/2]) {
+        ctx.beginPath(); ctx.arc(sx, py, 3.8, 0, Math.PI * 2);
+        ctx.fillStyle = '#f97316'; ctx.fill();
+      }
+    }
+  }
+
+  // Pass 2: navigation gate (red port left + green starboard right), drums, flares, pinger
+  for (const obj of objs) {
+    const cat = obj.category || 'prop';
+    if (cat === 'wall' || cat === 'floor') continue;
+    const [sx, sy] = w2s(obj.x, obj.y);
+    const dims = obj.dimensions || [0.2, 0.2, 0.2];
+    const col = COLOR_HEX[obj.color] || '#94a3b8';
+
+    if (cat === 'gate') {
+      if (obj.shape === 'model' || obj.name === 'navigation_gate') {
+        const halfW = Math.max(8, (Math.max(1.5, dims[0]) / 2) * view.scale);
+        ctx.strokeStyle = '#e2e8f0';
+        ctx.lineWidth = 2.4;
+        ctx.beginPath(); ctx.moveTo(sx - halfW, sy); ctx.lineTo(sx + halfW, sy); ctx.stroke();
+        // Port (-X when facing -Y) = Red; Starboard (+X) = Green
+        for (const [dx, pcol] of [[-halfW, '#ef4444'], [halfW, '#22c55e']]) {
+          ctx.beginPath(); ctx.arc(sx + dx, sy, 5, 0, Math.PI * 2);
+          ctx.fillStyle = pcol; ctx.fill();
+          ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.1; ctx.stroke();
+        }
+        if (!drawnLabels.has('gate')) {
+          ctx.fillStyle = '#f8fafc';
+          ctx.fillText('Nav Gate', sx - 24, sy - 9);
+          drawnLabels.add('gate');
+        }
+      } else {
+        const rw = Math.max(4, dims[0] * view.scale), rh = Math.max(4, dims[1] * view.scale);
+        ctx.fillStyle = col;
+        ctx.fillRect(sx - rw/2, sy - rh/2, rw, rh);
+      }
+    } else if (cat === 'drum') {
+      const r = Math.max(5, 0.30 * view.scale);
+      ctx.beginPath(); ctx.arc(sx, sy, r, 0, Math.PI * 2);
+      ctx.fillStyle = col; ctx.fill();
+      ctx.strokeStyle = '#f8fafc'; ctx.lineWidth = 1.2; ctx.stroke();
+    } else if (cat === 'flare') {
+      const r = Math.max(4, 0.14 * view.scale);
+      if (obj.color === 'orange' && !drawnLabels.has('oflare')) {
+        ctx.beginPath(); ctx.arc(sx, sy, 1.0 * view.scale, 0, Math.PI * 2);
+        ctx.strokeStyle = 'rgba(249, 115, 22, 0.55)';
+        ctx.setLineDash([4, 4]); ctx.lineWidth = 1.1; ctx.stroke(); ctx.setLineDash([]);
+        ctx.fillStyle = '#fdba74'; ctx.fillText('Orange Obstacle', sx + 8, sy - 6);
+        drawnLabels.add('oflare');
+      }
+      ctx.beginPath(); ctx.arc(sx, sy, r, 0, Math.PI * 2);
+      ctx.fillStyle = col; ctx.fill();
+      ctx.strokeStyle = '#fff'; ctx.lineWidth = 0.9; ctx.stroke();
+    } else if (cat === 'pinger') {
+      ctx.beginPath(); ctx.arc(sx, sy, 4.5, 0, Math.PI * 2);
+      ctx.fillStyle = '#facc15'; ctx.fill();
+      ctx.strokeStyle = '#0f172a'; ctx.lineWidth = 0.8; ctx.stroke();
+    }
+  }
+
+  // Full ghost trail in Replay mode
+  if (active.fullTrail && active.fullTrail.length > 1) {
+    ctx.beginPath();
+    active.fullTrail.forEach((pt, i) => {
+      const [sx, sy] = w2s(pt[0], pt[1]);
+      if (i === 0) ctx.moveTo(sx, sy); else ctx.lineTo(sx, sy);
+    });
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.25)';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+  }
+
+  // Active trajectory trail
+  if (active.trail && active.trail.length > 1) {
+    ctx.beginPath();
+    active.trail.forEach((pt, i) => {
+      const [sx, sy] = w2s(pt[0], pt[1]);
+      if (i === 0) ctx.moveTo(sx, sy); else ctx.lineTo(sx, sy);
+    });
+    ctx.strokeStyle = '#38bdf8';
+    ctx.lineWidth = 2.2;
+    ctx.stroke();
+  }
+
+  // Perceived 3D objects
+  if (showObjects && active.objects?.length) {
+    for (const o of active.objects) {
+      if (o.x === undefined || o.y === undefined) continue;
+      const [sx, sy] = w2s(o.x, o.y);
+      ctx.strokeStyle = '#f472b6';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(sx, sy - 6); ctx.lineTo(sx + 6, sy);
+      ctx.lineTo(sx, sy + 6); ctx.lineTo(sx - 6, sy); ctx.closePath();
+      ctx.stroke();
+      ctx.fillStyle = '#fbcfe8';
+      ctx.fillText(`${o.class_name || o.class_id} ${Math.round((o.confidence || 0)*100)}%`, sx + 8, sy + 3);
+    }
+  }
+
+  // Target setpoint
+  if (active.pose?.target_map && active.pose?.map) {
+    const [ax, ay] = w2s(active.pose.map[0], active.pose.map[1]);
+    const [tx, ty] = w2s(active.pose.target_map[0], active.pose.target_map[1]);
+    ctx.strokeStyle = 'rgba(250, 204, 21, 0.6)';
+    ctx.setLineDash([4, 4]); ctx.lineWidth = 1.2;
+    ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(tx, ty); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.strokeStyle = '#facc15'; ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(tx - 6, ty); ctx.lineTo(tx + 6, ty);
+    ctx.moveTo(tx, ty - 6); ctx.lineTo(tx, ty + 6);
+    ctx.stroke();
+  }
+
+  // AUV silhouette + Stereo Front FOV Cone (57.2 deg)
+  // Native NED (X right, Y down): yaw=0 -> +X right, yaw=-90 -> -Y UP (toward Target Zone)
+  if (active.pose?.map) {
+    const [ax, ay] = w2s(active.pose.map[0], active.pose.map[1]);
+    const yawRad = (active.pose.map[3] || 0) * Math.PI / 180.0;
+    ctx.save();
+    ctx.translate(ax, ay);
+    ctx.rotate(yawRad);
+
+    const fovR = Math.min(180, 4.0 * view.scale);
+    const halfFov = (57.2 / 2) * Math.PI / 180;
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.arc(0, 0, fovR, -halfFov, halfFov);
+    ctx.closePath();
+    ctx.fillStyle = 'rgba(56, 189, 248, 0.12)';
+    ctx.fill();
+
+    const L = Math.max(10, 0.42 * view.scale);
+    const W = Math.max(7, 0.28 * view.scale);
+    ctx.beginPath();
+    ctx.moveTo(L, 0);
+    ctx.lineTo(-L * 0.7, -W * 0.6);
+    ctx.lineTo(-L * 0.45, 0);
+    ctx.lineTo(-L * 0.7, W * 0.6);
+    ctx.closePath();
+    ctx.fillStyle = '#38bdf8';
+    ctx.fill();
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 1.4;
+    ctx.stroke();
+    ctx.restore();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Per-Node Sidebar & Multi-Pane Log Workbench
+// ---------------------------------------------------------------------------
+function getCurrentNodes() {
+  if (appMode === 'replay' && replay.session) return replay.session.nodes || [];
+  return liveState.nodes || [];
+}
+
+function renderNodeList() {
+  const list = document.getElementById('node-list');
+  const q = (document.getElementById('node-filter').value || '').trim().toLowerCase();
+  const nodes = getCurrentNodes();
+  const activeNode = panes[focusedPane]?.node || '__all__';
+
+  const totalAll = nodes.reduce((a, n) => a + (n.total || 0), 0);
+  const warnAll = nodes.reduce((a, n) => a + (n.warns || 0), 0);
+  const errAll = nodes.reduce((a, n) => a + (n.errors || 0), 0);
+
+  let html = `
+    <button class="node-item ${activeNode === '__all__' ? 'selected' : ''}" onclick="selectNodeForFocusedPane('__all__')">
+      <span class="dot ok"></span>
+      <span class="node-name">ALL NODES</span>
+      ${errAll ? `<span class="badge err">${errAll}</span>` : ''}
+      ${warnAll ? `<span class="badge warn">${warnAll}</span>` : ''}
+      <span class="badge">${totalAll}</span>
+    </button>`;
+
+  for (const n of nodes) {
+    if (q && !n.name.toLowerCase().includes(q)) continue;
+    const dotCls = n.errors > 0 ? 'err' : (n.online ? 'ok' : '');
+    html += `
+      <button class="node-item ${activeNode === n.name ? 'selected' : ''}" onclick="selectNodeForFocusedPane('${esc(n.name)}')" title="${esc(n.last_msg || n.name)}">
+        <span class="dot ${dotCls}"></span>
+        <span class="node-name">${esc(n.name)}</span>
+        ${n.errors ? `<span class="badge err">${n.errors}</span>` : ''}
+        ${n.warns ? `<span class="badge warn">${n.warns}</span>` : ''}
+        <span class="badge">${n.total}</span>
+      </button>`;
+  }
+  list.innerHTML = html;
+  syncPaneNodeDropdowns(nodes);
+}
+
+function syncPaneNodeDropdowns(nodes) {
+  const names = ['__all__', ...nodes.map(n => n.name)];
+  for (let i = 0; i < gridCount; i++) {
+    const sel = document.getElementById(`pane-node-${i}`);
+    if (!sel) continue;
+    const current = panes[i].node;
+    if (!names.includes(current)) names.push(current);
+    const sig = names.join('|');
+    if (sel.dataset.sig !== sig) {
+      sel.dataset.sig = sig;
+      sel.innerHTML = names.map(nm =>
+        `<option value="${esc(nm)}">${nm === '__all__' ? 'ALL NODES' : esc(nm)}</option>`
+      ).join('');
+    }
+    sel.value = current;
+  }
+}
+
+function setGrid(count) {
+  gridCount = count;
+  if (focusedPane >= gridCount) focusedPane = 0;
+  [1, 2, 4].forEach(c => document.getElementById(`btn-grid-${c}`).classList.toggle('active', c === count));
+  const container = document.getElementById('log-panes');
+  container.className = `grid-${count}`;
+  container.innerHTML = '';
+  for (let i = 0; i < gridCount; i++) {
+    const p = panes[i];
+    const div = document.createElement('div');
+    div.className = `log-pane ${i === focusedPane ? 'focused' : ''}`;
+    div.id = `log-pane-${i}`;
+    div.onclick = () => focusPane(i);
+    div.innerHTML = `
+      <div class="pane-bar">
+        <select id="pane-node-${i}" onchange="changePaneNode(${i}, this.value)"></select>
+        <select id="pane-lvl-${i}" onchange="changePaneLevel(${i}, this.value)">
+          <option value="0" ${p.minLevel===0?'selected':''}>ALL</option>
+          <option value="20" ${p.minLevel===20?'selected':''}>INFO+</option>
+          <option value="30" ${p.minLevel===30?'selected':''}>WARN+</option>
+          <option value="40" ${p.minLevel===40?'selected':''}>ERR+</option>
+        </select>
+        <input class="pane-q" id="pane-q-${i}" value="${esc(p.q)}" placeholder="搜索关键字..." oninput="changePaneQuery(${i}, this.value)" />
+        <button id="pane-pin-${i}" class="${p.autoScroll?'active':''}" onclick="togglePaneScroll(${i});event.stopPropagation();" title="Auto-scroll">⬇</button>
+        <button onclick="exportPaneLog(${i});event.stopPropagation();" title="Download this node log">💾</button>
+      </div>
+      <div class="pane-lines" id="pane-lines-${i}"></div>`;
+    container.appendChild(div);
+  }
+  renderNodeList();
+  renderAllPanes(true);
+}
+
+function focusPane(idx) {
+  focusedPane = idx;
+  for (let i = 0; i < gridCount; i++) {
+    const el = document.getElementById(`log-pane-${i}`);
+    if (el) el.classList.toggle('focused', i === idx);
+  }
+  renderNodeList();
+}
+
+function selectNodeForFocusedPane(nodeName) {
+  changePaneNode(focusedPane, nodeName);
+  renderNodeList();
+}
+function changePaneNode(idx, nodeName) {
+  const p = panes[idx];
+  p.node = nodeName;
+  p.lastSeq = 0;
+  p.entries = [];
+  if (appMode === 'live') pollPaneLive(p, true);
+  else renderPaneLines(p, true);
+}
+function changePaneLevel(idx, val) {
+  const p = panes[idx];
+  p.minLevel = parseInt(val, 10) || 0;
+  p.lastSeq = 0;
+  p.entries = [];
+  if (appMode === 'live') pollPaneLive(p, true);
+  else renderPaneLines(p, true);
+}
+function changePaneQuery(idx, val) {
+  const p = panes[idx];
+  p.q = val;
+  p.lastSeq = 0;
+  p.entries = [];
+  if (appMode === 'live') pollPaneLive(p, true);
+  else renderPaneLines(p, true);
+}
+function togglePaneScroll(idx) {
+  const p = panes[idx];
+  p.autoScroll = !p.autoScroll;
+  const btn = document.getElementById(`pane-pin-${idx}`);
+  if (btn) btn.classList.toggle('active', p.autoScroll);
+}
+function exportPaneLog(idx) {
+  const p = panes[idx];
+  const node = encodeURIComponent(p.node || '__all__');
+  if (appMode === 'replay' && replay.session) {
+    window.open(`/api/runs/${encodeURIComponent(replay.session.id)}/export/logs?node=${node}&min_level=${p.minLevel}&q=${encodeURIComponent(p.q)}`, '_blank');
+  } else {
+    window.open(`/api/logs/export?node=${node}`, '_blank');
+  }
+}
+
+async function pollPaneLive(p, replace = false) {
+  if (appMode !== 'live') return;
+  try {
+    const qs = new URLSearchParams({
+      node: p.node,
+      since: String(replace ? 0 : p.lastSeq),
+      min_level: String(p.minLevel),
+      q: p.q,
+      limit: '500',
+    });
+    const res = await fetch(`/api/logs?${qs}`);
+    if (!res.ok) return;
+    const data = await res.json();
+    p.lastSeq = data.latest_seq || p.lastSeq;
+    if (replace) {
+      p.entries = data.entries || [];
+      renderPaneLines(p, true);
+    } else if (data.entries && data.entries.length) {
+      p.entries.push(...data.entries);
+      if (p.entries.length > 1200) p.entries = p.entries.slice(-1200);
+      renderPaneLines(p, false, data.entries);
+    }
+  } catch (_) {}
+}
+
+function pollAllPanes() {
+  if (appMode !== 'live') return;
+  for (let i = 0; i < gridCount; i++) pollPaneLive(panes[i], false);
+}
+
+function formatLogRow(e, showNode) {
+  const lvl = e.level || 20;
+  const nodeHtml = showNode ? `<span class="log-node-tag">[${esc(e.node)}]</span>` : '';
+  return `<div class="log-row row-${lvl}">` +
+    `<span class="log-ts">${esc(e.ts_str || '')}</span>` +
+    `<span class="log-lvl lvl-${lvl}">${esc(e.level_name || 'INFO')}</span>` +
+    nodeHtml +
+    `<span class="log-msg">${esc(e.msg)}</span></div>`;
+}
+
+function renderPaneLines(p, replace = true, newBatch = null) {
+  const el = document.getElementById(`pane-lines-${p.idx}`);
+  if (!el) return;
+  const showNode = p.node === '__all__';
+
+  if (appMode === 'replay') {
+    const allLogs = replay.session?.logs || [];
+    const sync = document.getElementById('chk-sync-logs').checked;
+    const q = p.q.trim().toLowerCase();
+    const filtered = [];
+    for (const e of allLogs) {
+      if (sync && e.t > replay.t + 0.05) break;
+      if (p.node !== '__all__' && e.node !== p.node) continue;
+      if (p.minLevel && e.level < p.minLevel) continue;
+      if (q && !e.msg.toLowerCase().includes(q) && !e.node.toLowerCase().includes(q)) continue;
+      filtered.push(e);
+    }
+    const sliced = filtered.slice(-600);
+    el.innerHTML = sliced.length
+      ? sliced.map(e => formatLogRow(e, showNode)).join('')
+      : '<div class="empty-hint">当前时间段无匹配日志</div>';
+    if (p.autoScroll) el.scrollTop = el.scrollHeight;
+    return;
+  }
+
+  if (replace) {
+    el.innerHTML = p.entries.length
+      ? p.entries.map(e => formatLogRow(e, showNode)).join('')
+      : '<div class="empty-hint">等待节点日志...</div>';
+  } else if (newBatch && newBatch.length) {
+    if (el.querySelector('.empty-hint')) el.innerHTML = '';
+    el.insertAdjacentHTML('beforeend', newBatch.map(e => formatLogRow(e, showNode)).join(''));
+    while (el.children.length > 1200) el.removeChild(el.firstChild);
+  }
+  if (p.autoScroll) el.scrollTop = el.scrollHeight;
+}
+
+function renderAllPanes(replace = true) {
+  for (let i = 0; i < gridCount; i++) {
+    if (appMode === 'live') pollPaneLive(panes[i], replace);
+    else renderPaneLines(panes[i], true);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Resizable Column Splitter
+// ---------------------------------------------------------------------------
+const splitter = document.getElementById('splitter');
+const leftCol = document.getElementById('left-col');
+let splitDrag = false;
+splitter.addEventListener('mousedown', () => { splitDrag = true; splitter.classList.add('dragging'); });
+window.addEventListener('mouseup', () => { splitDrag = false; splitter.classList.remove('dragging'); });
+window.addEventListener('mousemove', e => {
+  if (!splitDrag) return;
+  const pct = Math.max(24, Math.min(72, (e.clientX / window.innerWidth) * 100));
+  leftCol.style.width = `${pct}%`;
+  resizeCanvas();
+});
+
+// ---------------------------------------------------------------------------
+// Boot
+// ---------------------------------------------------------------------------
+setGrid(2);
+resizeCanvas();
+fetchLiveScene().then(() => {
+  pollLiveState();
+  pollAllPanes();
+});
+setInterval(pollLiveState, 300);
+setInterval(pollAllPanes, 450);
+requestAnimationFrame(replayAnimLoop);
+</script>
+</body>
+</html>

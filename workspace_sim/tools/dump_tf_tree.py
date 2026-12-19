@@ -217,7 +217,6 @@ def collect_live_edges(timeout_s: float) -> list[tuple[str, str]]:
     edges: list[tuple[str, str]] = []
     deadline = node.get_clock().now().nanoseconds + int(timeout_s * 1e9)
     try:
-        import time
 
         while node.get_clock().now().nanoseconds < deadline:
             rclpy.spin_once(node, timeout_sec=0.1)

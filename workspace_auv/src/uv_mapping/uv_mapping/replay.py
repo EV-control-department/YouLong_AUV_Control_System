@@ -40,7 +40,6 @@ from uv_mapping.cloud import decode_xyz
 from uv_mapping.extrinsics import load_extrinsics
 from uv_mapping.geometry import (
     interpolate_poses,
-    matrix_to_quat,
     nearest_delta,
     quat_to_matrix,
     rpy_to_matrix,

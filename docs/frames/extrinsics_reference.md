@@ -250,20 +250,16 @@ transforms:
 |---|---|---|---|
 | DVL | `(-0.375, 0, +0.1)` | 已测量（与仿真一致） | `docs/hil_architecture.md`；`xunyun_fixed.scn` 注释 |
 | IMU | `(0, 0, 0)` | 假定（与艇体原点重合） | 场景 `<origin xyz="0 0 0">` |
-| 前视相机 | `(+0.23, ∓0.05, +0.076)` | 代码权威（数值未经实机复测） | `workspace_auv/docs/perception.md`；`position.py`/`line_follower.py`/`arrow_surfacer.py` 三处一致 |
+| 前视相机 | `(+0.23, ∓0.05, +0.076)` | 代码权威（数值未经实机复测） | `workspace_auv/docs/perception.md`；`position.py` 的 `CAM_PARAMS` |
 | 下视相机 | `(-0.13, ∓0.05, +0.0645)` | 代码权威（数值未经实机复测） | 同上 |
 | 压力计 | `(-0.24, +0.175, -0.2)` | 假定 | 场景 `<origin>` |
 
 **N1 已决（2026-09-15）**：仿真场景原先把相机 z 写成 `0.276`/`0.2645`，比实机表多 0.2 m；
-现已把 **场景改成实机值**（`0.076`/`0.0645`）。判定依据是**一致性**而不是测量：
+场景现已对齐 `position.py` 的相机偏移。前视和下视相机的 z 分别为 0.076 m 和 0.0645 m。
+任务对准使用 `stereo_alignment.py`，下视相机高度由 `task_runner.py` 的 `align_camera_offset_z` 参数提供。
 
-- `position.py` 的 `CAM_PARAMS`、`line_follower.py` 的 `_DOWN_OFFSET_*`、
-  `arrow_surfacer.py` 的 `_DOWN_OFFSET_*` 三个模块与 `docs/perception.md` 都用 `0.076`/`0.0645`（4:1）；
-- 场景里的 `0.276` 只此一处，且与同文件 `pressure` 的 z 值体系不自洽。
-
-残留下限：这组数字本身仍来自早期估算（`devlog/2026-07-05_status.md` 记「实车外参是否正确**未验证**」），
-若日后在艇上量出别的值，改 `position.py` + 三个模块 + 场景，再跑
-`derive_extrinsics.py --out` 与 pytest 即可（`test_frames_geometry.py` 会钉住）。
+这组数字来自早期估算，尚未在艇上复测。若测量结果有变化，应同步更新场景、感知和任务对准参数，
+再运行 `derive_extrinsics.py --out` 与 `test_frames_geometry.py` 验证。
 
 ---
 

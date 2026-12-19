@@ -111,7 +111,7 @@
 | `laser_map` | 无 `/mapping/bathymetry`（仅 `live` 模式有）；`monitor` 模式下它挂掉对整栈零影响 | 其余全部（建图是旁路，不在控制回路里） |
 | `basic_motion` | `position`/`navigator`/`task_runner` 全部失能；`/zit6/cmd/setpoint` 无发布者 | `vision` 仍能发检测（`/perception/detection/*` 照常） |
 | `vision` | 无检测 ⇒ `position` 无输入 ⇒ 无 `/perception/objects` | 控制闭环、导航（无目标时） |
-| `position` | 无 `/perception/objects` ⇒ `navigator`/`task_runner` 的物体相关任务失能 | 控制闭环、巡线（`line_follower` 直接订阅检测） |
+| `position` | 无 `/perception/objects` ⇒ `navigator`、Agent 和技能节点失去物体位置输入 | 控制闭环、巡线（`line_follower` 直接订阅检测） |
 | `navigator` | 无 `/nav/path`；`task_runner` 的 `navigate` 任务失败 | 其余动作 |
 | `task_runner` | 无 `/task/status`；竞争任务不执行；`/task/execute` 无服务端 | 手动发动作 |
 | `agent`（可选栈） | 无 `/agent/heartbeat` ⇒ `agent_supervisor` 在 `heartbeat_timeout_s` 后 FAILSAFE（hold/estop/task stop，**船会停**）；mission 不推进 | 手动动作、感知、导航全部不受影响（agent 不在控制回路里） |

@@ -14,7 +14,6 @@ now the same entry point with the upper layers switched off::
 """
 
 from launch import LaunchDescription
-from launch_ros.parameter_descriptions import ParameterValue
 from launch.actions import LogInfo
 from launch.substitutions import LaunchConfiguration, OrSubstitution
 

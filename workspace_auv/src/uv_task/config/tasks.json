@@ -5,24 +5,9 @@
       "params": {}
     },
     {
-      "name": "get_sample",
-      "params": {
-        "pushrod_speed": -1.0,
-        "pushrod_duration_ms": 40000
-      }
-    },
-    {
       "name": "setz",
       "params": {
-        "z": 0.2
-      }
-    },
-    {
-      "name": "wtravelxy",
-      "params": {
-        "x": 0.8,
-        "y": 0.0,
-        "time_out": 20
+        "z": 1.2
       }
     },
     {
@@ -32,88 +17,111 @@
       }
     },
     {
-      "name": "follow_line",
+      "name": "avoid_orange_flare",
       "params": {
-        "timeout": 180.0,
-        "triangle_class_id": 7,
-        "square_class_id": 5,
-        "marker_class_ids": [
-          7
-        ],
-        "stop_when_marker": true,
-        "forward_step": 0.20,
-        "triangle_sink_depth": 0.4,
-        "align_ema_alpha": 0.15
+        "orange_flare_class_id": 6,
+        "min_confidence": 0.5,
+        "reset_y_x": 7.5,
+        "reset_y": 0.0,
+        "target_x": 8.0,
+        "forward_step": 0.5,
+        "lateral_step": 0.4,
+        "avoid_extra_left": 0.3,
+        "min_y": -6.0,
+        "step_period": 0.1,
+        "arrive_tolerance": 0.15,
+        "avoid_x_min_frac": 0.0,
+        "avoid_x_max_frac": 1.0,
+        "min_bbox_height_frac": 0.0,
+        "detect_confirm_frames": 1,
+        "clear_confirm_frames": 3,
+        "timeout": 180.0
       }
     },
     {
-      "name": "wtravelxy",
+      "name": "pass_gate",
       "params": {
-        "x": 3.8,
-        "y": -4.5,
-        "timeout": 20
+        "gate_class_id": -1,
+        "gate_red_class_id": 3,
+        "gate_green_class_id": 2,
+        "require_both_posts": true,
+        "min_confidence": 0.5,
+        "filter_window": 10,
+        "filter_min_hits": 5,
+        "initial_observe_s": 0.6,
+        "yaw_scan_enabled": true,
+        "yaw_scan_angle_deg": 45.0,
+        "yaw_scan_hold_s": 0.8,
+        "yaw_scan_timeout": 10.0,
+        "yaw_scan_min_hits": 2,
+        "search_sweep": 2.0,
+        "search_expand": 1.5,
+        "search_rounds": 3,
+        "search_step": 0.35,
+        "search_step_period": 0.10,
+        "search_arrive_tol": 0.2,
+        "search_min_y": -8.0,
+        "search_max_y": 8.0,
+        "search_timeout": 120.0,
+        "gate_half_width": 0.75,
+        "red_pole_on_left": true,
+        "allow_single_pole_align": true,
+        "yaw_scan_hold_s": 1.5,
+        "align_pre_settle_s": 0.8,
+        "align_observations": 60,
+        "align_min_observations": 8,
+        "align_interval": 0.05,
+        "align_ema_alpha": 0.2,
+        "align_max_missing_s": 2.5,
+        "align_settle_s": 0.0,
+        "align_timeout": 30.0,
+        "pass_distance": 4.5,
+        "pass_timeout": 60.0
       }
     },
     {
-      "name": "wait",
+      "name": "approach_blue_drum",
       "params": {
-        "duration": 0.0
+        "drum_class_id": 0,
+        "min_confidence": 0.5,
+        "target_x": 21.7,
+        "target_y": -10.0,
+        "search_depth": 1.45,
+        "lift_depth": 1.2,
+        "lift_before_dist": 2.0,
+        "align_trigger_dist": 4.5,
+        "cruise_yaw_ema": 0.2,
+        "max_yaw_step_deg": 8.0,
+        "max_drum_offset_from_preset": 4.0,
+        "stop_before_drum": 0.0,
+        "filter_window": 6,
+        "filter_min_hits": 3,
+        "advance_step": 0.6,
+        "step_period": 0.1,
+        "arrive_tolerance": 0.25,
+        "approach_timeout": 150.0,
+        "align_pre_settle_s": 0.8,
+        "align_observations": 60,
+        "align_interval": 0.05,
+        "align_ema_alpha": 0.25,
+        "align_max_missing_s": 2.5,
+        "align_timeout": 30.0,
+        "final_move_timeout": 60.0
       }
     },
     {
-      "name": "arrow_surface",
+      "name": "drop_beacon",
       "params": {
-        "target_sector": "",
-        "arrow_class_id": 0,
-        "yellow_class_id": 8,
-        "green_class_id": 2,
-        "red_class_id": 4,
-        "view_yaw": -90,
-        "sector_x": 0.0,
-        "sector_y": -4.5,
-        "sector_travel_z": 0.2,
-        "surface_depth": -1.0,
-        "recover_depth": 0.2,
-        "drop_offset_x": 0.35,
-        "drop_offset_y": 0.19,
-        "servo_reset_delay": 4.0,
-        "servo_reset_angle": 0.0,
-        "dive_offset": 0.15
-      }
-    },
-    {
-      "name": "wtravelxy",
-      "params": {
-        "x": 0.1,
-        "y": 0.0,
-        "time_out": 20
-      }
-    },
-    {
-      "name": "wtravelxy",
-      "params": {
-        "x": 0.1,
-        "y": 0.0,
-        "time_out": 20
-      }
-    },
-    {
-      "name": "wtravelxy",
-      "params": {
-        "x": 0.1,
-        "y": 0.0,
-        "time_out": 20
-      }
-    },
-    {
-      "name": "release_sampler",
-      "params": {
-        "align_yaw": 0.0,
-        "start_class_id": 4,
-        "approach_z": -0.6,
-        "approach_x": -1.0,
-        "approach_timeout": 2.0,
-        "release_pushrod_duration_ms": 40000
+        "align_class_id": 0,
+        "align_depth": 0.65,
+        "drop_depth": 0.90,
+        "drop_offset_x": -0.03,
+        "drop_offset_y": 0.0,
+        "drop_settle_s": 1.0,
+        "servo_id": 1,
+        "angle_rad": 1.5708,
+        "servo_reset_delay": 3.0,
+        "servo_reset_angle": 0.0
       }
     }
   ]

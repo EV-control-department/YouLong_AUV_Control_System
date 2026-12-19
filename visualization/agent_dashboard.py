@@ -36,7 +36,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Optional
+from typing import Optional
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
@@ -306,10 +306,6 @@ if ROS_AVAILABLE:
         def __init__(self, hub: Hub):
             super().__init__("agent_dashboard")
             self.hub = hub
-            from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
-            latched = QoSProfile(depth=1,
-                                 reliability=ReliabilityPolicy.RELIABLE,
-                                 durability=DurabilityPolicy.TRANSIENT_LOCAL)
             self.create_subscription(PoseInfo, "/basic_motion/pose_info",
                                      self._pose_cb, 10)
             self.create_subscription(String,"/hw/indicator_status",self._indicator_cb,10)

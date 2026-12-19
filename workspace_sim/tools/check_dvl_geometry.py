@@ -35,7 +35,6 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "workspace_sim" / "src" / "uv_sim"))
 
 from uv_sim.geometry import (  # noqa: E402
-    DEFAULT_BEAM_AZIMUTHS_DEG,
     DEFAULT_SCENE,
     XUNYUN_BEAM_ANGLE_DEG,
     beam_inversion_sensitivity,

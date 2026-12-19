@@ -1,0 +1,789 @@
+"""SAUVC 2027 导航穿门子任务 — 左右搜索门 + 前视三角测距对准 Y + BMOVEX 穿门。
+
+对应 SAUVC 2027 规则书 §9.1 Navigation 中的 Gate（宽 150 cm × 高 150 cm，红/绿条纹门柱）。
+架构与 WUURC 子任务（``line_follower.py`` / ``arrow_surfacer.py``）一致：仅在
+``pass_gate`` 任务执行期间存活，构造函数创建前视双目检测订阅，``destroy()`` 释放所有
+订阅，不对其他任务产生副作用。
+
+执行流程：
+1. **寻找门**：保持深度、x、yaw 不动，左右左右横向移动搜索，同时前视监视是否识别到门；
+   内置滑动窗口滤波器，需在连续 ``filter_window``（默认 10）帧内至少
+   ``filter_min_hits``（默认 5）次识别到门才确认找到门；
+2. **穿门函数**：
+   - 先执行 ``align_observations``（默认 60）次有效观测，每次使用前视双目三角测距计算
+     门的 3D 中心点，**全程保持深度与偏航不动、仅对准 y**，每次观测后下发一次非阻塞
+     ``wset``（``SET`` + ``axes='y'`` + ``update_only=True``），间隔
+     ``align_interval``（默认 0.05 s）；
+   - 对准完成后直接执行 ``bmovex``，向前移动 ``pass_distance``（默认 4.0 m）穿门。
+"""
+
+from collections import deque
+import threading
+import time
+from typing import TYPE_CHECKING
+
+from uv_msgs.action import BasicMotion
+from uv_msgs.msg import DetectionArray
+
+from uv_task.line_follower import _apply_body_delta
+from uv_task.stereo_alignment import triangulate_front
+
+if TYPE_CHECKING:
+    from uv_task.task_runner import TaskRunnerNode
+
+
+# ==========================================================================
+# 默认参数（均可在 tasks.json 的 params 中覆盖）
+# ==========================================================================
+
+# ── 门的类别配置 ───────────────────────────────────────────────────────────
+# 若新模型有单一 gate 类别，将 gate_class_id 设为非负整数即可；
+# 默认 -1 表示使用当前 SAUVC 模型（SAUVC_yolo11n_seg.pt / SAUVC_sim52.pt）的
+# 红/绿双门柱组合（gate_red_stick=3, gate_green_stick=2）。
+_GATE_CLASS_ID = -1
+_GATE_RED_CLASS_ID = 3
+_GATE_GREEN_CLASS_ID = 2
+_REQUIRE_BOTH_POSTS = True
+_MIN_CONFIDENCE = 0.50
+_PERCEPTION_MAX_AGE = 0.60
+
+# ── 前视双目几何参数（与 docs/frames/extrinsics_reference.md 一致）───────────
+_FRONT_IMAGE_WIDTH = 1280
+_FRONT_IMAGE_HEIGHT = 960
+_FRONT_HFOV_DEG = 57.19
+_FRONT_OFFSET_X = 0.23
+_FRONT_HALF_BASELINE = 0.05
+_FRONT_OFFSET_Z = 0.076
+_MIN_TRIANGULATE_DIST = 0.20
+_MAX_TRIANGULATE_DIST = 20.0
+_MAX_RAY_GAP = 0.80
+
+# ── 搜索阶段参数（左右左右横移 + 10 帧中 5 次命中滤波）──────────────────────
+_FILTER_WINDOW = 10          # 滑动窗口帧数
+_FILTER_MIN_HITS = 5         # 窗口内至少识别到门的帧数
+_INITIAL_OBSERVE_S = 0.60    # 开始横扫前原地观察时长 (s)
+_SEARCH_SWEEP = 2.0          # 首轮左右横移幅度 (m)
+_SEARCH_EXPAND = 1.5         # 每轮递增幅度 (m)
+_SEARCH_ROUNDS = 3           # 左右来回总轮数
+_SEARCH_STEP = 0.35          # 横移非阻塞前瞻步长 (m)
+_SEARCH_STEP_PERIOD = 0.05   # 搜索循环周期 (s)
+_SEARCH_ARRIVE_TOL = 0.20    # 判定到达单段横移端点的容差 (m)
+_SEARCH_MIN_Y = -8.0         # 搜索世界系 y 下限 (m)
+_SEARCH_MAX_Y = 8.0          # 搜索世界系 y 上限 (m)
+_SEARCH_TIMEOUT = 120.0      # 搜索阶段超时 (s)
+_YAW_SCAN_ENABLED = True     # 横移前是否先原地左右转头看，快速锁定门的方向
+_YAW_SCAN_ANGLE_DEG = 45.0   # 原地左右看偏航角幅度 (deg)
+_YAW_SCAN_HOLD_S = 1.5       # 每个转头角度停留观察时长 (s)
+_YAW_SCAN_TIMEOUT = 10.0     # 单次转头 SET 超时 (s)
+_YAW_SCAN_MIN_HITS = 2       # 转头观察期确认看到门柱的最少命中帧数
+
+# ── 对准与穿门参数 ─────────────────────────────────────────────────────────
+_GATE_HALF_WIDTH = 0.75      # 导航门两柱中心间距的一半 (m，1.5m 宽门 -> 0.75m)，用于单柱推断门中心
+_RED_POLE_ON_LEFT = True     # 从出发区看向门时红柱在左侧(-y)、绿柱在右侧(+y)
+_ALLOW_SINGLE_POLE_ALIGN = True  # 对准阶段仅见单根门柱时，用固定门宽推断门中心
+_ALIGN_PRE_SETTLE_S = 0.0    # 进入 60 次对准前先原地停稳等待时长 (s，tasks.json 默认 0.8s)
+_ALIGN_OBSERVATIONS = 60     # 三角测距观测与非阻塞 wset 次数
+_ALIGN_MIN_OBSERVATIONS = 15 # 若已攒够该次数有效观测后再丢目标，仍按已收敛 y 穿门而不放弃
+_ALIGN_INTERVAL = 0.05       # 每次观测间隔 (s)
+_ALIGN_EMA_ALPHA = 0.20      # 对准目标 y 的 EMA 平滑系数 (1.0=不平滑直接跟随)
+_ALIGN_MAX_MISSING_S = 2.5   # 对准期间允许连续丢失门的最长时长 (s)
+_ALIGN_SETTLE_S = 0.0        # 观测完成后、穿门前的可选稳定延时 (s)
+_ALIGN_TIMEOUT = 30.0        # 对准阶段超时 (s)
+_PASS_DISTANCE = 4.0         # 对准完成后 bmovex 穿门前移距离 (m)
+_PASS_TIMEOUT = 60.0         # 穿门 bmovex 超时 (s)
+
+
+class GatePasser:
+    """SAUVC 导航门搜索、前视三角测距对准 Y、并直行穿门子任务。"""
+
+    def __init__(
+        self,
+        node: 'TaskRunnerNode',
+        params: dict,
+        *,
+        clock=time.monotonic,
+        sleep=time.sleep,
+    ):
+        self._node = node
+        self._params = params or {}
+        self._logger = node.get_logger()
+        self._clock = clock
+        self._sleep = sleep
+        self._stopped = False
+
+        # ── 门识别参数 ─────────────────────────────────────────────────────
+        self._gate_cid = int(self._params.get('gate_class_id', _GATE_CLASS_ID))
+        self._gate_red_cid = int(
+            self._params.get('gate_red_class_id', _GATE_RED_CLASS_ID)
+        )
+        self._gate_green_cid = int(
+            self._params.get('gate_green_class_id', _GATE_GREEN_CLASS_ID)
+        )
+        self._require_both_posts = bool(
+            self._params.get('require_both_posts', _REQUIRE_BOTH_POSTS)
+        )
+        self._min_confidence = float(
+            self._params.get('min_confidence', _MIN_CONFIDENCE)
+        )
+        self._perception_max_age = float(
+            self._params.get('perception_max_age', _PERCEPTION_MAX_AGE)
+        )
+
+        # ── 前视双目几何 ───────────────────────────────────────────────────
+        self._front_size = (
+            int(self._params.get('front_image_width', _FRONT_IMAGE_WIDTH)),
+            int(self._params.get('front_image_height', _FRONT_IMAGE_HEIGHT)),
+        )
+        self._front_hfov = float(
+            self._params.get('front_hfov_deg', _FRONT_HFOV_DEG)
+        )
+        self._front_offset_x = float(
+            self._params.get('front_offset_x', _FRONT_OFFSET_X)
+        )
+        self._front_half_baseline = float(
+            self._params.get('front_half_baseline', _FRONT_HALF_BASELINE)
+        )
+        self._front_offset_z = float(
+            self._params.get('front_offset_z', _FRONT_OFFSET_Z)
+        )
+        self._min_tri_dist = float(
+            self._params.get('min_triangulate_distance', _MIN_TRIANGULATE_DIST)
+        )
+        self._max_tri_dist = float(
+            self._params.get('max_triangulate_distance', _MAX_TRIANGULATE_DIST)
+        )
+        self._max_ray_gap = float(
+            self._params.get('max_ray_gap', _MAX_RAY_GAP)
+        )
+
+        # ── 搜索与滑动窗口滤波参数 ─────────────────────────────────────────
+        self._filter_window = max(
+            1, int(self._params.get('filter_window', _FILTER_WINDOW))
+        )
+        self._filter_min_hits = max(
+            1,
+            min(
+                self._filter_window,
+                int(self._params.get('filter_min_hits', _FILTER_MIN_HITS)),
+            ),
+        )
+        self._initial_observe_s = max(
+            0.0, float(self._params.get('initial_observe_s', _INITIAL_OBSERVE_S))
+        )
+        self._search_sweep = max(
+            0.1, float(self._params.get('search_sweep', _SEARCH_SWEEP))
+        )
+        self._search_expand = max(
+            0.0, float(self._params.get('search_expand', _SEARCH_EXPAND))
+        )
+        self._search_rounds = max(
+            1, int(self._params.get('search_rounds', _SEARCH_ROUNDS))
+        )
+        self._search_step = max(
+            0.05, float(self._params.get('search_step', _SEARCH_STEP))
+        )
+        self._search_step_period = max(
+            0.01, float(self._params.get('search_step_period', _SEARCH_STEP_PERIOD))
+        )
+        self._search_arrive_tol = max(
+            0.02, float(self._params.get('search_arrive_tol', _SEARCH_ARRIVE_TOL))
+        )
+        self._search_min_y = float(
+            self._params.get('search_min_y', _SEARCH_MIN_Y)
+        )
+        self._search_max_y = float(
+            self._params.get('search_max_y', _SEARCH_MAX_Y)
+        )
+        self._search_timeout = float(
+            self._params.get('search_timeout', _SEARCH_TIMEOUT)
+        )
+        self._yaw_scan_enabled = bool(
+            self._params.get('yaw_scan_enabled', _YAW_SCAN_ENABLED)
+        )
+        self._yaw_scan_angle_deg = abs(float(
+            self._params.get('yaw_scan_angle_deg', _YAW_SCAN_ANGLE_DEG)
+        ))
+        self._yaw_scan_hold_s = max(
+            0.0, float(self._params.get('yaw_scan_hold_s', _YAW_SCAN_HOLD_S))
+        )
+        self._yaw_scan_timeout = max(
+            1.0, float(self._params.get('yaw_scan_timeout', _YAW_SCAN_TIMEOUT))
+        )
+        self._yaw_scan_min_hits = max(
+            1, int(self._params.get('yaw_scan_min_hits', _YAW_SCAN_MIN_HITS))
+        )
+
+        # ── 对准与穿门参数 ─────────────────────────────────────────────────
+        self._gate_half_width = max(
+            0.1, float(self._params.get('gate_half_width', _GATE_HALF_WIDTH))
+        )
+        self._red_pole_on_left = bool(
+            self._params.get('red_pole_on_left', _RED_POLE_ON_LEFT)
+        )
+        self._allow_single_pole_align = bool(
+            self._params.get('allow_single_pole_align', _ALLOW_SINGLE_POLE_ALIGN)
+        )
+        self._align_pre_settle_s = max(
+            0.0, float(self._params.get('align_pre_settle_s', _ALIGN_PRE_SETTLE_S))
+        )
+        self._align_observations = max(
+            1, int(self._params.get('align_observations', _ALIGN_OBSERVATIONS))
+        )
+        self._align_min_observations = max(
+            1,
+            min(
+                self._align_observations,
+                int(self._params.get('align_min_observations', _ALIGN_MIN_OBSERVATIONS)),
+            ),
+        )
+        self._align_interval = max(
+            0.0, float(self._params.get('align_interval', _ALIGN_INTERVAL))
+        )
+        raw_alpha = float(self._params.get('align_ema_alpha', _ALIGN_EMA_ALPHA))
+        self._align_ema_alpha = max(0.01, min(1.0, raw_alpha))
+        self._align_max_missing_s = max(
+            0.1, float(self._params.get('align_max_missing_s', _ALIGN_MAX_MISSING_S))
+        )
+        self._align_settle_s = max(
+            0.0, float(self._params.get('align_settle_s', _ALIGN_SETTLE_S))
+        )
+        self._align_timeout = float(
+            self._params.get('align_timeout', _ALIGN_TIMEOUT)
+        )
+        self._pass_distance = float(
+            self._params.get('pass_distance', _PASS_DISTANCE)
+        )
+        self._pass_timeout = float(
+            self._params.get('pass_timeout', _PASS_TIMEOUT)
+        )
+
+        # ── 感知缓存与帧级滑动窗口 ─────────────────────────────────────────
+        self._lock = threading.RLock()
+        self._front_detections = {}   # camera_name -> (monotonic, DetectionArray)
+        self._detect_windows = {
+            'front_left': deque(maxlen=self._filter_window),
+            'front_right': deque(maxlen=self._filter_window),
+        }
+        self._subs = []
+        for cam in ('front_left', 'front_right'):
+            self._subs.append(node.create_subscription(
+                DetectionArray,
+                f'/perception/detection/{cam}',
+                lambda msg, c=cam: self._det_cb(c, msg),
+                10,
+            ))
+
+        self._logger.info(
+            f'GatePasser created: filter={self._filter_min_hits}/{self._filter_window}, '
+            f'align={self._align_observations}x{self._align_interval:.3f}s '
+            f'(alpha={self._align_ema_alpha:.2f}), pass_distance={self._pass_distance:.2f}m'
+        )
+
+    # ── 感知回调与门检测判定 ───────────────────────────────────────────────
+
+    def _det_cb(self, camera_name: str, msg: DetectionArray) -> None:
+        detected = self._frame_has_gate(msg)
+        with self._lock:
+            self._front_detections[camera_name] = (self._clock(), msg)
+            if camera_name in self._detect_windows:
+                self._detect_windows[camera_name].append(1 if detected else 0)
+
+    def _is_cancelled(self) -> bool:
+        return bool(self._stopped or getattr(self._node, 'stopped', False))
+
+    def _best_in_frame(self, msg: DetectionArray, class_id: int):
+        return max(
+            (
+                d for d in msg.detections
+                if d.class_id == class_id and d.confidence >= self._min_confidence
+            ),
+            key=lambda d: d.confidence,
+            default=None,
+        )
+
+    def _frame_has_gate(self, msg: DetectionArray) -> bool:
+        """判断单帧前视检测中是否识别到了门。"""
+        if self._gate_cid >= 0:
+            return self._best_in_frame(msg, self._gate_cid) is not None
+        has_red = self._best_in_frame(msg, self._gate_red_cid) is not None
+        has_green = self._best_in_frame(msg, self._gate_green_cid) is not None
+        if self._require_both_posts:
+            return has_red and has_green
+        return has_red or has_green
+
+    def _reset_filter(self) -> None:
+        with self._lock:
+            for window in self._detect_windows.values():
+                window.clear()
+
+    def _is_gate_found(self) -> bool:
+        """滑动窗口滤波：任意前视通道最近 N 帧内命中 >= M 次即确认找到门。"""
+        with self._lock:
+            return any(
+                sum(window) >= self._filter_min_hits
+                for window in self._detect_windows.values()
+            )
+
+    def _current_xy(self) -> tuple[float, float]:
+        pose = getattr(self._node, '_robot_pose', None)
+        if pose is not None and len(pose) >= 2:
+            return float(pose[0]), float(pose[1])
+        return float(self._node._cmd_x), float(self._node._cmd_y)
+
+    # ── 前视双目三角测距计算门中心 ─────────────────────────────────────────
+
+    def _triangulate_pair(self, left_px, right_px, lpose, rpose):
+        return triangulate_front(
+            left_px,
+            right_px,
+            lpose,
+            rpose,
+            self._front_size,
+            hfov_deg=self._front_hfov,
+            offset_x=self._front_offset_x,
+            half_baseline=self._front_half_baseline,
+            offset_z=self._front_offset_z,
+            min_distance=self._min_tri_dist,
+            max_distance=self._max_tri_dist,
+            max_ray_gap=self._max_ray_gap,
+        )
+
+    def _triangulate_gate_center(self):
+        """使用前视双目当前有效帧与时间戳对齐位姿，三角测距计算门中心 (x, y, z)。"""
+        now = self._clock()
+        with self._lock:
+            le = self._front_detections.get('front_left')
+            re = self._front_detections.get('front_right')
+        if le is None or re is None:
+            return None
+        lt, lmsg = le
+        rt, rmsg = re
+        if now - lt > self._perception_max_age or now - rt > self._perception_max_age:
+            return None
+
+        lt_sec = lmsg.header.stamp.sec + lmsg.header.stamp.nanosec * 1e-9
+        rt_sec = rmsg.header.stamp.sec + rmsg.header.stamp.nanosec * 1e-9
+        lpose = self._node._lookup_pose(lt_sec)
+        rpose = self._node._lookup_pose(rt_sec)
+        if lpose is None or rpose is None:
+            return None
+
+        # 模式 A：单一门类别
+        if self._gate_cid >= 0:
+            ld = self._best_in_frame(lmsg, self._gate_cid)
+            rd = self._best_in_frame(rmsg, self._gate_cid)
+            if ld is None or rd is None:
+                return None
+            return self._triangulate_pair(
+                (ld.pixel_x, ld.pixel_y), (rd.pixel_x, rd.pixel_y), lpose, rpose
+            )
+
+        # 模式 B：红/绿双门柱组合（优先双柱中点，单柱丢失时按固定门宽推断门中心）
+        l_red = self._best_in_frame(lmsg, self._gate_red_cid)
+        r_red = self._best_in_frame(rmsg, self._gate_red_cid)
+        l_green = self._best_in_frame(lmsg, self._gate_green_cid)
+        r_green = self._best_in_frame(rmsg, self._gate_green_cid)
+
+        p_red = None
+        if l_red is not None and r_red is not None:
+            p_red = self._triangulate_pair(
+                (l_red.pixel_x, l_red.pixel_y),
+                (r_red.pixel_x, r_red.pixel_y),
+                lpose,
+                rpose,
+            )
+        p_green = None
+        if l_green is not None and r_green is not None:
+            p_green = self._triangulate_pair(
+                (l_green.pixel_x, l_green.pixel_y),
+                (r_green.pixel_x, r_green.pixel_y),
+                lpose,
+                rpose,
+            )
+
+        if p_red is not None and p_green is not None:
+            return (
+                0.5 * (p_red[0] + p_green[0]),
+                0.5 * (p_red[1] + p_green[1]),
+                0.5 * (p_red[2] + p_green[2]),
+            )
+
+        # 回退 1：双柱都在视野内但各自单独测距失败时，用像素中点三角测距
+        if l_red and r_red and l_green and r_green:
+            l_mid = (
+                0.5 * (l_red.pixel_x + l_green.pixel_x),
+                0.5 * (l_red.pixel_y + l_green.pixel_y),
+            )
+            r_mid = (
+                0.5 * (r_red.pixel_x + r_green.pixel_x),
+                0.5 * (r_red.pixel_y + r_green.pixel_y),
+            )
+            mid_3d = self._triangulate_pair(l_mid, r_mid, lpose, rpose)
+            if mid_3d is not None:
+                return mid_3d
+
+        # 回退 2：单柱几何推断门中心（红柱在左 -> +half_width，绿柱在右 -> -half_width）
+        if self._allow_single_pole_align:
+            red_sign = 1.0 if self._red_pole_on_left else -1.0
+            if p_red is not None:
+                return (p_red[0], p_red[1] + red_sign * self._gate_half_width, p_red[2])
+            if p_green is not None:
+                return (p_green[0], p_green[1] - red_sign * self._gate_half_width, p_green[2])
+
+        return None
+
+    # ── 阶段 1：正前快检 -> 原地左右看定方向 -> 定向/扩幅横移寻找门 ────────
+
+    def _any_gate_post_visible(self) -> bool:
+        """检查前视任一相机是否看到任意门柱（供左右转头定方向，不要求双柱同框）。"""
+        now = self._clock()
+        with self._lock:
+            cams = list(self._front_detections.values())
+        for ts, msg in cams:
+            if (now - ts) > self._perception_max_age:
+                continue
+            if self._gate_cid >= 0:
+                if self._best_in_frame(msg, self._gate_cid) is not None:
+                    return True
+            else:
+                if (
+                    self._best_in_frame(msg, self._gate_red_cid) is not None
+                    or self._best_in_frame(msg, self._gate_green_cid) is not None
+                ):
+                    return True
+        return False
+
+    def _yaw_scan_direction(
+        self,
+        fixed_x: float,
+        cur_y: float,
+        fixed_z: float,
+        fixed_yaw: float,
+        deadline: float,
+    ) -> int | None:
+        """原地左右转头扫描，返回门所在侧：-1(左/-y), +1(右/+y), None(未发现)。"""
+        if not self._yaw_scan_enabled or self._yaw_scan_angle_deg < 1.0:
+            return None
+
+        found_dir = None
+        turned = False
+        try:
+            for direction, side_name in ((-1, 'LEFT'), (1, 'RIGHT')):
+                if self._is_cancelled() or self._clock() >= deadline:
+                    break
+                scan_yaw = (fixed_yaw + direction * self._yaw_scan_angle_deg + 180.0) % 360.0 - 180.0
+                self._logger.info(
+                    f'GatePasser: yaw look {side_name} -> yaw={scan_yaw:.1f}° '
+                    f'(hold={self._yaw_scan_hold_s:.2f}s)'
+                )
+                ok, msg = self._node._send_action_goal(
+                    BasicMotion.Goal.SET,
+                    [fixed_x, cur_y, fixed_z, scan_yaw],
+                    'rz',
+                    timeout=min(self._yaw_scan_timeout, max(1.0, deadline - self._clock())),
+                    quiet=True,
+                )
+                turned = True
+                if not ok:
+                    self._logger.warn(f'GatePasser: yaw look {side_name} SET failed: {msg}')
+                    continue
+
+                hits = 0
+                hold_until = min(deadline, self._clock() + self._yaw_scan_hold_s)
+                while self._clock() < hold_until and not self._is_cancelled():
+                    if self._any_gate_post_visible():
+                        hits += 1
+                        if hits >= self._yaw_scan_min_hits:
+                            found_dir = direction
+                            self._logger.info(
+                                f'GatePasser: yaw scan spotted gate on {side_name} '
+                                f'(yaw={scan_yaw:.1f}°, hits={hits})'
+                            )
+                            break
+                    self._sleep(min(0.05, max(0.0, hold_until - self._clock())))
+                if found_dir is not None:
+                    break
+        finally:
+            if turned and not self._is_cancelled():
+                self._logger.info(f'GatePasser: restoring yaw -> {fixed_yaw:.1f}°')
+                self._node._send_action_goal(
+                    BasicMotion.Goal.SET,
+                    [fixed_x, cur_y, fixed_z, fixed_yaw],
+                    'rz',
+                    timeout=min(self._yaw_scan_timeout, max(2.0, deadline - self._clock())),
+                    quiet=True,
+                )
+                self._reset_filter()
+        return found_dir
+
+    def _search_for_gate(self, fixed_x: float, fixed_z: float, fixed_yaw: float) -> bool:
+        """正前快检 -> 原地左右看定方向 -> 定向横移（或左右扩幅兜底）寻找门。"""
+        deadline = self._clock() + self._search_timeout
+        self._reset_filter()
+        set_ind = getattr(self._node, 'set_indicator', None)
+        if callable(set_ind):
+            set_ind('searching')
+
+        # 1) 先原地短观察，若门已在正前方则不必转头或横扫
+        observe_until = min(deadline, self._clock() + self._initial_observe_s)
+        while self._clock() < observe_until and not self._is_cancelled():
+            if self._is_gate_found():
+                self._logger.info('GatePasser: gate confirmed before lateral sweep')
+                return True
+            self._sleep(min(self._search_step_period, max(0.0, observe_until - self._clock())))
+
+        if self._is_gate_found():
+            self._logger.info('GatePasser: gate confirmed before lateral sweep')
+            return True
+
+        _, start_y = self._current_xy()
+
+        # 2) 原地左右看（Yaw 扫描）：快速锁定门在左侧还是右侧，避免反方向空跑
+        hint_dir = self._yaw_scan_direction(
+            fixed_x, start_y, fixed_z, fixed_yaw, deadline
+        )
+        if self._is_gate_found():
+            self._logger.info('GatePasser: gate confirmed right after yaw restore')
+            return True
+
+        # 3) 规划横移路径：若左右看锁定了方向，优先单向直奔该侧，再回退另一侧
+        legs = []
+        if hint_dir == -1:
+            self._logger.info(
+                f'GatePasser: directed sweep LEFT from y={start_y:.2f}m -> {self._search_min_y:.2f}m'
+            )
+            legs.append(('directed_left', self._search_min_y))
+            legs.append(('fallback_right', self._search_max_y))
+        elif hint_dir == 1:
+            self._logger.info(
+                f'GatePasser: directed sweep RIGHT from y={start_y:.2f}m -> {self._search_max_y:.2f}m'
+            )
+            legs.append(('directed_right', self._search_max_y))
+            legs.append(('fallback_left', self._search_min_y))
+        else:
+            self._logger.info(
+                f'GatePasser: starting left-right search from y={start_y:.2f}m '
+                f'(rounds={self._search_rounds}, sweep={self._search_sweep:.2f}m, '
+                f'expand={self._search_expand:.2f}m)'
+            )
+            for rnd in range(self._search_rounds):
+                amp = self._search_sweep + rnd * self._search_expand
+                left_y = max(self._search_min_y, min(self._search_max_y, start_y - amp))
+                right_y = max(self._search_min_y, min(self._search_max_y, start_y + amp))
+                legs.append((f'round{rnd + 1}_left', left_y))
+                legs.append((f'round{rnd + 1}_right', right_y))
+
+        for label, target_y in legs:
+            if self._is_cancelled() or self._clock() >= deadline:
+                return False
+            self._logger.info(f'GatePasser: search leg {label} -> y={target_y:.2f}m')
+            while self._clock() < deadline and not self._is_cancelled():
+                tick = self._clock()
+                if self._is_gate_found():
+                    self._logger.info(f'GatePasser: gate found during {label}')
+                    return True
+
+                _, cur_y = self._current_xy()
+                diff = target_y - cur_y
+                if abs(diff) <= self._search_arrive_tol:
+                    break
+
+                step = min(abs(diff), self._search_step)
+                next_y = cur_y + (step if diff > 0 else -step)
+                ok, msg = self._node._send_action_goal(
+                    BasicMotion.Goal.SET,
+                    [fixed_x, next_y, fixed_z, fixed_yaw],
+                    'y',
+                    timeout=2.0,
+                    quiet=True,
+                    update_only=True,
+                )
+                if not ok:
+                    if 'waiting for valid odom' in str(msg).lower() and not self._is_cancelled():
+                        self._logger.warn(f'GatePasser: transient search SET: {msg}, retrying')
+                        self._sleep(self._search_step_period)
+                        continue
+                    self._logger.error(f'GatePasser: search SET failed: {msg}')
+                    return False
+                self._node._cmd_y = next_y
+
+                elapsed = self._clock() - tick
+                if elapsed < self._search_step_period:
+                    self._sleep(self._search_step_period - elapsed)
+
+        self._logger.warn('GatePasser: left-right search exhausted, gate not found')
+        return False
+
+    # ── 阶段 2：穿门函数（60 次观测对准 Y + bmovex 穿门）────────────────────
+
+    def _pass_through_gate(
+        self, fixed_x: float, fixed_z: float, fixed_yaw: float
+    ) -> bool:
+        """60 次前视三角测距 + 仅对准 Y 的非阻塞 wset，随后 bmovex 向前穿门。"""
+        deadline = self._clock() + self._align_timeout
+        obs_count = 0
+        filtered_y = None
+        missing_since = None
+
+        self._logger.info(
+            f'GatePasser: entering pass-through alignment '
+            f'(observations={self._align_observations}, '
+            f'interval={self._align_interval:.3f}s, '
+            f'fixed z={fixed_z:.2f}m, fixed yaw={fixed_yaw:.1f}°)'
+        )
+        set_ind = getattr(self._node, 'set_indicator', None)
+        if callable(set_ind):
+            set_ind('aligning')
+
+        # 横移搜索停船稳态：消除侧移惯性后再开始 60 次双目测距对准
+        if self._align_pre_settle_s > 0.0:
+            self._node._send_action_goal(
+                BasicMotion.Goal.STAY,
+                [0.0, 0.0, 0.0, 0.0],
+                '',
+                timeout=3.0,
+                quiet=True,
+            )
+            settle_end = self._clock() + self._align_pre_settle_s
+            while self._clock() < settle_end and not self._is_cancelled():
+                self._sleep(min(0.05, max(0.01, settle_end - self._clock())))
+            if self._is_cancelled():
+                return False
+
+        while obs_count < self._align_observations:
+            tick = self._clock()
+            if self._is_cancelled():
+                self._logger.warn('GatePasser: alignment cancelled')
+                return False
+            if tick >= deadline:
+                self._logger.warn(
+                    f'GatePasser: alignment timeout after {obs_count}/'
+                    f'{self._align_observations} observations'
+                )
+                return False
+
+            center = self._triangulate_gate_center()
+            if center is None:
+                if missing_since is None:
+                    missing_since = tick
+                elif tick - missing_since >= self._align_max_missing_s:
+                    if obs_count >= self._align_min_observations and filtered_y is not None:
+                        self._logger.warn(
+                            f'GatePasser: gate lost after {obs_count}/{self._align_observations} '
+                            f'converged obs (y={filtered_y:.3f}m) -> proceeding to pass'
+                        )
+                        break
+                    self._logger.warn(
+                        f'GatePasser: gate triangulation lost for '
+                        f'{tick - missing_since:.2f}s (obs={obs_count}/'
+                        f'{self._align_observations})'
+                    )
+                    return False
+                sleep_dt = max(0.0, self._align_interval - (self._clock() - tick))
+                if sleep_dt > 0.0:
+                    self._sleep(sleep_dt)
+                continue
+
+            missing_since = None
+            meas_y = float(center[1])
+            if filtered_y is None:
+                filtered_y = meas_y
+            else:
+                alpha = self._align_ema_alpha
+                filtered_y = alpha * meas_y + (1.0 - alpha) * filtered_y
+
+            # 非阻塞式 wset，仅对准 y，深度 z 与偏航 yaw 全程不动
+            ok, msg = self._node._send_action_goal(
+                BasicMotion.Goal.SET,
+                [fixed_x, filtered_y, fixed_z, fixed_yaw],
+                'y',
+                timeout=2.0,
+                quiet=True,
+                update_only=True,
+            )
+            if not ok:
+                if 'waiting for valid odom' in str(msg).lower() and not self._is_cancelled():
+                    self._logger.warn(f'GatePasser: transient align wset: {msg}, retrying')
+                    self._sleep(self._align_interval)
+                    continue
+                self._logger.error(f'GatePasser: alignment wset failed: {msg}')
+                return False
+            self._node._cmd_y = filtered_y
+            obs_count += 1
+
+            if obs_count == 1 or obs_count % 15 == 0 or obs_count == self._align_observations:
+                self._logger.info(
+                    f'GatePasser: align obs {obs_count}/{self._align_observations} '
+                    f'center=({center[0]:.2f}, {center[1]:.2f}, {center[2]:.2f}) '
+                    f'-> wset y={filtered_y:.3f}m'
+                )
+
+            elapsed = self._clock() - tick
+            if elapsed < self._align_interval:
+                self._sleep(self._align_interval - elapsed)
+
+        if self._align_settle_s > 0.0 and not self._is_cancelled():
+            self._sleep(self._align_settle_s)
+
+        if self._is_cancelled():
+            return False
+
+        # 对准完成，直接执行 bmovex 向前穿门
+        self._logger.info(
+            f'GatePasser: aligned at y={filtered_y:.3f}m, '
+            f'executing bmovex dx={self._pass_distance:.2f}m'
+        )
+        if callable(set_ind):
+            set_ind('working')
+        ok, msg = self._node._send_action_goal(
+            BasicMotion.Goal.BMOVE,
+            [self._pass_distance, 0.0, 0.0, 0.0],
+            'x',
+            timeout=self._pass_timeout,
+        )
+        if not ok:
+            self._logger.error(f'GatePasser: bmovex pass-through failed: {msg}')
+            return False
+
+        (
+            self._node._cmd_x,
+            self._node._cmd_y,
+            self._node._cmd_z,
+            self._node._cmd_yaw,
+        ) = _apply_body_delta(
+            self._node._cmd_x,
+            self._node._cmd_y,
+            self._node._cmd_z,
+            self._node._cmd_yaw,
+            self._pass_distance,
+            0.0,
+            0.0,
+            0.0,
+        )
+        self._logger.info(
+            f'GatePasser: gate passed! cmd_pose=('
+            f'{self._node._cmd_x:.2f}, {self._node._cmd_y:.2f}, '
+            f'{self._node._cmd_z:.2f}, yaw={self._node._cmd_yaw:.1f}°)'
+        )
+        return True
+
+    # ── 主执行入口 ─────────────────────────────────────────────────────────
+
+    def execute(self) -> bool:
+        """先寻找门，确认找到后进入穿门函数。"""
+        fixed_x = float(self._node._cmd_x)
+        fixed_z = float(self._node._cmd_z)
+        fixed_yaw = float(self._node._cmd_yaw)
+
+        if not self._search_for_gate(fixed_x, fixed_z, fixed_yaw):
+            return False
+        return self._pass_through_gate(fixed_x, fixed_z, fixed_yaw)
+
+    # ── 资源清理 ───────────────────────────────────────────────────────────
+
+    def destroy(self) -> None:
+        """销毁前视检测订阅，释放资源。"""
+        for sub in self._subs:
+            self._node.destroy_subscription(sub)
+        self._subs.clear()
+        self._logger.info('GatePasser destroyed')

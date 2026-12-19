@@ -976,38 +976,9 @@ def _code_topics(topic: str) -> list[str]:
     if topic.endswith(CAMERA_TOPIC_SUFFIX):
         candidates.append(topic[: -len(CAMERA_TOPIC_SUFFIX)])
     if "/" in topic:
-        prefix, _, leaf = topic.rpartition("/")
-        for template in TEMPLATE_CHANNELS:
-            if leaf.replace(template, "") != leaf or True:
-                candidates.append(f"{prefix}/{template}")
+        prefix = topic.rpartition("/")[0]
+        candidates.extend(f"{prefix}/{template}" for template in TEMPLATE_CHANNELS)
     return list(dict.fromkeys(candidates))
-
-
-def _type_symbol(msg_type: str) -> str:
-    """``uv_msgs/DetectionArray`` -> ``DetectionArray``."""
-    return msg_type.rsplit("/", 1)[-1].strip()
-
-
-def type_candidates(msg_type: str) -> list[str]:
-    """Spellings of a message type that count as evidence in a source file.
-
-    The contract writes ``uv_msgs/DetectionArray`` while the code writes
-    ``from uv_msgs.msg import DetectionArray`` and then uses the bare symbol, so
-    several spellings have to be accepted.
-    """
-    packed = msg_type.strip()
-    symbol = packed.rsplit("/", 1)[-1].strip()
-    package = packed.split("/", 1)[0].strip()
-    dotted = packed.replace("/", ".")
-    for kind in ("msg", "srv", "action"):
-        dotted = dotted.replace(f"/{kind}.", ".")
-    return list(dict.fromkeys([packed, dotted, f"{package}.msg.{symbol}",
-                               f"{package}.srv.{symbol}", symbol]))
-
-
-def _expected_type(declared: str) -> str:
-    """Normalise a contract type to ``package/msg/Symbol`` form for comparison."""
-    return declared.strip()
 
 
 def _same_message_type(declared: str, actual: str) -> bool:

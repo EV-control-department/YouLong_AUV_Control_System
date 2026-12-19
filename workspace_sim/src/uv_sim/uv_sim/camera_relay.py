@@ -36,9 +36,18 @@ from uv_sim import runner
 #: Stitch timer: fast enough that the camera frame rate is the limit, not this.
 RELAY_PERIOD_SECONDS = 0.01
 RATE_LOG_PERIOD_SECONDS = 1.0
+#: Maximum allowed timestamp skew between left and right eyes for a synced stitch.
+#: Real hardware stereo cameras capture both sensors simultaneously on one ISP chip;
+#: in Stonefish, left/right callbacks arrive separately, so we require both eyes to
+#: deliver a fresh frame from the same sim tick before stitching.
+MAX_PAIR_STAMP_DIFF_SECONDS = 0.025
 
 #: The two stereo pairs and their frame keys.
 PAIRS = ('front', 'down')
+
+
+def _stamp_seconds(msg: Image) -> float:
+    return float(msg.header.stamp.sec) + float(msg.header.stamp.nanosec) * 1e-9
 
 
 class CameraRelayNode(Node):
@@ -53,7 +62,7 @@ class CameraRelayNode(Node):
             'front_left': None, 'front_right': None,
             'down_left': None, 'down_right': None,
         }
-        self._dirty: set[str] = set()
+        self._fresh_eyes: set[str] = set()
         self._counts: dict[str, int] = {}
         self._last_rate_log = self._now_seconds()
 
@@ -100,16 +109,31 @@ class CameraRelayNode(Node):
         self._note_frame('down_right', 'down', msg)
 
     def _note_frame(self, key: str, pair: str, msg: Image) -> None:
+        del pair
         self._frames[key] = msg
-        self._dirty.add(pair)
+        self._fresh_eyes.add(key)
 
     # ── output ──────────────────────────────────────────────────────────────
 
     def _relay_tick(self) -> None:
-        """Stitch every pair that has a new frame (at most once per period)."""
+        """Stitch a pair only when BOTH eyes have delivered a fresh, synced frame."""
         for pair in PAIRS:
-            if pair in self._dirty:
-                self._dirty.discard(pair)
+            lkey = f'{pair}_left'
+            rkey = f'{pair}_right'
+            if lkey in self._fresh_eyes and rkey in self._fresh_eyes:
+                left = self._frames[lkey]
+                right = self._frames[rkey]
+                if left is None or right is None:
+                    continue
+                if abs(_stamp_seconds(left) - _stamp_seconds(right)) > MAX_PAIR_STAMP_DIFF_SECONDS:
+                    # Wait for the lagging eye to catch up to the newer eye's timestamp.
+                    if _stamp_seconds(left) < _stamp_seconds(right):
+                        self._fresh_eyes.discard(lkey)
+                    else:
+                        self._fresh_eyes.discard(rkey)
+                    continue
+                self._fresh_eyes.discard(lkey)
+                self._fresh_eyes.discard(rkey)
                 self._stitch_pair(pair)
 
     def _stitch_pair(self, pair: str) -> None:

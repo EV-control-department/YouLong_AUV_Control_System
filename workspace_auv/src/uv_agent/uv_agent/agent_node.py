@@ -68,7 +68,7 @@ from uv_agent.policy import PolicyConfig, decide, decision_to_record
 from uv_agent.phase_execution import PhaseExecution, CATALOG as PHASE_CATALOG, PHASES as LOCAL_PHASES, eligible as phase_eligible
 from uv_agent.prompts import PROMPT_VERSION
 from uv_agent.mission_guard import GUARDED_SKILLS, MissionGuard, motion_policy, map_pose
-from uv_agent.runtime_data import iso_now, resolve_writable_data_root
+from uv_agent.runtime_data import resolve_writable_data_root
 from uv_agent.skills import SafetyLimits, build_catalog
 
 

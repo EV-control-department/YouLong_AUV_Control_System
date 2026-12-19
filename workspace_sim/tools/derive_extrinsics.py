@@ -27,7 +27,6 @@ Exit codes: 0 pass, 1 mismatch, 2 environment/scene problem.
 from __future__ import annotations
 
 import argparse
-import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path

@@ -27,6 +27,9 @@
 #include "stonefish_ros2/ROS2ScenarioParser.h"
 #include "stonefish_ros2/ROS2Interface.h"
 
+#include <cmath>
+#include <cstdlib>
+
 #include "stonefish_ros2/msg/thruster_state.hpp"
 #include "stonefish_ros2/msg/debug_physics.hpp"
 #include "sensor_msgs/msg/joint_state.hpp"
@@ -79,11 +82,21 @@ namespace sf
 {
 
 ROS2SimulationManager::ROS2SimulationManager(Scalar stepsPerSecond, std::string scenarioFilePath, const std::shared_ptr<rclcpp::Node>& nh)
-	: SimulationManager(stepsPerSecond, Solver::SI, CollisionFilter::EXCLUSIVE), scenarioPath_(scenarioFilePath), nh_(nh)
+	: SimulationManager(stepsPerSecond, Solver::SI, CollisionFilter::EXCLUSIVE), scenarioPath_(scenarioFilePath), nh_(nh),
+	  clockOriginUs_(static_cast<uint64_t>(nh->get_clock()->now().nanoseconds() / 1000))
 {
     it_ = std::make_shared<image_transport::ImageTransport>(nh_);
     interface_ = std::make_shared<ROS2Interface>(nh_);
     tf_ = std::make_unique<tf2_ros::TransformBroadcaster>(nh_);
+    if (const char* env_rf = std::getenv("STONEFISH_REALTIME_FACTOR"))
+    {
+        double rf = std::atof(env_rf);
+        if (rf > 0.05 && rf <= 20.0)
+        {
+            setRealtimeFactor(static_cast<Scalar>(rf));
+            RCLCPP_INFO(nh_->get_logger(), "Stonefish realtime factor set from STONEFISH_REALTIME_FACTOR=%.2fx", rf);
+        }
+    }
 }
 
 ROS2SimulationManager::~ROS2SimulationManager()
@@ -92,13 +105,20 @@ ROS2SimulationManager::~ROS2SimulationManager()
 
 uint64_t ROS2SimulationManager::getSimulationClock() const
 {
-    rclcpp::Time now = nh_->get_clock()->now(); // Using nh_->get_clock()->now() is WRONG beacause use_sim_time will not work!
-    return now.nanoseconds()/1000;
+    rclcpp::Time now = nh_->get_clock()->now();
+    uint64_t now_us = static_cast<uint64_t>(now.nanoseconds() / 1000);
+    uint64_t rel_us = (now_us >= clockOriginUs_) ? (now_us - clockOriginUs_) : 0;
+    double rf = static_cast<double>(getRealtimeFactor());
+    if (rf <= 0.0) rf = 1.0;
+    return static_cast<uint64_t>(std::ceil(rf * static_cast<double>(rel_us)));
 }
 
 void ROS2SimulationManager::SimulationClockSleep(uint64_t us)
 {
-    rclcpp::Duration duration(0, (uint32_t)us*1000);
+    double rf = static_cast<double>(getRealtimeFactor());
+    if (rf <= 0.0) rf = 1.0;
+    uint64_t scaled_us = static_cast<uint64_t>(std::ceil(static_cast<double>(us) / rf));
+    rclcpp::Duration duration = rclcpp::Duration::from_nanoseconds(scaled_us * 1000ULL);
     nh_->get_clock()->sleep_for(duration);
 }
 
