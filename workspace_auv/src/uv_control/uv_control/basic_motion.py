@@ -317,9 +317,10 @@ class BasicMotionNode(Node):
         self.pub_heartbeat = self.create_publisher(
             UInt32, '/basic_motion/heartbeat', 10)
         self._heartbeat_seq = 0
-        self._heartbeat_group = MutuallyExclusiveCallbackGroup()
-        self.create_timer(HEARTBEAT_PERIOD, self._heartbeat_cb,
-                          callback_group=self._heartbeat_group)
+        self._heartbeat_stop = threading.Event()
+        self._heartbeat_thread = threading.Thread(
+            target=self._heartbeat_loop, daemon=True, name='basic_motion_hbt')
+        self._heartbeat_thread.start()
 
         # 第三道防线：把"停船"从"客户端 cancel"提升为服务端能力，任何上层
         # 崩溃都能被兜底（Trigger 服务，幂等）。锁存 estop 期间新 goal 被 REJECT。
@@ -429,8 +430,18 @@ class BasicMotionNode(Node):
         except Exception as exc:        # 退出/安全路径不能再抛
             self.get_logger().error(f'{reason}失败: {exc}')
 
+    def _heartbeat_loop(self):
+        """Dedicated 10 Hz heartbeat thread immune to rclpy executor contention."""
+        while not self._heartbeat_stop.is_set() and rclpy.ok() and not getattr(self, '_shutting_down', False):
+            try:
+                self._heartbeat_cb()
+            except Exception:
+                pass
+            self._heartbeat_stop.wait(HEARTBEAT_PERIOD)
+
     def emergency_stop(self):
         """节点退出收尾：推力归零（Ctrl+C / SIGTERM 时由 ``main()`` 调用）。"""
+        self._heartbeat_stop.set()
         self._zero_thrust('退出收尾')
 
     # ── MVP 安全接口：心跳 / hold / estop / clear_estop ─────────────────────

@@ -262,7 +262,7 @@ def test_gate_passer_sliding_window_filter_5_of_10():
     node = _FakeTaskRunner(x=13.0, y=0.0, z=1.2, yaw=0.0)
     clk = _FakeClock()
     passer = GatePasser(
-        node, {'filter_window': 10, 'filter_min_hits': 5},
+        node, {'filter_window': 10, 'filter_min_hits': 5, 'require_both_posts': True},
         clock=clk.now, sleep=clk.sleep,
     )
     try:

@@ -1000,6 +1000,25 @@ class TaskRunnerNode(Node):
             self._last_action_code = 0
             self._last_action_final_pose = []
         if not result.success:
+            if (
+                not update_only
+                and cmd_type != BasicMotion.Goal.START
+                and 'waiting for valid odom' in str(result.message).lower()
+                and not self.stopped
+                and getattr(self, '_arm_retry_depth', 0) < 3
+            ):
+                self._arm_retry_depth = getattr(self, '_arm_retry_depth', 0) + 1
+                self.get_logger().warn(
+                    f'{type_name} transient ARM/odom wait ({self._arm_retry_depth}/3), '
+                    f'retrying in 1.2s...')
+                try:
+                    time.sleep(1.2)
+                    if not self.stopped:
+                        return self._send_action_goal(
+                            cmd_type, target, axes=axes, timeout=timeout,
+                            quiet=quiet, duration=duration, update_only=update_only)
+                finally:
+                    self._arm_retry_depth = max(0, self._arm_retry_depth - 1)
             t_str = ', '.join(f'{v:.2f}' for v in target)
             self.get_logger().error(
                 f'{type_name} FAILED: {result.message} '

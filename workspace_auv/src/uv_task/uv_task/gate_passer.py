@@ -43,7 +43,7 @@ if TYPE_CHECKING:
 _GATE_CLASS_ID = -1
 _GATE_RED_CLASS_ID = 3
 _GATE_GREEN_CLASS_ID = 2
-_REQUIRE_BOTH_POSTS = True
+_REQUIRE_BOTH_POSTS = False
 _MIN_CONFIDENCE = 0.50
 _PERCEPTION_MAX_AGE = 0.60
 
@@ -62,15 +62,15 @@ _MAX_RAY_GAP = 0.80
 _FILTER_WINDOW = 10          # 滑动窗口帧数
 _FILTER_MIN_HITS = 5         # 窗口内至少识别到门的帧数
 _INITIAL_OBSERVE_S = 0.60    # 开始横扫前原地观察时长 (s)
-_SEARCH_SWEEP = 2.0          # 首轮左右横移幅度 (m)
-_SEARCH_EXPAND = 1.5         # 每轮递增幅度 (m)
+_SEARCH_SWEEP = 2.5          # 首轮左右横移幅度 (m)
+_SEARCH_EXPAND = 2.5         # 每轮递增幅度 (m)
 _SEARCH_ROUNDS = 3           # 左右来回总轮数
 _SEARCH_STEP = 0.35          # 横移非阻塞前瞻步长 (m)
 _SEARCH_STEP_PERIOD = 0.05   # 搜索循环周期 (s)
 _SEARCH_ARRIVE_TOL = 0.20    # 判定到达单段横移端点的容差 (m)
 _SEARCH_MIN_Y = -8.0         # 搜索世界系 y 下限 (m)
 _SEARCH_MAX_Y = 8.0          # 搜索世界系 y 上限 (m)
-_SEARCH_TIMEOUT = 120.0      # 搜索阶段超时 (s)
+_SEARCH_TIMEOUT = 150.0      # 搜索阶段超时 (s)
 _YAW_SCAN_ENABLED = True     # 横移前是否先原地左右转头看，快速锁定门的方向
 _YAW_SCAN_ANGLE_DEG = 45.0   # 原地左右看偏航角幅度 (deg)
 _YAW_SCAN_HOLD_S = 1.5       # 每个转头角度停留观察时长 (s)
@@ -624,6 +624,8 @@ class GatePasser:
         obs_count = 0
         filtered_y = None
         missing_since = None
+        backed_off = False
+        extra_pass_dist = 0.0
 
         self._logger.info(
             f'GatePasser: entering pass-through alignment '
@@ -673,6 +675,27 @@ class GatePasser:
                             f'converged obs (y={filtered_y:.3f}m) -> proceeding to pass'
                         )
                         break
+                    if not backed_off and obs_count >= 1:
+                        backed_off = True
+                        backoff_m = 0.7
+                        self._logger.warn(
+                            f'GatePasser: gate lost at obs={obs_count}/{self._align_observations}, '
+                            f'backing off {backoff_m:.1f}m to widen FOV and re-acquire'
+                        )
+                        ok_bk, _ = self._node._send_action_goal(
+                            BasicMotion.Goal.BMOVE,
+                            [-backoff_m, 0.0, 0.0, 0.0],
+                            'x',
+                            timeout=15.0,
+                            quiet=True,
+                        )
+                        if ok_bk:
+                            fixed_x -= backoff_m
+                            self._node._cmd_x = fixed_x
+                            extra_pass_dist += backoff_m
+                            missing_since = None
+                            deadline = max(deadline, self._clock() + 15.0)
+                            continue
                     self._logger.warn(
                         f'GatePasser: gate triangulation lost for '
                         f'{tick - missing_since:.2f}s (obs={obs_count}/'
@@ -728,16 +751,17 @@ class GatePasser:
         if self._is_cancelled():
             return False
 
-        # 对准完成，直接执行 bmovex 向前穿门
+        # 对准完成，直接执行 bmovex 向前穿门（如曾后退扩视野，自动补足退后距离）
+        pass_dx = self._pass_distance + extra_pass_dist
         self._logger.info(
             f'GatePasser: aligned at y={filtered_y:.3f}m, '
-            f'executing bmovex dx={self._pass_distance:.2f}m'
+            f'executing bmovex dx={pass_dx:.2f}m'
         )
         if callable(set_ind):
             set_ind('working')
         ok, msg = self._node._send_action_goal(
             BasicMotion.Goal.BMOVE,
-            [self._pass_distance, 0.0, 0.0, 0.0],
+            [pass_dx, 0.0, 0.0, 0.0],
             'x',
             timeout=self._pass_timeout,
         )
@@ -755,7 +779,7 @@ class GatePasser:
             self._node._cmd_y,
             self._node._cmd_z,
             self._node._cmd_yaw,
-            self._pass_distance,
+            pass_dx,
             0.0,
             0.0,
             0.0,
