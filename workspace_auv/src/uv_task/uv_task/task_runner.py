@@ -37,6 +37,8 @@ from uv_msgs.srv import ExecTask, RunTask
 
 from uv_task.arrow_surfacer import ArrowSurfacer
 from uv_task.drum_approacher import DrumApproacher
+from uv_task.flare_bumper import FlareBumper
+from uv_task.surfacing_zone import SurfacingZone
 from uv_task.gate_passer import GatePasser
 from uv_task.line_follower import LineFollower, _apply_body_delta
 from uv_task.orange_flare_avoider import OrangeFlareAvoider
@@ -142,7 +144,8 @@ AGENT_DENIED_TASKS = frozenset({
     'bforce', 'wforce', 'bvelocity', 'wvelocity',
     'follow_line', 'arrow_surface', 'drop_beacon', 'take_water_sample',
     'get_sample', 'release_sampler',
-    'avoid_orange_flare', 'pass_gate', 'approach_blue_drum',
+    'avoid_orange_flare', 'pass_gate', 'approach_blue_drum', 'bump_flare',
+    'surface_in_square',
 })
 
 
@@ -287,6 +290,8 @@ class TaskRunnerNode(Node):
             'avoid_orange_flare': self._task_avoid_orange_flare,
             'pass_gate': self._task_pass_gate,
             'approach_blue_drum': self._task_approach_blue_drum,
+            'bump_flare': self._task_bump_flare,
+            'surface_in_square': self._task_surface_in_square,
         }
 
         # Action client
@@ -1534,6 +1539,22 @@ class TaskRunnerNode(Node):
             return approacher.execute()
         finally:
             approacher.destroy()
+
+    def _task_bump_flare(self, p: dict) -> bool:
+        """执行 SAUVC 单色立标撞击任务 — 创建 FlareBumper 子对象并运行。"""
+        bumper = FlareBumper(self, p)
+        try:
+            return bumper.execute()
+        finally:
+            bumper.destroy()
+
+    def _task_surface_in_square(self, p: dict) -> bool:
+        """执行 SAUVC 上浮区航渡与垂直上浮任务 — 创建 SurfacingZone 子对象并运行。"""
+        surf = SurfacingZone(self, p)
+        try:
+            return surf.execute()
+        finally:
+            surf.destroy()
 
     # ── 投信标 / 采水 / 释放取水器 ─────────────────────────────────
 

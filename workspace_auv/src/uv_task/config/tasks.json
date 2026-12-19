@@ -72,7 +72,7 @@
         "align_min_observations": 8,
         "align_interval": 0.05,
         "align_ema_alpha": 0.2,
-        "align_max_missing_s": 2.5,
+        "align_max_missing_s": 4.0,
         "align_settle_s": 0.0,
         "align_timeout": 30.0,
         "pass_distance": 4.5,
@@ -122,6 +122,81 @@
         "angle_rad": 1.5708,
         "servo_reset_delay": 3.0,
         "servo_reset_angle": 0.0
+      }
+    },
+    {
+      "name": "bump_flare",
+      "params": {
+        "flare_color": "red",
+        "flare_class_id": 5,
+        "target_x": 16.7,
+        "target_y": 4.0,
+        "bump_depth": 1.45,
+        "align_trigger_dist": 4.5,
+        "scan_trigger_dist": 3.5,
+        "max_flare_offset_from_preset": 4.5,
+        "align_pre_settle_s": 0.8,
+        "align_observations": 60,
+        "align_min_observations": 10,
+        "align_interval": 0.05,
+        "bump_overshoot": 0.45,
+        "contact_detect_dist": 0.9,
+        "contact_stall_s": 1.2,
+        "retreat_distance": 1.2
+      }
+    },
+    {
+      "name": "bump_flare",
+      "params": {
+        "flare_color": "yellow",
+        "flare_class_id": 7,
+        "target_x": 15.7,
+        "target_y": -9.0,
+        "bump_depth": 1.45,
+        "align_trigger_dist": 4.5,
+        "scan_trigger_dist": 3.5,
+        "max_flare_offset_from_preset": 4.5,
+        "align_pre_settle_s": 0.8,
+        "align_observations": 60,
+        "align_min_observations": 10,
+        "align_interval": 0.05,
+        "bump_overshoot": 0.45,
+        "contact_detect_dist": 0.9,
+        "contact_stall_s": 1.2,
+        "retreat_distance": 1.2
+      }
+    },
+    {
+      "name": "bump_flare",
+      "params": {
+        "flare_color": "blue",
+        "flare_class_id": 1,
+        "target_x": 13.7,
+        "target_y": 12.0,
+        "bump_depth": 1.45,
+        "align_trigger_dist": 4.5,
+        "scan_trigger_dist": 3.5,
+        "max_flare_offset_from_preset": 4.5,
+        "align_pre_settle_s": 0.8,
+        "align_observations": 60,
+        "align_min_observations": 10,
+        "align_interval": 0.05,
+        "bump_overshoot": 0.45,
+        "contact_detect_dist": 0.9,
+        "contact_stall_s": 1.2,
+        "retreat_distance": 1.2
+      }
+    },
+    {
+      "name": "surface_in_square",
+      "params": {
+        "target_x": 6.2,
+        "target_y": -21.0,
+        "transit_depth": 1.2,
+        "surface_depth": 0.10,
+        "pre_surface_settle_s": 1.0,
+        "surface_hold_s": 3.0,
+        "transit_timeout": 150.0
       }
     }
   ]

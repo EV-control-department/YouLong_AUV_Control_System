@@ -762,3 +762,97 @@ def test_gate_passer_single_pole_center_inference():
         assert c_grn[1] == pytest.approx(-5.0, abs=0.02)
     finally:
         passer.destroy()
+
+
+def test_flare_bumper_aligns_bumps_and_retreats():
+    """FlareBumper spots red_stick (class 5), aligns 30x yaw, bumps past it, and retreats."""
+    from uv_task.flare_bumper import FlareBumper
+
+    node = _FakeTaskRunner(x=21.7, y=-10.0, z=0.90, yaw=0.0)
+    clk = _FakeClock()
+    # True red flare slightly offset from preset (16.7, 4.0) -> (17.1, 3.6, 1.55)
+    flare_pos = np.array([17.1, 3.6, 1.55])
+
+    bumper = FlareBumper(
+        node,
+        {
+            'flare_color': 'red',
+            'target_x': 16.7,
+            'target_y': 4.0,
+            'bump_depth': 1.45,
+            'align_trigger_dist': 4.5,
+            'align_pre_settle_s': 0.2,
+            'align_observations': 30,
+            'align_interval': 0.05,
+            'bump_overshoot': 0.45,
+            'retreat_distance': 1.2,
+        },
+        clock=clk.now,
+        sleep=clk.sleep,
+    )
+
+    orig_sleep = clk.sleep
+
+    def step_sleep(dt: float):
+        orig_sleep(dt)
+        pose = node._robot_pose
+        dist = math.hypot(flare_pos[0] - pose[0], flare_pos[1] - pose[1])
+        if 0.6 <= dist <= 7.0:
+            l_px = _project_front(flare_pos, pose, -0.05)
+            r_px = _project_front(flare_pos, pose, +0.05)
+            bumper._det_cb('front_left', _make_array([_make_det(5, *l_px)], clk.now()))
+            bumper._det_cb('front_right', _make_array([_make_det(5, *r_px)], clk.now()))
+        else:
+            bumper._det_cb('front_left', _make_array([], clk.now()))
+            bumper._det_cb('front_right', _make_array([], clk.now()))
+
+    bumper._sleep = step_sleep
+    try:
+        assert bumper.execute() is True
+    finally:
+        bumper.destroy()
+
+    align_goals = [
+        g for g in node.goals
+        if g['cmd_type'] == BasicMotion.Goal.SET and g['axes'] == 'rz' and g['update_only']
+    ]
+    assert len(align_goals) == 30
+    # Forward bump reaches past the flare, then BMOVE retreats -1.2m
+    bmove_goals = [g for g in node.goals if g['cmd_type'] == BasicMotion.Goal.BMOVE]
+    assert len(bmove_goals) == 1
+    assert bmove_goals[0]['target'][0] == pytest.approx(-1.2)
+    # Safe transit depth 1.15m first, then dives to bump_depth 1.45m before align/bump
+    z_goals = [g for g in node.goals if g['axes'] == 'z']
+    assert z_goals[0]['target'][2] == pytest.approx(1.15)
+    assert z_goals[-1]['target'][2] == pytest.approx(1.45)
+
+
+def test_surfacing_zone_travels_settles_and_surfaces():
+    from uv_task.surfacing_zone import SurfacingZone
+
+    node = _FakeTaskRunner(x=13.7, y=12.0, z=1.45, yaw=90.0)
+    clk = _FakeClock()
+    surf = SurfacingZone(
+        node,
+        {
+            'target_x': 6.2,
+            'target_y': -21.0,
+            'transit_depth': 1.20,
+            'surface_depth': 0.05,
+            'pre_surface_settle_s': 0.5,
+            'surface_hold_s': 1.0,
+        },
+        clock=clk.now,
+        sleep=clk.sleep,
+    )
+    try:
+        assert surf.execute() is True
+    finally:
+        surf.destroy()
+
+    wtravels = [g for g in node.goals if g['cmd_type'] == BasicMotion.Goal.WTRAVEL]
+    assert len(wtravels) == 1
+    assert wtravels[0]['target'][:3] == pytest.approx([6.2, -21.0, 1.20])
+    z_goals = [g for g in node.goals if g['cmd_type'] == BasicMotion.Goal.SET and g['axes'] == 'z']
+    assert z_goals[0]['target'][2] == pytest.approx(1.20)
+    assert z_goals[-1]['target'][2] == pytest.approx(0.05)

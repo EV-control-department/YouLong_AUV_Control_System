@@ -84,6 +84,13 @@ def build_randomized_scene(seed: int) -> dict:
         "drum_04_red": other_xs[2],
     }
 
+    # Perturb the 3 flares within ±1.0m of their nominal finals positions
+    flares = {
+        "flare_red": [round(36.0 + rng.uniform(-0.9, 0.9), 2), round(-5.0 + rng.uniform(-0.9, 0.9), 2)],
+        "flare_yellow": [round(23.0 + rng.uniform(-0.9, 0.9), 2), round(-4.0 + rng.uniform(-0.9, 0.9), 2)],
+        "flare_blue": [round(44.0 + rng.uniform(-0.9, 0.9), 2), round(-2.0 + rng.uniform(-0.9, 0.9), 2)],
+    }
+
     for elem in root.findall(".//static"):
         name = elem.get("name", "")
         wt = elem.find("world_transform")
@@ -96,6 +103,9 @@ def build_randomized_scene(seed: int) -> dict:
             wt.set("xyz", f"{orange_x} {orange_y} {xyz[2]}")
         elif name in drum_map:
             wt.set("xyz", f"{drum_map[name]} {xyz[1]} {xyz[2]}")
+        elif name in flares:
+            fx, fy = flares[name]
+            wt.set("xyz", f"{fx} {fy} {xyz[2]}")
 
     ET.ElementTree(root).write(TMP_SCN_PATH, encoding="utf-8", xml_declaration=True)
     return {
@@ -103,6 +113,8 @@ def build_randomized_scene(seed: int) -> dict:
         "gate": [gate_x, gate_y],
         "orange": [orange_x, orange_y],
         "blue_drum": [blue_x, -10.0],
+        "flares": flares,
+        "surfacing_square": [11.0, 5.5],
     }
 
 
@@ -115,6 +127,8 @@ def evaluate_run(run_dir: Path, truth: dict) -> dict:
     ox, oy = truth["orange"]
     gx, gy = truth["gate"]
     bx, by = truth["blue_drum"]
+    sqx, sqy = truth.get("surfacing_square", [11.0, 5.5])
+    flares = truth.get("flares", {})
 
     min_orange_dist = min((math.hypot(p[0] - ox, p[1] - oy) for p in trail), default=99.0)
 
@@ -133,8 +147,30 @@ def evaluate_run(run_dir: Path, truth: dict) -> dict:
                 gate_passed = True
                 break
 
-    end_pt = trail[-1] if trail else [0.0, 0.0, 0.0]
-    drum_end_err = round(math.hypot(end_pt[0] - bx, end_pt[1] - by), 3) if trail else 99.0
+    # Blue drum: minimum 2D distance during the mission (AUV visits drum, drops ball, then leaves!)
+    drum_min_err = round(min((math.hypot(p[0] - bx, p[1] - by) for p in trail), default=99.0), 3)
+    log_path = run_dir / "sim_launch.log"
+    log_txt = log_path.read_text(errors="ignore") if log_path.is_file() else ""
+    drop_fired = "Beacon servo command sent" in log_txt
+    disarms = log_txt.count("MCU unexpectedly DISARMED")
+
+    # 3-Flare bumps: min 2D distance to each flare pole (<= 0.55m = hit)
+    flare_dists = {}
+    flare_hits = {}
+    for fname, (fx, fy) in flares.items():
+        d = round(min((math.hypot(p[0] - fx, p[1] - fy) for p in trail), default=99.0), 3)
+        flare_dists[fname] = d
+        flare_hits[fname] = d <= 0.55
+
+    # Surfacing square: end pose inside 2x2m frame (|dx|<=1.0, |dy|<=1.0) & surfaced (z<=0.35m)
+    end_pt = trail[-1] if trail else [0.0, 0.0, 9.9]
+    sq_err = round(math.hypot(end_pt[0] - sqx, end_pt[1] - sqy), 3) if trail else 99.0
+    surfaced_ok = bool(
+        trail
+        and abs(end_pt[0] - sqx) <= 1.0
+        and abs(end_pt[1] - sqy) <= 1.0
+        and end_pt[2] <= 0.35
+    )
 
     return {
         "seed": truth["seed"],
@@ -146,8 +182,16 @@ def evaluate_run(run_dir: Path, truth: dict) -> dict:
         "orange_clear": min_orange_dist > 0.35,
         "gate_passed": gate_passed,
         "gate_cross_err_m": gate_cross_err,
-        "drum_end_err_m": drum_end_err,
-        "drum_arrived": drum_end_err <= 1.2,
+        "drum_end_err_m": drum_min_err,
+        "drum_arrived": drum_min_err <= 0.60 and drop_fired,
+        "drop_fired": drop_fired,
+        "flare_dists": flare_dists,
+        "flare_hits": flare_hits,
+        "flares_hit_count": sum(1 for v in flare_hits.values() if v),
+        "surfacing_err_m": sq_err,
+        "end_z_m": round(end_pt[2], 3) if trail else None,
+        "surfaced_ok": surfaced_ok,
+        "disarms": disarms,
         "errors": summ["error_count"],
         "tasks_seen": summ["tasks_seen"],
         "session": sess,
@@ -236,15 +280,22 @@ def run_one_seed(seed: int, out_dir: Path, port: int, domain: int, max_s: int, s
     png = session_io.render_trajectory_png_bytes(
         sess["scene"],
         trail,
-        title=f"Seed {seed} | Gate={'PASS' if res['gate_passed'] else 'FAIL'} (err={res['gate_cross_err_m']}m) | Drum err={res['drum_end_err_m']}m",
-        subtitle=f"Run {res['run_id']} | Dur={res['duration_s']}s | Orange min={res['orange_min_dist_m']}m",
+        title=(
+            f"Seed {seed} | Gate={'PASS' if res['gate_passed'] else 'FAIL'}({res['gate_cross_err_m']}m) "
+            f"| Drum={res['drum_end_err_m']}m | Flares={res['flares_hit_count']}/3 "
+            f"| Surf={'PASS' if res['surfaced_ok'] else 'FAIL'}"
+        ),
+        subtitle=f"Run {res['run_id']} | Dur={res['duration_s']}s | Orange={res['orange_min_dist_m']}m | Disarms={res['disarms']}",
         focus="mission",
     )
     (out_dir / f"seed_{seed:02d}.png").write_bytes(png)
+    fd = res.get("flare_dists", {})
     print(
-        f"[bench] Seed {seed} DONE: gate={'PASS' if res['gate_passed'] else 'FAIL'} "
-        f"(err={res['gate_cross_err_m']}m) | orange_min={res['orange_min_dist_m']}m | "
-        f"drum_err={res['drum_end_err_m']}m | dur={res['duration_s']}s",
+        f"[bench] Seed {seed} DONE: gate={'PASS' if res['gate_passed'] else 'FAIL'}({res['gate_cross_err_m']}m) "
+        f"| orange={res['orange_min_dist_m']}m | drum={res['drum_end_err_m']}m(drop={res['drop_fired']}) "
+        f"| flares R={fd.get('flare_red')} Y={fd.get('flare_yellow')} B={fd.get('flare_blue')} ({res['flares_hit_count']}/3) "
+        f"| surf={'PASS' if res['surfaced_ok'] else 'FAIL'}({res['surfacing_err_m']}m, z={res['end_z_m']}m) "
+        f"| dur={res['duration_s']}s",
         flush=True,
     )
     return res
@@ -255,7 +306,7 @@ def main() -> int:
     parser.add_argument("--seeds", type=int, default=5)
     parser.add_argument("--port", type=int, default=8095)
     parser.add_argument("--domain", type=int, default=55)
-    parser.add_argument("--max-s", type=int, default=300)
+    parser.add_argument("--max-s", type=int, default=850)
     parser.add_argument("--speed", type=float, default=1.0)
     args = parser.parse_args()
 
@@ -274,32 +325,43 @@ def main() -> int:
     gate_ok = sum(1 for r in results if r.get("gate_passed"))
     orange_ok = sum(1 for r in results if r.get("orange_clear"))
     drum_ok = sum(1 for r in results if r.get("drum_arrived"))
+    flares_3_ok = sum(1 for r in results if r.get("flares_hit_count", 0) == 3)
+    flares_total = sum(r.get("flares_hit_count", 0) for r in results)
+    surf_ok = sum(1 for r in results if r.get("surfaced_ok"))
 
     summary = {
         "total_seeds": len(results),
-        "gate_pass_rate": f"{gate_ok}/{len(results)}",
         "orange_clear_rate": f"{orange_ok}/{len(results)}",
-        "drum_arrive_rate": f"{drum_ok}/{len(results)}",
+        "gate_pass_rate": f"{gate_ok}/{len(results)}",
+        "drum_drop_rate": f"{drum_ok}/{len(results)}",
+        "flares_all3_rate": f"{flares_3_ok}/{len(results)}",
+        "flares_total_hits": f"{flares_total}/{len(results)*3}",
+        "surfacing_rate": f"{surf_ok}/{len(results)}",
         "results": results,
     }
     (out_dir / "report.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
 
     md = [
-        f"# SAUVC 2027 Randomized Benchmark ({stamp})",
+        f"# SAUVC 2027 Full-Mission Randomized Benchmark ({stamp})",
         "",
-        f"- **Gate Pass Rate**: **{gate_ok}/{len(results)}**",
         f"- **Orange Clearance**: **{orange_ok}/{len(results)}**",
-        f"- **Blue Drum Arrival (≤1.2m)**: **{drum_ok}/{len(results)}**",
+        f"- **Gate Pass Rate**: **{gate_ok}/{len(results)}**",
+        f"- **Blue Drum Drop (≤0.6m + Servo)**: **{drum_ok}/{len(results)}**",
+        f"- **3-Flare Bumps (R/Y/B ≤0.55m)**: **{flares_total}/{len(results)*3}** (All-3: **{flares_3_ok}/{len(results)}**)",
+        f"- **Surfacing Square (2×2m, z≤0.35m)**: **{surf_ok}/{len(results)}**",
         "",
-        "| Seed | Gate Pos | Gate Pass | Gate Err (m) | Orange Min (m) | Blue Drum Pos | Drum Err (m) | Dur (s) |",
+        "| Seed | Orange (m) | Gate | Drum (m) | Flares R/Y/B (m) | Surfacing (m, z) | Disarms | Dur (s) |",
         "|---|---|---|---|---|---|---|---|",
     ]
     for r in results:
-        t = r.get("truth", {})
+        fd = r.get("flare_dists", {})
+        fl_str = f"{fd.get('flare_red')}/{fd.get('flare_yellow')}/{fd.get('flare_blue')} ({r.get('flares_hit_count')}/3)"
+        sf_str = f"{'PASS' if r.get('surfaced_ok') else 'FAIL'} ({r.get('surfacing_err_m')}m, z={r.get('end_z_m')})"
         md.append(
-            f"| {r['seed']} | {t.get('gate')} | {'PASS' if r.get('gate_passed') else 'FAIL'} | "
-            f"{r.get('gate_cross_err_m')} | {r.get('orange_min_dist_m')} | "
-            f"{t.get('blue_drum')} | {r.get('drum_end_err_m')} | {r.get('duration_s')} |"
+            f"| {r['seed']} | {r.get('orange_min_dist_m')} | "
+            f"{'PASS' if r.get('gate_passed') else 'FAIL'} ({r.get('gate_cross_err_m')}) | "
+            f"{r.get('drum_end_err_m')} ({'✅' if r.get('drop_fired') else '❌'}) | "
+            f"{fl_str} | {sf_str} | {r.get('disarms')} | {r.get('duration_s')} |"
         )
     (out_dir / "report.md").write_text("\n".join(md) + "\n", encoding="utf-8")
     print("\n" + "\n".join(md), flush=True)
