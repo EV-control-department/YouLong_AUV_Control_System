@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import time
 
 from uv_sim.zit_odom import Navigation
@@ -138,8 +139,16 @@ class McuSimNode(Node):
         self.create_service(GetParams, '/zit6/get_params', self._get_params_cb)
         self.create_service(UpdateParams, '/zit6/update_params', self._update_params_cb)
 
+        self._realtime_factor = self._read_realtime_factor()
         self.create_timer(HEARTBEAT_PERIOD_SECONDS, self._publish_zithbt)
-        self.create_timer(CONTROL_PERIOD_SECONDS, self._tick_60hz)
+        self.create_timer(CONTROL_PERIOD_SECONDS / self._realtime_factor, self._tick_60hz)
+
+        if abs(self._realtime_factor - 1.0) > 1e-3:
+            self.get_logger().info(
+                f"STONEFISH_REALTIME_FACTOR={self._realtime_factor:.2f}x: "
+                f"scaling PID loop to {1.0 / (CONTROL_PERIOD_SECONDS / self._realtime_factor):.1f} Hz "
+                f"wall-clock (effective {1.0 / CONTROL_PERIOD_SECONDS:.1f} Hz sim-time) and scaling dt"
+            )
 
         self.get_logger().info(
             "PID gains loaded from "
@@ -152,6 +161,17 @@ class McuSimNode(Node):
                 f"{self._heartbeat_timeout:g}s → force disarm "
                 f"(real firmware uses {FIRMWARE_HEARTBEAT_TIMEOUT_SECONDS:g}s; "
                 "normal ARM requires a confirmed origin)")
+
+    @staticmethod
+    def _read_realtime_factor() -> float:
+        raw = os.environ.get('STONEFISH_REALTIME_FACTOR', '1.0').strip()
+        try:
+            rf = float(raw)
+        except ValueError:
+            return 1.0
+        if 0.05 < rf <= 20.0:
+            return rf
+        return 1.0
 
     def _now_seconds(self) -> float:
         return self.get_clock().now().nanoseconds * 1e-9
@@ -329,7 +349,7 @@ class McuSimNode(Node):
         if not self._controller.armed or not self._controller.current_pose_ready:
             return
 
-        dt = self._controller.compute_dt(self._now_seconds())
+        dt = min(self._controller.compute_dt(self._now_seconds()) * self._realtime_factor, 0.2)
         force = self._controller.step(dt)
         if force is not None:
             self._publish_thrust_from_4dof(*force)
