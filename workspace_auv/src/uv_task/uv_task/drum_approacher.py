@@ -80,6 +80,14 @@ _ALIGN_MAX_MISSING_S = 2.5      # 对准期间允许连续丢失蓝桶的最长�
 _ALIGN_TIMEOUT = 30.0           # 对准阶段超时 (s)
 _FINAL_MOVE_TIMEOUT = 60.0      # 对准抬升后最后直行到桶上方超时 (s)
 
+# ── 浑水/漏检近距左右张望兜底参数 ────────────────────────────────────────────
+_YAW_SCAN_ENABLED = True        # 距预设蓝桶 <= scan_trigger_dist 仍未看到时是否左右张望
+_SCAN_TRIGGER_DIST = 3.0        # 触发原地左右张望的距离阈值 (m，建议 >= lift_before_dist)
+_YAW_SCAN_ANGLE_DEG = 40.0      # 左右张望偏航角幅度 (deg)
+_YAW_SCAN_HOLD_S = 1.2          # 每个张望角度停留观察时长 (s)
+_YAW_SCAN_MIN_HITS = 2          # 张望期确认看到蓝桶的最少命中次数
+_YAW_SCAN_TIMEOUT = 10.0        # 单次张望转向超时 (s)
+
 
 def _wrap_deg(angle: float) -> float:
     return (angle + 180.0) % 360.0 - 180.0
@@ -176,6 +184,17 @@ class DrumApproacher:
         self._approach_timeout = float(self._params.get('approach_timeout', _APPROACH_TIMEOUT))
         self._depth_timeout = float(self._params.get('depth_timeout', _DEPTH_TIMEOUT))
         self._yaw_turn_timeout = float(self._params.get('yaw_turn_timeout', _YAW_TURN_TIMEOUT))
+        self._yaw_scan_enabled = bool(self._params.get('yaw_scan_enabled', _YAW_SCAN_ENABLED))
+        self._scan_trigger_dist = max(
+            self._lift_before_dist,
+            float(self._params.get('scan_trigger_dist', _SCAN_TRIGGER_DIST)),
+        )
+        self._yaw_scan_angle_deg = abs(float(
+            self._params.get('yaw_scan_angle_deg', _YAW_SCAN_ANGLE_DEG)
+        ))
+        self._yaw_scan_hold_s = max(0.0, float(self._params.get('yaw_scan_hold_s', _YAW_SCAN_HOLD_S)))
+        self._yaw_scan_min_hits = max(1, int(self._params.get('yaw_scan_min_hits', _YAW_SCAN_MIN_HITS)))
+        self._yaw_scan_timeout = max(1.0, float(self._params.get('yaw_scan_timeout', _YAW_SCAN_TIMEOUT)))
 
         # ── 60 次 Yaw 对准参数 ─────────────────────────────────────────────
         self._align_pre_settle_s = max(
@@ -469,6 +488,52 @@ class DrumApproacher:
             est_xy = (tri_xs[mid], tri_ys[mid])
         return True, filtered_yaw, est_xy
 
+    def _yaw_scan_for_drum(self, cur_x: float, cur_y: float, depth: float, base_yaw: float) -> float | None:
+        """距预设蓝桶近距离仍未发现时，原地左右张望寻找；返回发现方向 yaw 或 None。"""
+        if not self._yaw_scan_enabled or self._yaw_scan_angle_deg < 1.0:
+            return None
+        for offset, side_name in ((-self._yaw_scan_angle_deg, 'LEFT'), (self._yaw_scan_angle_deg, 'RIGHT')):
+            if self._is_cancelled():
+                return None
+            scan_yaw = _wrap_deg(base_yaw + offset)
+            self._logger.info(
+                f'DrumApproacher: drum unseen at scan_trigger_dist, looking {side_name} -> '
+                f'yaw={scan_yaw:.1f}° (hold={self._yaw_scan_hold_s:.2f}s)'
+            )
+            ok, _ = self._node._send_action_goal(
+                BasicMotion.Goal.SET,
+                [cur_x, cur_y, depth, scan_yaw],
+                'rz',
+                timeout=self._yaw_scan_timeout,
+                quiet=True,
+            )
+            if not ok:
+                continue
+            self._node._cmd_yaw = scan_yaw
+            hits = 0
+            hold_end = self._clock() + self._yaw_scan_hold_s
+            while self._clock() < hold_end and not self._is_cancelled():
+                if self._measure_drum_bearing_and_pos() is not None:
+                    hits += 1
+                    if hits >= self._yaw_scan_min_hits:
+                        self._logger.info(
+                            f'DrumApproacher: yaw scan spotted blue drum on {side_name} '
+                            f'(yaw={scan_yaw:.1f}°, hits={hits})'
+                        )
+                        return scan_yaw
+                self._sleep(min(0.10, max(0.0, hold_end - self._clock())))
+
+        # 未发现则恢复原朝向
+        self._node._send_action_goal(
+            BasicMotion.Goal.SET,
+            [cur_x, cur_y, depth, base_yaw],
+            'rz',
+            timeout=self._yaw_scan_timeout,
+            quiet=True,
+        )
+        self._node._cmd_yaw = base_yaw
+        return None
+
     def execute(self) -> bool:
         """执行完整蓝桶接近流程。"""
         # 1. 下潜至搜桶深度
@@ -510,6 +575,7 @@ class DrumApproacher:
         deadline = self._clock() + self._approach_timeout
         spotted = False
         ever_spotted = False
+        scanned = False
         consecutive_set_failures = 0
 
         while self._clock() < deadline and not self._is_cancelled():
@@ -546,6 +612,21 @@ class DrumApproacher:
                     delta = _angle_diff_deg(meas_now[0], heading)
                     delta = max(-self._max_yaw_step_deg, min(self._max_yaw_step_deg, delta))
                     heading = _wrap_deg(heading + self._cruise_yaw_ema * delta)
+
+            # 浑水/漏检降级：距预设点 <= scan_trigger_dist 仍未看到蓝桶 -> 原地左右张望一次
+            if (
+                not ever_spotted
+                and not scanned
+                and self._yaw_scan_enabled
+                and rem_dist <= self._scan_trigger_dist
+            ):
+                scanned = True
+                found_yaw = self._yaw_scan_for_drum(cur_x, cur_y, self._search_depth, heading)
+                if found_yaw is not None:
+                    ever_spotted = True
+                    spotted = True
+                    heading = found_yaw
+                    break
 
             # 未进入精密对准但已距预设点 <= lift_before_dist -> 立刻退出低空搜桶并抬升！
             if rem_dist <= self._lift_before_dist:

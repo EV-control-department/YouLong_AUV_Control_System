@@ -51,9 +51,13 @@ _RESET_Y_X = 8.0             # 前进到此 x 坐标时把 y 调整到 reset_y (
 _RESET_Y = 0.0               # 到达 reset_y_x 后调整的目标 y 值 (m)
 _TARGET_X = 13.0             # 本任务最终前进到的 x 坐标 (m)
 _FORWARD_STEP = 0.50         # 边走边看时的前向前瞻步进量 (m)
-_LATERAL_STEP = 0.40         # 遇到橙色障碍杆时向左横移步进量 (m)
-_AVOID_EXTRA_LEFT = 0.30     # 障碍杆移出视野后额外向左让开的安全余量 (m)
+_LATERAL_STEP = 0.40         # 遇到橙色障碍杆时横移步进量 (m)
+_AVOID_EXTRA_MARGIN = 0.50   # 障碍杆移出视野后额外继续横移的安全余量 (m，兼容旧参数 avoid_extra_left)
+_AVOID_DIR_MODE = 'auto'     # 避障方向模式：'auto'=左见右移/右见左移，'left'=恒左，'right'=恒右
+_AVOID_CENTER_DEADBAND = 0.08  # 'auto' 模式下判定“居中”的水平归一化死区半宽（0.5±deadband）
+_AVOID_DEFAULT_DIR = 'left'  # 障碍杆居中时采用的默认避障方向：'left' 或 'right'
 _MIN_Y = -6.0                # 向左横移的世界系 y 下限安全护栏 (m)
+_MAX_Y = 6.0                 # 向右横移的世界系 y 上限安全护栏 (m)
 _STEP_PERIOD = 0.10          # 控制循环周期 (s)
 _ARRIVE_TOLERANCE = 0.15     # 判定到达里程碑 x / 余量 y 的容差 (m)
 _MOVE_TIMEOUT = 60.0         # 单段 WMOVE 超时 (s)
@@ -120,10 +124,24 @@ class OrangeFlareAvoider:
         self._lateral_step = max(
             0.05, float(self._params.get('lateral_step', _LATERAL_STEP))
         )
-        self._avoid_extra_left = max(
-            0.0, float(self._params.get('avoid_extra_left', _AVOID_EXTRA_LEFT))
+        self._avoid_extra_margin = max(
+            0.0,
+            float(
+                self._params.get(
+                    'avoid_extra_margin',
+                    self._params.get('avoid_extra_left', _AVOID_EXTRA_MARGIN),
+                )
+            ),
         )
+        raw_mode = str(self._params.get('avoid_dir_mode', _AVOID_DIR_MODE)).strip().lower()
+        self._avoid_dir_mode = raw_mode if raw_mode in ('auto', 'left', 'right') else 'auto'
+        self._avoid_center_deadband = max(
+            0.0, min(0.45, float(self._params.get('avoid_center_deadband', _AVOID_CENTER_DEADBAND)))
+        )
+        raw_def = str(self._params.get('avoid_default_dir', _AVOID_DEFAULT_DIR)).strip().lower()
+        self._avoid_default_sign = 1.0 if raw_def == 'right' else -1.0
         self._min_y = float(self._params.get('min_y', _MIN_Y))
+        self._max_y = float(self._params.get('max_y', _MAX_Y))
         self._step_period = max(
             0.01, float(self._params.get('step_period', _STEP_PERIOD))
         )
@@ -198,6 +216,20 @@ class OrangeFlareAvoider:
             return None
         return max(candidates, key=lambda item: item[0].confidence)
 
+    def _choose_avoid_sign(self, det) -> float:
+        """返回机体系横移方向符号：-1.0=向左(-y)，+1.0=向右(+y)。"""
+        if self._avoid_dir_mode == 'left':
+            return -1.0
+        if self._avoid_dir_mode == 'right':
+            return 1.0
+        if self._front_width > 0.0:
+            x_frac = float(det.pixel_x) / self._front_width
+            if x_frac < 0.5 - self._avoid_center_deadband:
+                return 1.0   # 障碍偏左 -> 向右避障
+            if x_frac > 0.5 + self._avoid_center_deadband:
+                return -1.0  # 障碍偏右 -> 向左避障
+        return self._avoid_default_sign
+
     # ── 主执行流程 ─────────────────────────────────────────────────────────
 
     def execute(self) -> bool:
@@ -268,13 +300,16 @@ class OrangeFlareAvoider:
         hold_x = cur_x
         hold_y = cur_y
         avoiding = False
+        avoid_sign = self._avoid_default_sign
         detect_streak = 0
         clear_streak = 0
-        extra_left_target_y = None
+        extra_target_y = None
+        extra_sign = self._avoid_default_sign
 
         self._logger.info(
             f'OrangeFlareAvoider: phase 1 start at ({cur_x:.2f}, {cur_y:.2f}), '
-            f'advancing to x={self._reset_y_x:.2f}m'
+            f'advancing to x={self._reset_y_x:.2f}m '
+            f'(dir_mode={self._avoid_dir_mode}, extra_margin={self._avoid_extra_margin:.2f}m)'
         )
         set_ind = getattr(self._node, 'set_indicator', None)
         if callable(set_ind):
@@ -299,16 +334,19 @@ class OrangeFlareAvoider:
                 if detect_streak >= self._detect_confirm:
                     if not avoiding:
                         hold_x = cur_x
+                        avoid_sign = self._choose_avoid_sign(flare[0])
+                        side_word = 'right' if avoid_sign > 0 else 'left'
                         self._logger.info(
                             f'OrangeFlareAvoider: orange flare detected on '
-                            f'{flare[1]} (conf={flare[0].confidence:.2f}), '
-                            f'strafing left at x={hold_x:.2f}m'
+                            f'{flare[1]} (conf={flare[0].confidence:.2f}, '
+                            f'px={flare[0].pixel_x:.0f}), '
+                            f'strafing {side_word} at x={hold_x:.2f}m'
                         )
                         ind_det = getattr(self._node, 'indicate_detect', None)
                         if callable(ind_det):
                             ind_det()
                     avoiding = True
-                    extra_left_target_y = None
+                    extra_target_y = None
             else:
                 detect_streak = 0
                 if avoiding:
@@ -316,11 +354,11 @@ class OrangeFlareAvoider:
                     if clear_streak >= self._clear_confirm:
                         avoiding = False
                         clear_streak = 0
-                        if self._avoid_extra_left > 0.0:
-                            extra_left_target_y = max(
-                                self._min_y, cur_y - self._avoid_extra_left
-                            )
-                            hold_y = extra_left_target_y
+                        extra_sign = avoid_sign
+                        if self._avoid_extra_margin > 0.0:
+                            raw_y = cur_y + extra_sign * self._avoid_extra_margin
+                            extra_target_y = max(self._min_y, min(self._max_y, raw_y))
+                            hold_y = extra_target_y
                         else:
                             hold_y = cur_y
                         self._logger.info(
@@ -329,22 +367,30 @@ class OrangeFlareAvoider:
                         )
 
             if avoiding:
-                # 机体系向左（dy < 0）横移，保持当前 x 不前冲
+                # 按锁定方向横移（-1=向左/-y，+1=向右/+y），保持当前 x 不前冲
                 tx, ty, _, _ = _apply_body_delta(
                     hold_x, cur_y, fixed_z, fixed_yaw,
-                    0.0, -self._lateral_step, 0.0, 0.0,
+                    0.0, avoid_sign * self._lateral_step, 0.0, 0.0,
                 )
-                ty = max(self._min_y, ty)
+                ty = max(self._min_y, min(self._max_y, ty))
                 hold_y = ty
-            elif extra_left_target_y is not None:
-                if cur_y <= extra_left_target_y + self._arrive_tol:
-                    hold_y = extra_left_target_y
-                    extra_left_target_y = None
+            elif extra_target_y is not None:
+                reached = (
+                    cur_y <= extra_target_y + self._arrive_tol
+                    if extra_sign < 0
+                    else cur_y >= extra_target_y - self._arrive_tol
+                )
+                if reached:
+                    hold_y = extra_target_y
+                    extra_target_y = None
                     tx = min(self._reset_y_x, cur_x + self._forward_step)
                     ty = hold_y
                 else:
                     tx = hold_x
-                    ty = max(extra_left_target_y, cur_y - self._lateral_step)
+                    if extra_sign < 0:
+                        ty = max(extra_target_y, cur_y - self._lateral_step)
+                    else:
+                        ty = min(extra_target_y, cur_y + self._lateral_step)
             else:
                 tx = min(self._reset_y_x, cur_x + self._forward_step)
                 ty = hold_y

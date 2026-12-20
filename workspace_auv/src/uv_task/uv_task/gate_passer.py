@@ -26,6 +26,7 @@ from uv_msgs.action import BasicMotion
 from uv_msgs.msg import DetectionArray
 
 from uv_task.line_follower import _apply_body_delta
+from uv_task.perception_memory import PerceptionMemoryWindow
 from uv_task.stereo_alignment import triangulate_front
 
 if TYPE_CHECKING:
@@ -76,6 +77,11 @@ _YAW_SCAN_ANGLE_DEG = 45.0   # 原地左右看偏航角幅度 (deg)
 _YAW_SCAN_HOLD_S = 1.5       # 每个转头角度停留观察时长 (s)
 _YAW_SCAN_TIMEOUT = 10.0     # 单次转头 SET 超时 (s)
 _YAW_SCAN_MIN_HITS = 2       # 转头观察期确认看到门柱的最少命中帧数
+# 浑水/漏检降级：整轮横扫未找到门时，前移一段再重新搜索，避免原地直接放弃
+_SEARCH_RETRY_ADVANCE_M = 1.0    # 每次降级重搜前移步长 (m，0=禁用)
+_SEARCH_RETRY_MAX_ADVANCES = 2   # 最多前移重搜次数（2 次共前移 2.0m）
+_SEARCH_RETRY_MOVE_TIMEOUT = 20.0  # 降级前移 WMOVE 超时 (s)
+_MIN_PASS_DISTANCE = 2.5         # 扣除前移量后的穿门 bmovex 最小保底距离 (m)
 
 # ── 对准与穿门参数 ─────────────────────────────────────────────────────────
 _GATE_HALF_WIDTH = 0.75      # 导航门两柱中心间距的一半 (m，1.5m 宽门 -> 0.75m)，用于单柱推断门中心
@@ -91,6 +97,15 @@ _ALIGN_SETTLE_S = 0.0        # 观测完成后、穿门前的可选稳定延时 
 _ALIGN_TIMEOUT = 30.0        # 对准阶段超时 (s)
 _PASS_DISTANCE = 4.0         # 对准完成后 bmovex 穿门前移距离 (m)
 _PASS_TIMEOUT = 60.0         # 穿门 bmovex 超时 (s)
+
+# ── 感知缓存窗口与三级恢复参数（折返重试 -> 后退扩视野 -> 设 yaw=0 盲穿）──
+_MEMORY_MAX_ENTRIES = 120    # 缓存窗口最多保留的门观测条数
+_MEMORY_MAX_AGE_S = 30.0     # 缓存观测有效时间窗口 (s)
+_RETURN_TO_SEEN_ENABLED = True  # 对准丢门时，是否先折返到上次看到门的位置重试
+_RETURN_MOVE_TIMEOUT = 15.0  # 折返 WMOVE 超时 (s)
+_ALIGN_BACKOFF_M = 0.7       # 折返后仍丢门时的后退扩视野距离 (m，0=禁用)
+_BLIND_PASS_ON_FAIL = False  # 默认保守不盲穿；tasks.json 可显式设为 true 启用盲穿兜底
+_BLIND_PASS_YAW_DEG = 0.0    # 盲穿兜底时强制设置的偏航角 (deg，默认 0° 正对门)
 
 
 class GatePasser:
@@ -212,6 +227,18 @@ class GatePasser:
         self._yaw_scan_min_hits = max(
             1, int(self._params.get('yaw_scan_min_hits', _YAW_SCAN_MIN_HITS))
         )
+        self._search_retry_advance_m = max(
+            0.0, float(self._params.get('search_retry_advance_m', _SEARCH_RETRY_ADVANCE_M))
+        )
+        self._search_retry_max_advances = max(
+            0, int(self._params.get('search_retry_max_advances', _SEARCH_RETRY_MAX_ADVANCES))
+        )
+        self._search_retry_move_timeout = max(
+            1.0, float(self._params.get('search_retry_move_timeout', _SEARCH_RETRY_MOVE_TIMEOUT))
+        )
+        self._min_pass_distance = max(
+            0.5, float(self._params.get('min_pass_distance', _MIN_PASS_DISTANCE))
+        )
 
         # ── 对准与穿门参数 ─────────────────────────────────────────────────
         self._gate_half_width = max(
@@ -256,6 +283,32 @@ class GatePasser:
         self._pass_timeout = float(
             self._params.get('pass_timeout', _PASS_TIMEOUT)
         )
+        self._memory_max_entries = max(
+            1, int(self._params.get('memory_max_entries', _MEMORY_MAX_ENTRIES))
+        )
+        self._memory_max_age_s = max(
+            0.5, float(self._params.get('memory_max_age_s', _MEMORY_MAX_AGE_S))
+        )
+        self._return_to_seen_enabled = bool(
+            self._params.get('return_to_seen_enabled', _RETURN_TO_SEEN_ENABLED)
+        )
+        self._return_move_timeout = max(
+            1.0, float(self._params.get('return_move_timeout', _RETURN_MOVE_TIMEOUT))
+        )
+        self._align_backoff_m = max(
+            0.0, float(self._params.get('align_backoff_m', _ALIGN_BACKOFF_M))
+        )
+        self._blind_pass_on_fail = bool(
+            self._params.get('blind_pass_on_fail', _BLIND_PASS_ON_FAIL)
+        )
+        self._blind_pass_yaw_deg = float(
+            self._params.get('blind_pass_yaw_deg', _BLIND_PASS_YAW_DEG)
+        )
+        self._memory = PerceptionMemoryWindow(
+            max_entries=self._memory_max_entries,
+            max_age_s=self._memory_max_age_s,
+            clock=self._clock,
+        )
 
         # ── 感知缓存与帧级滑动窗口 ─────────────────────────────────────────
         self._lock = threading.RLock()
@@ -287,6 +340,11 @@ class GatePasser:
             self._front_detections[camera_name] = (self._clock(), msg)
             if camera_name in self._detect_windows:
                 self._detect_windows[camera_name].append(1 if detected else 0)
+        if detected:
+            cx, cy = self._current_xy()
+            cz = float(getattr(self._node, '_cmd_z', 0.0))
+            cyaw = float(getattr(self._node, '_cmd_yaw', 0.0))
+            self._memory.record('gate_seen', (cx, cy, cz, cyaw))
 
     def _is_cancelled(self) -> bool:
         return bool(self._stopped or getattr(self._node, 'stopped', False))
@@ -617,13 +675,19 @@ class GatePasser:
     # ── 阶段 2：穿门函数（60 次观测对准 Y + bmovex 穿门）────────────────────
 
     def _pass_through_gate(
-        self, fixed_x: float, fixed_z: float, fixed_yaw: float
+        self,
+        fixed_x: float,
+        fixed_z: float,
+        fixed_yaw: float,
+        *,
+        advance_offset: float = 0.0,
     ) -> bool:
         """60 次前视三角测距 + 仅对准 Y 的非阻塞 wset，随后 bmovex 向前穿门。"""
         deadline = self._clock() + self._align_timeout
         obs_count = 0
         filtered_y = None
         missing_since = None
+        returned_to_seen = False
         backed_off = False
         extra_pass_dist = 0.0
 
@@ -675,9 +739,41 @@ class GatePasser:
                             f'converged obs (y={filtered_y:.3f}m) -> proceeding to pass'
                         )
                         break
-                    if not backed_off and obs_count >= 1:
+                    if not returned_to_seen and self._return_to_seen_enabled:
+                        seen_pose = self._memory.best_pose()
+                        if seen_pose is not None:
+                            returned_to_seen = True
+                            cur_x, cur_y = self._current_xy()
+                            sx, sy = seen_pose[0], seen_pose[1]
+                            if (abs(sx - cur_x) > 0.15) or (abs(sy - cur_y) > 0.15):
+                                self._logger.warn(
+                                    f'GatePasser: gate lost (obs={obs_count}/{self._align_observations}), '
+                                    f'returning to cached sighting pose ({sx:.2f}, {sy:.2f}) to retry'
+                                )
+                                ok_ret, _ = self._node._send_action_goal(
+                                    BasicMotion.Goal.WMOVE,
+                                    [sx, sy, fixed_z, fixed_yaw],
+                                    'xy',
+                                    timeout=self._return_move_timeout,
+                                    quiet=True,
+                                )
+                                if ok_ret:
+                                    fixed_x = sx
+                                    self._node._cmd_x = sx
+                                    self._node._cmd_y = sy
+                                    self._node._send_action_goal(
+                                        BasicMotion.Goal.STAY,
+                                        [0.0, 0.0, 0.0, 0.0],
+                                        '',
+                                        timeout=3.0,
+                                        quiet=True,
+                                    )
+                                    missing_since = None
+                                    deadline = max(deadline, self._clock() + 15.0)
+                                    continue
+                    if not backed_off and self._align_backoff_m > 0.0:
                         backed_off = True
-                        backoff_m = 0.7
+                        backoff_m = self._align_backoff_m
                         self._logger.warn(
                             f'GatePasser: gate lost at obs={obs_count}/{self._align_observations}, '
                             f'backing off {backoff_m:.1f}m to widen FOV and re-acquire'
@@ -696,6 +792,30 @@ class GatePasser:
                             missing_since = None
                             deadline = max(deadline, self._clock() + 15.0)
                             continue
+                    if self._blind_pass_on_fail:
+                        cached_xyz = self._memory.median_world_xyz('gate_center')
+                        seen_pose = self._memory.best_pose()
+                        if cached_xyz is not None:
+                            filtered_y = cached_xyz[1]
+                        elif seen_pose is not None:
+                            filtered_y = seen_pose[1]
+                        else:
+                            _, filtered_y = self._current_xy()
+                        self._logger.warn(
+                            f'GatePasser: triangulation unrecoverable (obs={obs_count}), '
+                            f'blind-pass fallback -> y={filtered_y:.3f}m, '
+                            f'yaw={self._blind_pass_yaw_deg:.1f}°'
+                        )
+                        self._node._send_action_goal(
+                            BasicMotion.Goal.WMOVE,
+                            [fixed_x, filtered_y, fixed_z, self._blind_pass_yaw_deg],
+                            'xyrz',
+                            timeout=self._return_move_timeout,
+                            quiet=True,
+                        )
+                        self._node._cmd_y = filtered_y
+                        self._node._cmd_yaw = self._blind_pass_yaw_deg
+                        break
                     self._logger.warn(
                         f'GatePasser: gate triangulation lost for '
                         f'{tick - missing_since:.2f}s (obs={obs_count}/'
@@ -709,6 +829,12 @@ class GatePasser:
 
             missing_since = None
             meas_y = float(center[1])
+            cx_now, cy_now = self._current_xy()
+            self._memory.record(
+                'gate_center',
+                (cx_now, cy_now, fixed_z, fixed_yaw),
+                world_xyz=center,
+            )
             if filtered_y is None:
                 filtered_y = meas_y
             else:
@@ -751,8 +877,9 @@ class GatePasser:
         if self._is_cancelled():
             return False
 
-        # 对准完成，直接执行 bmovex 向前穿门（如曾后退扩视野，自动补足退后距离）
-        pass_dx = self._pass_distance + extra_pass_dist
+        # 对准完成，直接执行 bmovex 向前穿门（如曾后退扩视野，补足退后距离；如曾前移重搜，扣除已前移距离）
+        base_pass = max(self._min_pass_distance, self._pass_distance - advance_offset)
+        pass_dx = base_pass + extra_pass_dist
         self._logger.info(
             f'GatePasser: aligned at y={filtered_y:.3f}m, '
             f'executing bmovex dx={pass_dx:.2f}m'
@@ -794,14 +921,48 @@ class GatePasser:
     # ── 主执行入口 ─────────────────────────────────────────────────────────
 
     def execute(self) -> bool:
-        """先寻找门，确认找到后进入穿门函数。"""
-        fixed_x = float(self._node._cmd_x)
+        """先寻找门；若浑水/漏检未找到则前移降级重搜；确认找到后进入穿门函数。"""
+        base_x = float(self._node._cmd_x)
+        base_y = float(self._node._cmd_y)
         fixed_z = float(self._node._cmd_z)
         fixed_yaw = float(self._node._cmd_yaw)
+        advance_offset = 0.0
 
-        if not self._search_for_gate(fixed_x, fixed_z, fixed_yaw):
-            return False
-        return self._pass_through_gate(fixed_x, fixed_z, fixed_yaw)
+        for attempt in range(self._search_retry_max_advances + 1):
+            cur_x = base_x + advance_offset
+            self._reset_filter()
+            if self._search_for_gate(cur_x, fixed_z, fixed_yaw):
+                return self._pass_through_gate(
+                    cur_x, fixed_z, fixed_yaw, advance_offset=advance_offset
+                )
+            if self._is_cancelled():
+                return False
+            if (
+                attempt >= self._search_retry_max_advances
+                or self._search_retry_advance_m <= 0.0
+            ):
+                break
+            next_x = cur_x + self._search_retry_advance_m
+            self._logger.warn(
+                f'GatePasser: search attempt {attempt + 1} failed, advancing '
+                f'{self._search_retry_advance_m:.2f}m -> x={next_x:.2f}m (y={base_y:.2f}m) '
+                f'and retrying ({attempt + 1}/{self._search_retry_max_advances})'
+            )
+            ok, msg = self._node._send_action_goal(
+                BasicMotion.Goal.WMOVE,
+                [next_x, base_y, fixed_z, fixed_yaw],
+                'xy',
+                timeout=self._search_retry_move_timeout,
+            )
+            if not ok:
+                self._logger.error(f'GatePasser: fallback advance failed: {msg}')
+                return False
+            self._node._cmd_x = next_x
+            self._node._cmd_y = base_y
+            advance_offset += self._search_retry_advance_m
+
+        self._logger.warn('GatePasser: gate not found after all fallback advances')
+        return False
 
     # ── 资源清理 ───────────────────────────────────────────────────────────
 

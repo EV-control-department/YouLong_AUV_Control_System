@@ -464,9 +464,12 @@ def test_gate_passer_aborts_on_prolonged_loss_without_blind_pass():
     finally:
         passer.destroy()
 
-    # 确认确实走到了对准丢失超时（~0.15s 搜寻 + 0.5s 对准缺失），且未盲目穿门
-    assert 0.60 <= clk.now() <= 0.80
-    assert not any(g['cmd_type'] == BasicMotion.Goal.BMOVE for g in node.goals)
+    # 确认确实走到了对准丢失超时（~0.15s 搜寻 + 0.5s 初次缺失 + 0.5s 后退扩视野重试），且未盲目穿门
+    assert 0.60 <= clk.now() <= 1.30
+    assert not any(
+        g['cmd_type'] == BasicMotion.Goal.BMOVE and g['target'][0] > 0
+        for g in node.goals
+    )
 
 
 # --------------------------------------------------------------------------- #
