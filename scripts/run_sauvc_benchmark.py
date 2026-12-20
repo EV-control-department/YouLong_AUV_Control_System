@@ -48,7 +48,41 @@ def _load_generator():
     return mod
 
 
-def build_randomized_scene(seed: int) -> dict:
+ENV_PRESETS = {
+    "clear_default": {
+        "jerlov": 0.0, "particles": False,
+        "illuminance": 1200, "light_rgb": "1 .97 .91",
+        "sun_az": 30, "sun_el": 65,
+    },
+    "light_turbid": {
+        "jerlov": 0.20, "particles": False,
+        "illuminance": 1200, "light_rgb": "1 .97 .91",
+        "sun_az": 30, "sun_el": 65,
+    },
+    "mid_turbid": {
+        "jerlov": 0.45, "particles": False,
+        "illuminance": 1200, "light_rgb": "1 .97 .91",
+        "sun_az": 30, "sun_el": 65,
+    },
+    "heavy_turbid": {
+        "jerlov": 0.70, "particles": True,
+        "illuminance": 1200, "light_rgb": "1 .97 .91",
+        "sun_az": 30, "sun_el": 65,
+    },
+    "dim_cool_turbid": {
+        "jerlov": 0.35, "particles": False,
+        "illuminance": 250, "light_rgb": "0.72 0.90 1.0",
+        "sun_az": 140, "sun_el": 25,
+    },
+    "bright_warm_turbid": {
+        "jerlov": 0.35, "particles": False,
+        "illuminance": 2600, "light_rgb": "1.0 0.84 0.62",
+        "sun_az": 210, "sun_el": 82,
+    },
+}
+
+
+def build_randomized_scene(seed: int, env_name: str = "") -> dict:
     """Create a randomized Mac Blender scene in Data/sauvc_2027_bench_tmp.scn."""
     rng = random.Random(20271000 + seed)
     src = (DATA_DIR / "sauvc_2027_finals_dropper.scn").read_text(encoding="utf-8")
@@ -107,9 +141,32 @@ def build_randomized_scene(seed: int) -> dict:
             fx, fy = flares[name]
             wt.set("xyz", f"{fx} {fy} {xyz[2]}")
 
+    env_cfg = ENV_PRESETS.get(env_name) if env_name else None
+    if env_cfg:
+        water = root.find(".//ocean/water")
+        if water is not None:
+            water.set("jerlov", f"{env_cfg['jerlov']:.2f}")
+        particles = root.find(".//ocean/particles")
+        if particles is not None:
+            particles.set("enabled", "true" if env_cfg["particles"] else "false")
+        sun = root.find(".//atmosphere/sun")
+        if sun is not None:
+            sun.set("azimuth", str(env_cfg["sun_az"]))
+            sun.set("elevation", str(env_cfg["sun_el"]))
+        for light in root.findall(".//light"):
+            if not light.get("name", "").startswith("ceiling_"):
+                continue
+            specs = light.find("specs")
+            if specs is not None:
+                specs.set("illuminance", str(env_cfg["illuminance"]))
+            color = light.find("color")
+            if color is not None:
+                color.set("rgb", env_cfg["light_rgb"])
+
     ET.ElementTree(root).write(TMP_SCN_PATH, encoding="utf-8", xml_declaration=True)
     return {
         "seed": seed,
+        "env": env_name or "clear_default",
         "gate": [gate_x, gate_y],
         "orange": [orange_x, orange_y],
         "blue_drum": [blue_x, -10.0],
@@ -198,10 +255,19 @@ def evaluate_run(run_dir: Path, truth: dict) -> dict:
     }
 
 
-def run_one_seed(seed: int, out_dir: Path, port: int, domain: int, max_s: int, speed: float = 1.0) -> dict:
-    truth = build_randomized_scene(seed)
+def run_one_seed(
+    seed: int,
+    out_dir: Path,
+    port: int,
+    domain: int,
+    max_s: int,
+    speed: float = 1.0,
+    env_name: str = "",
+) -> dict:
+    truth = build_randomized_scene(seed, env_name=env_name)
+    env_label = env_name or "clear_default"
     print(
-        f"\n[bench] === Seed {seed} (speed={speed:.1f}x): gate={truth['gate']} orange={truth['orange']} "
+        f"\n[bench] === Seed {seed} [{env_label}] (speed={speed:.1f}x): gate={truth['gate']} orange={truth['orange']} "
         f"blue_drum={truth['blue_drum']} ===",
         flush=True,
     )
@@ -277,21 +343,22 @@ def run_one_seed(seed: int, out_dir: Path, port: int, domain: int, max_s: int, s
     res = evaluate_run(run_dir, truth)
     sess = res.pop("session")
     trail = [fr["pose"]["map"][:3] for fr in sess["frames"] if (fr.get("pose") or {}).get("map")]
+    png_name = f"seed_{seed:02d}_{env_label}.png" if env_name else f"seed_{seed:02d}.png"
     png = session_io.render_trajectory_png_bytes(
         sess["scene"],
         trail,
         title=(
-            f"Seed {seed} | Gate={'PASS' if res['gate_passed'] else 'FAIL'}({res['gate_cross_err_m']}m) "
+            f"Seed {seed} [{env_label}] | Gate={'PASS' if res['gate_passed'] else 'FAIL'}({res['gate_cross_err_m']}m) "
             f"| Drum={res['drum_end_err_m']}m | Flares={res['flares_hit_count']}/3 "
             f"| Surf={'PASS' if res['surfaced_ok'] else 'FAIL'}"
         ),
         subtitle=f"Run {res['run_id']} | Dur={res['duration_s']}s | Orange={res['orange_min_dist_m']}m | Disarms={res['disarms']}",
         focus="mission",
     )
-    (out_dir / f"seed_{seed:02d}.png").write_bytes(png)
+    (out_dir / png_name).write_bytes(png)
     fd = res.get("flare_dists", {})
     print(
-        f"[bench] Seed {seed} DONE: gate={'PASS' if res['gate_passed'] else 'FAIL'}({res['gate_cross_err_m']}m) "
+        f"[bench] Seed {seed} [{env_label}] DONE: gate={'PASS' if res['gate_passed'] else 'FAIL'}({res['gate_cross_err_m']}m) "
         f"| orange={res['orange_min_dist_m']}m | drum={res['drum_end_err_m']}m(drop={res['drop_fired']}) "
         f"| flares R={fd.get('flare_red')} Y={fd.get('flare_yellow')} B={fd.get('flare_blue')} ({res['flares_hit_count']}/3) "
         f"| surf={'PASS' if res['surfaced_ok'] else 'FAIL'}({res['surfacing_err_m']}m, z={res['end_z_m']}m) "
@@ -310,9 +377,16 @@ def main() -> int:
     parser.add_argument("--speed", type=float, default=1.0)
     parser.add_argument("--seed-list", type=str, default="",
                         help="逗号分隔的种子列表（如 2,4,5），优先于 --seeds")
+    parser.add_argument("--env-presets", type=str, default="",
+                        help=f"逗号分隔的水质/光照预设（可选：{','.join(ENV_PRESETS)}）")
     args = parser.parse_args()
     seed_list = ([int(s) for s in args.seed_list.split(",") if s.strip()]
                  if args.seed_list else list(range(args.seeds)))
+    env_list = ([e.strip() for e in args.env_presets.split(",") if e.strip()]
+                if args.env_presets else [""])
+    unknown_envs = [e for e in env_list if e and e not in ENV_PRESETS]
+    if unknown_envs:
+        raise SystemExit(f"Unknown env presets: {unknown_envs}. Valid: {list(ENV_PRESETS)}")
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     out_dir = REPO / "youlong" / "benchmarks" / f"sauvc_2027_{stamp}"
@@ -320,8 +394,11 @@ def main() -> int:
 
     results = []
     try:
-        for s in seed_list:
-            results.append(run_one_seed(s, out_dir, args.port, args.domain, args.max_s, args.speed))
+        for env_name in env_list:
+            for s in seed_list:
+                results.append(
+                    run_one_seed(s, out_dir, args.port, args.domain, args.max_s, args.speed, env_name=env_name)
+                )
     finally:
         if TMP_SCN_PATH.exists():
             TMP_SCN_PATH.unlink()
@@ -354,15 +431,16 @@ def main() -> int:
         f"- **3-Flare Bumps (R/Y/B ≤0.55m)**: **{flares_total}/{len(results)*3}** (All-3: **{flares_3_ok}/{len(results)}**)",
         f"- **Surfacing Square (2×2m, z≤0.35m)**: **{surf_ok}/{len(results)}**",
         "",
-        "| Seed | Orange (m) | Gate | Drum (m) | Flares R/Y/B (m) | Surfacing (m, z) | Disarms | Dur (s) |",
-        "|---|---|---|---|---|---|---|---|",
+        "| Seed | Env | Orange (m) | Gate | Drum (m) | Flares R/Y/B (m) | Surfacing (m, z) | Disarms | Dur (s) |",
+        "|---|---|---|---|---|---|---|---|---|",
     ]
     for r in results:
         fd = r.get("flare_dists", {})
         fl_str = f"{fd.get('flare_red')}/{fd.get('flare_yellow')}/{fd.get('flare_blue')} ({r.get('flares_hit_count')}/3)"
         sf_str = f"{'PASS' if r.get('surfaced_ok') else 'FAIL'} ({r.get('surfacing_err_m')}m, z={r.get('end_z_m')})"
+        env_label = (r.get("truth") or {}).get("env", "clear_default")
         md.append(
-            f"| {r['seed']} | {r.get('orange_min_dist_m')} | "
+            f"| {r['seed']} | {env_label} | {r.get('orange_min_dist_m')} | "
             f"{'PASS' if r.get('gate_passed') else 'FAIL'} ({r.get('gate_cross_err_m')}) | "
             f"{r.get('drum_end_err_m')} ({'✅' if r.get('drum_arrived') else '❌'}) | "
             f"{fl_str} | {sf_str} | {r.get('disarms')} | {r.get('duration_s')} |"
