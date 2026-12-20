@@ -139,6 +139,8 @@ T3a 只做**不随 T4/T5 变化**的部分；涉及 launch 结构与 `sim_bridge
 | 参数 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
 | `model_path` | str | `""` | YOLO 模型 .pt 文件路径。为空时自动查找默认路径 |
+| `confidence` | float | `0.30` | 上游 YOLO 检测置信度底线（范围 `(0, 1)`，越界抛错）；下游任务再按各自 `tasks.json` 的 `min_confidence` 精筛（`pipe` 仍单独要求 `≥ 0.7`） |
+| `imgsz` | int | `0` | YOLO 推理输入尺寸。`0` 表示自动读取权重 `train_args['imgsz']`（缺失回退 `640`）；`< 0` 抛错 |
 | `save_dataset` | bool | **`false`** | 是否保存采集的图像（2026-09-16 更正：常量 `SAVE_DATASET` 已改为 `False`，避免误抓数据集） |
 | `dataset_dir` | str | `<仓库根>/datasets` | 数据集落盘目录，支持 `~` 展开。空字符串按默认值处理 |
 

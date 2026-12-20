@@ -67,7 +67,9 @@ FRONT_CAPTURE_RESOLUTION = (2560, 960)
 DOWN_CAPTURE_RESOLUTION = (3840, 1080)
 
 MAX_RED_DRUMS = 3  # physical scene has exactly three red drums
+RED_DRUM_NAMES = frozenset({'red_drump', 'red_drum'})
 PIPE_CONFIDENCE = 0.7            # pipe 单独的高置信度阈值 (巡线目标需可靠)
+DEFAULT_IMGSZ = 640              # 模型未自带 train_args['imgsz'] 时的回退推理尺寸
 
 
 # ── 相机标定（待重新标定，当前留空）─────────────────────────────────
@@ -85,7 +87,7 @@ FRONT_DIST_COEFFS = ()               # 留空 = 未标定
 DOWN_CAMERA_MATRIX = ()              # 留空 = 未标定
 DOWN_DIST_COEFFS = ()                # 留空 = 未标定
 
-CONFIDENCE = 0.55
+CONFIDENCE = 0.30                # 上游检测底线阈值（供下游任务按 tasks.json min_confidence 精筛）
 
 ENABLE_UNDISTORT = True              # 是否执行相机去畸变
 ENABLE_GORTC = True                 # 启动 go2rtc 转发客户端视频
@@ -97,6 +99,29 @@ STREAM_ANNOTATED = True              # 通过 go2rtc 额外提供带检测框的
 # ROS 参数默认值。
 SIM_MODE = False                      # False=V4L2，True=ROS stitched 话题
 SAVE_DATASET = False                  # 是否保存训练数据帧
+
+
+def _resolve_model_imgsz(model, requested_imgsz: int = 0, default: int = DEFAULT_IMGSZ) -> int:
+    """Resolve YOLO inference size: explicit param > checkpoint train_args > overrides > default."""
+    if requested_imgsz > 0:
+        return int(requested_imgsz)
+    raw = None
+    ckpt = getattr(model, 'ckpt', None)
+    if isinstance(ckpt, dict):
+        train_args = ckpt.get('train_args')
+        if isinstance(train_args, dict):
+            raw = train_args.get('imgsz')
+    if raw is None:
+        overrides = getattr(model, 'overrides', None)
+        if isinstance(overrides, dict):
+            raw = overrides.get('imgsz')
+    if isinstance(raw, (list, tuple)):
+        vals = [int(v) for v in raw if isinstance(v, (int, float)) and not isinstance(v, bool) and int(v) > 0]
+        if vals:
+            return max(vals)
+    elif isinstance(raw, (int, float)) and not isinstance(raw, bool) and int(raw) > 0:
+        return int(raw)
+    return int(default)
 
 
 def _find_repo_root(start):
@@ -305,9 +330,20 @@ class VisionNode(Node):
             else:
                 self.get_logger().info(f'Dataset saving enabled: {self._dataset_dir}')
 
+        self.declare_parameter('confidence', CONFIDENCE)
+        raw_conf = float(self.get_parameter('confidence').get_parameter_value().double_value)
+        if not (0.0 < raw_conf < 1.0):
+            raise ValueError(f'confidence must be in (0, 1), got {raw_conf}')
+        self.declare_parameter('imgsz', 0)
+        raw_imgsz = int(self.get_parameter('imgsz').get_parameter_value().integer_value)
+        if raw_imgsz < 0:
+            raise ValueError(f'imgsz must be >= 0 (0=auto), got {raw_imgsz}')
+
         self.bridge = None
         self._model = None
-        self._confidence = CONFIDENCE
+        self._confidence = raw_conf
+        self._requested_imgsz = raw_imgsz
+        self._imgsz = raw_imgsz if raw_imgsz > 0 else DEFAULT_IMGSZ
         self._model_loaded = False
         self._cv_bridge_ok = False
         self._inference_lock = threading.Lock()
@@ -642,19 +678,23 @@ class VisionNode(Node):
 
             if model_path and os.path.exists(model_path):
                 self._model = YOLO(model_path)
+                self._imgsz = _resolve_model_imgsz(self._model, self._requested_imgsz, DEFAULT_IMGSZ)
                 self._model_loaded = True
                 self.get_logger().info(f'YOLO model loaded: {model_path}')
+                self.get_logger().info(
+                    f'YOLO inference config: conf={self._confidence:.2f}, '
+                    f'imgsz={self._imgsz} (requested={self._requested_imgsz})')
                 names = getattr(self._model, 'names', None)
                 if names is not None:
                     self.get_logger().info(f'YOLO classes: {names}')
                 try:
                     self._red_drum_ids = {
                         int(k) for k, v in dict(names).items()
-                        if str(v) == 'red_drump'}
+                        if str(v) in RED_DRUM_NAMES}
                 except Exception:
                     self._red_drum_ids = set()
                 self.get_logger().info(
-                    f'vision red_drump ids={sorted(self._red_drum_ids)}, '
+                    f'vision red_drum ids={sorted(self._red_drum_ids)}, '
                     f'max per frame={MAX_RED_DRUMS}')
             else:
                 self.get_logger().warn(f'YOLO model not found, detection disabled')
@@ -877,7 +917,12 @@ class VisionNode(Node):
             # Ultralytics/PyTorch models are shared by the front and down
             # workers; serialize inference to avoid backend races.
             with self._inference_lock:
-                results = self._model(cv_img, conf=self._confidence, verbose=False)
+                results = self._model(
+                    cv_img,
+                    conf=self._confidence,
+                    imgsz=self._imgsz,
+                    verbose=False,
+                )
         except Exception as e:
             self.get_logger().error(f'YOLO inference failed ({camera_name}): {e}')
             return det_array, polygons, line_state, debug_info
@@ -947,7 +992,8 @@ class VisionNode(Node):
 
         # ── 管道状态数学提取及 Kalman 滤波 (迁移自仿真) ──
         height, width = cv_img.shape[:2]
-        if camera_name.startswith('front'):
+        if (camera_name.startswith('front')
+                and self.pub_gate_evidence.get_subscription_count() > 0):
             names = self._model.names
             gate_items = [{
                 'class': names.get(d.class_id, '') if isinstance(names, dict) else names[d.class_id],

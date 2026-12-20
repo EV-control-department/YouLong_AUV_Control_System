@@ -308,7 +308,11 @@ def main() -> int:
     parser.add_argument("--domain", type=int, default=55)
     parser.add_argument("--max-s", type=int, default=850)
     parser.add_argument("--speed", type=float, default=1.0)
+    parser.add_argument("--seed-list", type=str, default="",
+                        help="逗号分隔的种子列表（如 2,4,5），优先于 --seeds")
     args = parser.parse_args()
+    seed_list = ([int(s) for s in args.seed_list.split(",") if s.strip()]
+                 if args.seed_list else list(range(args.seeds)))
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     out_dir = REPO / "youlong" / "benchmarks" / f"sauvc_2027_{stamp}"
@@ -316,7 +320,7 @@ def main() -> int:
 
     results = []
     try:
-        for s in range(args.seeds):
+        for s in seed_list:
             results.append(run_one_seed(s, out_dir, args.port, args.domain, args.max_s, args.speed))
     finally:
         if TMP_SCN_PATH.exists():
@@ -360,7 +364,7 @@ def main() -> int:
         md.append(
             f"| {r['seed']} | {r.get('orange_min_dist_m')} | "
             f"{'PASS' if r.get('gate_passed') else 'FAIL'} ({r.get('gate_cross_err_m')}) | "
-            f"{r.get('drum_end_err_m')} ({'✅' if r.get('drop_fired') else '❌'}) | "
+            f"{r.get('drum_end_err_m')} ({'✅' if r.get('drum_arrived') else '❌'}) | "
             f"{fl_str} | {sf_str} | {r.get('disarms')} | {r.get('duration_s')} |"
         )
     (out_dir / "report.md").write_text("\n".join(md) + "\n", encoding="utf-8")

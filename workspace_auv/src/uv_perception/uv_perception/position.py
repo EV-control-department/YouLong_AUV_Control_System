@@ -96,6 +96,9 @@ def _euler_to_rotation_matrix(rx_deg: float, ry_deg: float, rz_deg: float) -> np
     return R
 
 
+RED_DRUM_NAMES = frozenset({'red_drump', 'red_drum'})
+BLUE_DRUM_NAMES = frozenset({'blue_drump', 'blue_drum'})
+
 CLASS_NAMES = {
     0: "arrow", 1: "basket", 2: "green_sector",
     3: "pipe", 4: "red_sector", 5: "square",
@@ -157,7 +160,8 @@ class PositionNode(Node):
             'gate_red_stick': 'front', 'gate_green_stick': 'front',
             'red_stick': 'front', 'blue_stick': 'front',
             'yellow_flag': 'front', 'yellow_stick': 'front',
-            'red_drump': 'down', 'blue_drump': 'down',
+            'red_drump': 'down', 'red_drum': 'down',
+            'blue_drump': 'down', 'blue_drum': 'down',
             'pinger': 'down',
         }
 
@@ -217,8 +221,12 @@ class PositionNode(Node):
         # its historic multi-instance set.  Can be overridden for test scenes.
         names = set(self._class_names.values())
         self._multi_instance_classes = set(MULTI_INSTANCE_CLASSES)
-        if {'red_drump', 'gate_red_stick'} <= names:
-            self._multi_instance_classes = {4}      # SAUVC red drums, plus optional ball class below
+        red_drum_ids = {
+            cid for cid, cname in self._class_names.items()
+            if cname in RED_DRUM_NAMES
+        }
+        if red_drum_ids and 'gate_red_stick' in names:
+            self._multi_instance_classes = set(red_drum_ids)  # SAUVC red drums, plus optional ball class below
             for class_id, name in self._class_names.items():
                 if name == 'golf_ball':
                     self._multi_instance_classes.add(class_id)
@@ -813,7 +821,7 @@ class PositionNode(Node):
                 # The physical scene has exactly three red drums.  Cap the
                 # published instances even if the tracker accumulated more
                 # hypotheses over time.
-                if name == 'red_drump' and len(entries) > 3:
+                if name in RED_DRUM_NAMES and len(entries) > 3:
                     entries = sorted(
                         entries,
                         key=lambda e: (float(e[2].get('localization_quality', 0.0)),
