@@ -18,6 +18,7 @@
 """
 
 from collections import deque
+import math
 import threading
 import time
 from typing import TYPE_CHECKING
@@ -27,6 +28,7 @@ from uv_msgs.msg import DetectionArray
 
 from uv_task.line_follower import _apply_body_delta
 from uv_task.perception_memory import PerceptionMemoryWindow
+from uv_task.static_target_filter import StaticTargetFilter
 from uv_task.stereo_alignment import triangulate_front
 
 if TYPE_CHECKING:
@@ -106,6 +108,17 @@ _RETURN_MOVE_TIMEOUT = 15.0  # 折返 WMOVE 超时 (s)
 _ALIGN_BACKOFF_M = 0.7       # 折返后仍丢门时的后退扩视野距离 (m，0=禁用)
 _BLIND_PASS_ON_FAIL = False  # 默认保守不盲穿；tasks.json 可显式设为 true 启用盲穿兜底
 _BLIND_PASS_YAW_DEG = 0.0    # 盲穿兜底时强制设置的偏航角 (deg，默认 0° 正对门)
+_FALLBACK_GATE_Y = None      # 可选先验门中心 y 坐标 (m，None=不预设；防单目误检时替代缓存)
+_BLIND_PASS_MIN_COUNT = 3    # 盲穿采信视觉 3D 估计所需的最小接受观测数
+_BLIND_PASS_MAX_STD_M = 0.25 # 盲穿采信视觉 3D 估计允许的最大后验标准差 (m)
+
+# ── 静止目标卡尔曼滤波器默认参数（R(d) = base_std^2 + dist_coeff * d^4）───
+_USE_STATIC_KALMAN = True    # 是否用逆方差加权卡尔曼替代纯 EMA 融合门中心坐标
+_KF_BASE_STD_M = 0.08        # 近距双目基准标准差 (m)
+_KF_DIST_COEFF = 1e-4        # 距离四次方误差系数（3m≈0.12m, 5m≈0.32m, 10m≈1.0m）
+_KF_GATE_MIN_M = 0.80        # 新息门限最小值 (m)，直接拒收浑水偶发离群误检
+_KF_GATE_SIGMA = 3.0         # 新息门限 σ 倍数
+_KF_RESET_STREAK = 5         # 连续离群达到此次数时，判定旧锁定为误检并重置到新簇
 
 
 class GatePasser:
@@ -303,6 +316,24 @@ class GatePasser:
         )
         self._blind_pass_yaw_deg = float(
             self._params.get('blind_pass_yaw_deg', _BLIND_PASS_YAW_DEG)
+        )
+        raw_fallback_y = self._params.get('fallback_gate_y', _FALLBACK_GATE_Y)
+        self._fallback_gate_y = float(raw_fallback_y) if raw_fallback_y is not None else None
+        self._blind_pass_min_count = max(
+            1, int(self._params.get('blind_pass_min_count', _BLIND_PASS_MIN_COUNT))
+        )
+        self._blind_pass_max_std_m = max(
+            0.05, float(self._params.get('blind_pass_max_std_m', _BLIND_PASS_MAX_STD_M))
+        )
+        self._use_static_kalman = bool(
+            self._params.get('use_static_kalman', _USE_STATIC_KALMAN)
+        )
+        self._target_filter = StaticTargetFilter(
+            base_std_m=float(self._params.get('kf_base_std_m', _KF_BASE_STD_M)),
+            dist_coeff=float(self._params.get('kf_dist_coeff', _KF_DIST_COEFF)),
+            gate_min_m=float(self._params.get('kf_gate_min_m', _KF_GATE_MIN_M)),
+            gate_sigma=float(self._params.get('kf_gate_sigma', _KF_GATE_SIGMA)),
+            reset_streak=int(self._params.get('kf_reset_streak', _KF_RESET_STREAK)),
         )
         self._memory = PerceptionMemoryWindow(
             max_entries=self._memory_max_entries,
@@ -793,18 +824,33 @@ class GatePasser:
                             deadline = max(deadline, self._clock() + 15.0)
                             continue
                     if self._blind_pass_on_fail:
-                        cached_xyz = self._memory.median_world_xyz('gate_center')
-                        seen_pose = self._memory.best_pose()
-                        if cached_xyz is not None:
-                            filtered_y = cached_xyz[1]
-                        elif seen_pose is not None:
-                            filtered_y = seen_pose[1]
+                        # 严格防误检优先级：
+                        # 1) 卡尔曼 3D 估计足够可靠（条数够 + 方差小） -> 用估计 y 盲穿
+                        # 2) 配置了先验门位置 fallback_gate_y -> 用先验 y 盲穿（不信单目误检）
+                        # 3) 都没有 -> 宁可放弃跳过过门，也不凭恍惚误检去撞柱
+                        if self._target_filter.is_reliable(
+                            min_count=self._blind_pass_min_count,
+                            max_std_m=self._blind_pass_max_std_m,
+                        ):
+                            filtered_y = self._target_filter.estimate[1]
+                            src = (
+                                f'KF(n={self._target_filter.count}, '
+                                f'std={self._target_filter.std_m:.2f}m)'
+                            )
+                        elif self._fallback_gate_y is not None:
+                            filtered_y = self._fallback_gate_y
+                            src = 'fallback_gate_y'
                         else:
-                            _, filtered_y = self._current_xy()
+                            self._logger.warn(
+                                f'GatePasser: triangulation unrecoverable (obs={obs_count}, '
+                                f'kf_n={self._target_filter.count}, '
+                                f'kf_std={self._target_filter.std_m:.2f}m) and no fallback_gate_y '
+                                '-> skipping blind pass to avoid false-positive collision'
+                            )
+                            return False
                         self._logger.warn(
-                            f'GatePasser: triangulation unrecoverable (obs={obs_count}), '
-                            f'blind-pass fallback -> y={filtered_y:.3f}m, '
-                            f'yaw={self._blind_pass_yaw_deg:.1f}°'
+                            f'GatePasser: blind-pass fallback [{src}] -> '
+                            f'y={filtered_y:.3f}m, yaw={self._blind_pass_yaw_deg:.1f}°'
                         )
                         self._node._send_action_goal(
                             BasicMotion.Goal.WMOVE,
@@ -830,12 +876,25 @@ class GatePasser:
             missing_since = None
             meas_y = float(center[1])
             cx_now, cy_now = self._current_xy()
+            obs_dist = math.hypot(center[0] - cx_now, center[1] - cy_now)
+            accepted = self._target_filter.update(center, obs_dist)
+            if not accepted:
+                self._logger.debug(
+                    f'GatePasser: KF rejected outlier gate_center=({center[0]:.2f}, {center[1]:.2f}) '
+                    f'dist={obs_dist:.2f}m (rejected={self._target_filter.rejected})'
+                )
+                sleep_dt = max(0.0, self._align_interval - (self._clock() - tick))
+                if sleep_dt > 0.0:
+                    self._sleep(sleep_dt)
+                continue
             self._memory.record(
                 'gate_center',
                 (cx_now, cy_now, fixed_z, fixed_yaw),
                 world_xyz=center,
             )
-            if filtered_y is None:
+            if self._use_static_kalman and self._target_filter.estimate is not None:
+                filtered_y = float(self._target_filter.estimate[1])
+            elif filtered_y is None:
                 filtered_y = meas_y
             else:
                 alpha = self._align_ema_alpha
@@ -927,6 +986,7 @@ class GatePasser:
         fixed_z = float(self._node._cmd_z)
         fixed_yaw = float(self._node._cmd_yaw)
         advance_offset = 0.0
+        self._target_filter.reset()
 
         for attempt in range(self._search_retry_max_advances + 1):
             cur_x = base_x + advance_offset
