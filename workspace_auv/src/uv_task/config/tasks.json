@@ -162,7 +162,14 @@
         "bump_overshoot": 0.45,
         "contact_detect_dist": 0.9,
         "contact_stall_s": 1.2,
-        "retreat_distance": 1.2
+        "retreat_distance": 1.2,
+        "spiral_fallback_enabled": true,
+        "spiral_start_radius": 0.3,
+        "spiral_max_radius": 1.2,
+        "spiral_radius_step": 0.35,
+        "spiral_angle_step_deg": 45.0,
+        "spiral_timeout": 45.0,
+        "spiral_waypoint_timeout": 8.0
       }
     },
     {
@@ -183,7 +190,14 @@
         "bump_overshoot": 0.45,
         "contact_detect_dist": 0.9,
         "contact_stall_s": 1.2,
-        "retreat_distance": 1.2
+        "retreat_distance": 1.2,
+        "spiral_fallback_enabled": true,
+        "spiral_start_radius": 0.3,
+        "spiral_max_radius": 1.2,
+        "spiral_radius_step": 0.35,
+        "spiral_angle_step_deg": 45.0,
+        "spiral_timeout": 45.0,
+        "spiral_waypoint_timeout": 8.0
       }
     },
     {
@@ -204,7 +218,14 @@
         "bump_overshoot": 0.45,
         "contact_detect_dist": 0.9,
         "contact_stall_s": 1.2,
-        "retreat_distance": 1.2
+        "retreat_distance": 1.2,
+        "spiral_fallback_enabled": true,
+        "spiral_start_radius": 0.3,
+        "spiral_max_radius": 1.2,
+        "spiral_radius_step": 0.35,
+        "spiral_angle_step_deg": 45.0,
+        "spiral_timeout": 45.0,
+        "spiral_waypoint_timeout": 8.0
       }
     },
     {

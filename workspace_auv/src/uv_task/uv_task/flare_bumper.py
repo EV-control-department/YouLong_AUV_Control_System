@@ -71,6 +71,15 @@ _CONTACT_STALL_S = 1.2          # 受阻停滞确认时长 (s)
 _CONTACT_STALL_MOVE = 0.05      # 停滞判据：该时长内位移小于此值 (m)
 _RETREAT_DISTANCE = 1.2         # 撞完后倒车脱离距离 (m, >0 执行 bmovex -retreat_distance)
 
+# ── 渐扩螺旋/画圈扫撞兜底默认参数（未检测到物理撞击停滞时才触发）──────────────
+_SPIRAL_FALLBACK_ENABLED = True # 直线撞标未确认物理接触时，是否启用渐扩螺旋扫撞
+_SPIRAL_START_RADIUS = 0.30     # 螺旋起始半径 (m)
+_SPIRAL_MAX_RADIUS = 1.20       # 螺旋最大半径 (m)
+_SPIRAL_RADIUS_STEP = 0.35      # 每转一圈增加的半径 (m)
+_SPIRAL_ANGLE_STEP_DEG = 45.0   # 每个航点之间的圆心角步长 (deg)
+_SPIRAL_TIMEOUT = 45.0          # 螺旋扫撞阶段超时 (s)
+_SPIRAL_WAYPOINT_TIMEOUT = 8.0  # 单个螺旋航点 WMOVE 超时 (s)
+
 # ── 推进、滤波与原地扫视默认参数 ─────────────────────────────────────────────
 _FILTER_WINDOW = 6              # 立标确认滑动窗口帧数
 _FILTER_MIN_HITS = 3            # 窗口内至少命中帧数才确认看到目标立标
@@ -193,6 +202,28 @@ class FlareBumper:
         )
         self._retreat_dist = max(
             0.0, float(self._params.get('retreat_distance', _RETREAT_DISTANCE))
+        )
+        self._spiral_enabled = bool(
+            self._params.get('spiral_fallback_enabled', _SPIRAL_FALLBACK_ENABLED)
+        )
+        self._spiral_start_radius = max(
+            0.1, float(self._params.get('spiral_start_radius', _SPIRAL_START_RADIUS))
+        )
+        self._spiral_max_radius = max(
+            self._spiral_start_radius,
+            float(self._params.get('spiral_max_radius', _SPIRAL_MAX_RADIUS)),
+        )
+        self._spiral_radius_step = max(
+            0.05, float(self._params.get('spiral_radius_step', _SPIRAL_RADIUS_STEP))
+        )
+        self._spiral_angle_step_deg = max(
+            10.0, min(90.0, float(self._params.get('spiral_angle_step_deg', _SPIRAL_ANGLE_STEP_DEG)))
+        )
+        self._spiral_timeout = max(
+            5.0, float(self._params.get('spiral_timeout', _SPIRAL_TIMEOUT))
+        )
+        self._spiral_wp_timeout = max(
+            1.0, float(self._params.get('spiral_waypoint_timeout', _SPIRAL_WAYPOINT_TIMEOUT))
         )
 
         # ── 推进、滤波与扫视参数 ───────────────────────────────────────────
@@ -745,6 +776,7 @@ class FlareBumper:
         stall_anchor = None
         stall_since = None
         bumped_ok = False
+        contact_confirmed = False
         while self._clock() < bump_deadline and not self._is_cancelled():
             tick = self._clock()
             cx, cy, _, _ = self._current_pose_xyzyaw()
@@ -766,6 +798,7 @@ class FlareBumper:
                     stall_since = tick
                 elif (tick - stall_since) >= self._contact_stall_s:
                     bumped_ok = True
+                    contact_confirmed = True
                     self._logger.info(
                         f'FlareBumper[{self._flare_color}]: physical contact confirmed! '
                         f'(dist_flare={dist_flare:.2f}m, stalled {tick - stall_since:.2f}s)'
@@ -798,25 +831,121 @@ class FlareBumper:
         if not bumped_ok:
             self._logger.warn(f'FlareBumper[{self._flare_color}]: bump phase timed out')
 
-        # 6. 撞完倒车脱离，避免缠绕标杆或顶住无法转向
+        # 5.5 兜底：若直线撞击未确认物理接触（滑偏或浑水盲撞），绕目标点做渐扩螺旋画圈扫撞
+        spiral_used = False
+        if not contact_confirmed and self._spiral_enabled and not self._is_cancelled():
+            spiral_used = True
+            if self._spiral_sweep_bump(flare_xy[0], flare_xy[1], self._bump_depth):
+                bumped_ok = True
+                contact_confirmed = True
+
+        # 6. 撞完安全脱离：螺旋触碰时沿径向外退并抬升越过杆顶，避免挂死在刚性杆上
         if self._retreat_dist > 0.0 and not self._is_cancelled():
-            self._logger.info(
-                f'FlareBumper[{self._flare_color}]: retreating bmovex dx={-self._retreat_dist:.2f}m'
-            )
-            ok, msg = self._node._send_action_goal(
-                BasicMotion.Goal.BMOVE,
-                [-self._retreat_dist, 0.0, 0.0, 0.0],
-                'x',
-                timeout=self._retreat_timeout,
-            )
-            if ok:
-                self._node._cmd_x -= self._retreat_dist * math.cos(rad)
-                self._node._cmd_y -= self._retreat_dist * math.sin(rad)
+            if spiral_used:
+                cx, cy, _, cur_yaw = self._current_pose_xyzyaw()
+                ox = cx - flare_xy[0]
+                oy = cy - flare_xy[1]
+                onorm = math.hypot(ox, oy)
+                if onorm > 1e-3:
+                    ux, uy = ox / onorm, oy / onorm
+                else:
+                    ux, uy = -math.cos(rad), -math.sin(rad)
+                rx = cx + ux * self._retreat_dist
+                ry = cy + uy * self._retreat_dist
+                safe_z = min(self._bump_depth, self._transit_depth)
+                self._logger.info(
+                    f'FlareBumper[{self._flare_color}]: spiral radial retreat -> '
+                    f'({rx:.2f}, {ry:.2f}, z={safe_z:.2f}m)'
+                )
+                ok, msg = self._node._send_action_goal(
+                    BasicMotion.Goal.WMOVE,
+                    [rx, ry, safe_z, cur_yaw],
+                    'xyz',
+                    timeout=self._retreat_timeout,
+                )
+                if ok:
+                    self._node._cmd_x, self._node._cmd_y, self._node._cmd_z = rx, ry, safe_z
+                else:
+                    self._logger.warn(f'FlareBumper[{self._flare_color}]: spiral retreat failed: {msg}')
             else:
-                self._logger.warn(f'FlareBumper[{self._flare_color}]: retreat failed: {msg}')
+                self._logger.info(
+                    f'FlareBumper[{self._flare_color}]: retreating bmovex dx={-self._retreat_dist:.2f}m'
+                )
+                ok, msg = self._node._send_action_goal(
+                    BasicMotion.Goal.BMOVE,
+                    [-self._retreat_dist, 0.0, 0.0, 0.0],
+                    'x',
+                    timeout=self._retreat_timeout,
+                )
+                if ok:
+                    self._node._cmd_x -= self._retreat_dist * math.cos(rad)
+                    self._node._cmd_y -= self._retreat_dist * math.sin(rad)
+                else:
+                    self._logger.warn(f'FlareBumper[{self._flare_color}]: retreat failed: {msg}')
 
         self._logger.info(f'FlareBumper[{self._flare_color}]: bump complete!')
         return bumped_ok
+
+    def _spiral_sweep_bump(self, center_x: float, center_y: float, depth: float) -> bool:
+        """未确认物理接触时的渐扩螺旋扫撞兜底，沿切线朝向推进，停滞即判实撞成功。"""
+        self._logger.warn(
+            f'FlareBumper[{self._flare_color}]: no physical contact confirmed -> '
+            f'starting spiral sweep around ({center_x:.2f}, {center_y:.2f}) '
+            f'r={self._spiral_start_radius:.2f}..{self._spiral_max_radius:.2f}m'
+        )
+        deadline = self._clock() + self._spiral_timeout
+        angle_deg = 0.0
+        radius = self._spiral_start_radius
+        max_steps = int(
+            ((self._spiral_max_radius - self._spiral_start_radius) / self._spiral_radius_step + 1.0)
+            * (360.0 / self._spiral_angle_step_deg)
+        )
+        stall_anchor = None
+        stall_since = None
+
+        for _ in range(max(1, max_steps)):
+            if self._is_cancelled() or self._clock() >= deadline:
+                break
+            rad = math.radians(angle_deg)
+            wx = center_x + radius * math.cos(rad)
+            wy = center_y + radius * math.sin(rad)
+            # 朝向切线方向推进（船头向前，既提高撞击截面积也保持前视相机视野）
+            tangent_yaw = _wrap_deg(angle_deg + 90.0)
+            ok, msg = self._node._send_action_goal(
+                BasicMotion.Goal.WMOVE,
+                [wx, wy, depth, tangent_yaw],
+                'xyrz',
+                timeout=min(self._spiral_wp_timeout, max(1.0, deadline - self._clock())),
+                quiet=True,
+            )
+            now = self._clock()
+            cx, cy, _, _ = self._current_pose_xyzyaw()
+            if not ok and 'waiting for valid odom' not in str(msg).lower():
+                self._logger.info(
+                    f'FlareBumper[{self._flare_color}]: spiral contact/blocked at '
+                    f'({cx:.2f}, {cy:.2f}) r={radius:.2f}m ({msg})'
+                )
+                self._node._cmd_x, self._node._cmd_y, self._node._cmd_yaw = cx, cy, tangent_yaw
+                return True
+
+            self._node._cmd_x, self._node._cmd_y, self._node._cmd_yaw = wx, wy, tangent_yaw
+            if stall_anchor is None or math.hypot(cx - stall_anchor[0], cy - stall_anchor[1]) >= self._contact_stall_move:
+                stall_anchor = (cx, cy)
+                stall_since = now
+            elif (now - stall_since) >= self._contact_stall_s:
+                self._logger.info(
+                    f'FlareBumper[{self._flare_color}]: spiral physical contact confirmed! '
+                    f'({cx:.2f}, {cy:.2f}) r={radius:.2f}m'
+                )
+                return True
+
+            angle_deg += self._spiral_angle_step_deg
+            radius += self._spiral_radius_step * (self._spiral_angle_step_deg / 360.0)
+            if radius > self._spiral_max_radius:
+                break
+
+        self._logger.warn(f'FlareBumper[{self._flare_color}]: spiral sweep finished without stall')
+        return False
 
     def stop(self) -> None:
         self._stopped = True

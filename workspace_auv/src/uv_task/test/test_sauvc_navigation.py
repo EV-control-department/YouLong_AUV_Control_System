@@ -789,6 +789,7 @@ def test_flare_bumper_aligns_bumps_and_retreats():
             'align_interval': 0.05,
             'bump_overshoot': 0.45,
             'retreat_distance': 1.2,
+            'spiral_fallback_enabled': False,
         },
         clock=clk.now,
         sleep=clk.sleep,
