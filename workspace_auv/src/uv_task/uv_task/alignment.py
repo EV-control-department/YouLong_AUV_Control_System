@@ -5,7 +5,8 @@ import time
 
 def align_down(target_provider, pose_provider, move, hold, *, cancelled=lambda:False,
                check_target=lambda current,target:None, timeout_s=60., updates=200,
-               alpha=.08, period_s=.05, depth=None, clock=time.monotonic, sleep=time.sleep):
+               alpha=.08, period_s=.05, depth=None, max_age_s=.6, max_missing_s=.75,
+               clock=time.monotonic, sleep=time.sleep):
     started=clock();initial=pose_provider();sent=0;filtered=None;frames=set()
     missing_since=None;previous=initial;travelled=0.;last_target=None
     def finish(ok,code):
@@ -27,9 +28,9 @@ def align_down(target_provider, pose_provider, move, hold, *, cancelled=lambda:F
         if pose is None:return finish(False,'POSE_UNAVAILABLE')
         travelled+=math.dist(previous[:3],pose[:3]);previous=tuple(pose)
         sample=target_provider()
-        if not sample or sample.get('age_s',float('inf'))>.6:
+        if not sample or sample.get('age_s',float('inf'))>max_age_s:
             if missing_since is None:missing_since=clock()
-            if clock()-missing_since>=.75:return finish(False,'TARGET_LOST')
+            if clock()-missing_since>=max_missing_s:return finish(False,'TARGET_LOST')
             sleep(.05);continue
         missing_since=None
         point=sample.get('target_xy')

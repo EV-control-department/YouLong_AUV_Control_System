@@ -31,7 +31,7 @@ PORT="8098"
 MJPEG_PORT="${YOULONG_MJPEG_PORT:-8090}"
 ROS_DOMAIN="${YOULONG_ROS_DOMAIN_ID:-${ROS_DOMAIN_ID:-44}}"
 MODEL_PATH=""
-DEBUG_MODE="false"
+DEBUG_MODE="true"
 ENABLE_TASK="true"
 ENABLE_AI="true"
 UI_ONLY="false"
@@ -57,7 +57,8 @@ Modes:
   --stop                Cleanly stop background processes from a previous launch
 
 Options:
-  --debug               Launch task_runner with debug_mode:=true (enables /task/exec)
+  --auto-run            Start task_runner task list immediately (debug_mode:=false)
+  --debug               Wait for clicking Run in Workbench UI (default; enables /task/exec)
   --no-task             Do not start task_runner (enable_task:=false)
   --no-ai               Do not start AI perception (enable_ai:=false)
   --rosbag              Also record rosbag2 (lightweight topics) into the run folder
@@ -74,6 +75,7 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --auto-run)    DEBUG_MODE="false"; shift ;;
     --debug)       DEBUG_MODE="true"; shift ;;
     --no-task)     ENABLE_TASK="false"; shift ;;
     --no-ai)       ENABLE_AI="false"; shift ;;
@@ -115,6 +117,13 @@ stop_previous() {
     echo "[workbench] Stopped previous workbench processes."
   else
     echo "[workbench] No active PID file found at $PID_FILE."
+  fi
+  # Sweep any stray workspace ROS 2 / Stonefish nodes left behind on crash/cancel
+  if pgrep -f "$REPO_ROOT/workspace_(sim|auv)/install/" >/dev/null 2>&1; then
+    pkill -TERM -f "$REPO_ROOT/workspace_(sim|auv)/install/" 2>/dev/null || true
+    sleep 1
+    pkill -KILL -f "$REPO_ROOT/workspace_(sim|auv)/install/" 2>/dev/null || true
+    echo "[workbench] Swept stray workspace ROS 2 processes."
   fi
 }
 

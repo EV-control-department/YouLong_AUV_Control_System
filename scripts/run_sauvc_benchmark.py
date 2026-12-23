@@ -277,6 +277,7 @@ def run_one_seed(
     proc = subprocess.Popen(
         [
             str(REPO / "start_workbench.sh"),
+            "--auto-run",
             "--no-browser",
             "--domain", str(domain),
             "--port", str(port),

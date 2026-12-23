@@ -39,7 +39,11 @@ from uv_sim.pid_config import PID_PARAM_ATTRIBUTES, build_pids
 INS_COARSE_ALIGN_SECONDS = 1.5
 INS_DVL_ALIGN_SECONDS = 1.5
 
-#: Yaw-rate ceiling of the position cascade's outer loop (deg/s).
+#: Velocity ceilings of the 4-DOF position cascade's outer loop (m/s, deg/s),
+#: aligned with ``third_party/AUV_zit6_cmake/UserApp/Config/config.json``.
+MAX_VX_MPS = 0.8
+MAX_VY_MPS = 0.6
+MAX_VZ_MPS = 0.5
 MAX_YAW_RATE_DEG = 45.0
 
 #: Modes as reported in ``/zit6/state/status.control_level``.
@@ -52,7 +56,13 @@ MODE_FORCE = 3
 class McuController:
     """Vehicle state plus the setpoint/PID logic a ZIT6 MCU would run."""
 
-    def __init__(self, pid_params: dict, start_time: float = 0.0) -> None:
+    def __init__(
+        self,
+        pid_params: dict,
+        start_time: float = 0.0,
+        cascade_4dof: bool = False,
+    ) -> None:
+        self.cascade_4dof = bool(cascade_4dof)
         # Vehicle state as last measured (NED degrees for angles).
         self.pos = {'x': 0.0, 'y': 0.0, 'z': 0.0, 'rx': 0.0, 'ry': 0.0, 'rz': 0.0}
         self.vel = {'x': 0.0, 'y': 0.0, 'z': 0.0, 'rx': 0.0, 'ry': 0.0, 'rz': 0.0}
@@ -84,6 +94,9 @@ class McuController:
         # are all built from this one dict (see pid_config.build_pids).
         self.pid_params = pid_params
         self.pids: dict[str, Pid] = build_pids(pid_params)
+        if self.cascade_4dof:
+            for pid in self.pids.values():
+                pid.suppress_d_kick = True
         # Named views (pid_x, pid_vx, ...) for the callers and tests that address a
         # channel by name; PID_PARAM_ATTRIBUTES stays the single source of those
         # names, so a channel cannot be renamed in one place only.
@@ -209,6 +222,7 @@ class McuController:
 
         if mode == 0:
             # Position mode: bit=1 = ignore, bit=0 = apply
+            switching_mode = self.current_mode != MODE_POSITION
             self.vel_ctrl_enabled = False
             self.current_mode = MODE_POSITION
             yaw_deg = math.degrees(yaw)
@@ -246,9 +260,20 @@ class McuController:
 
             self.position_ctrl_enabled = True
             self.last_pid_time = now
-            for path in ('chassis.pid.pos.x', 'chassis.pid.pos.y', 'chassis.pid.pos.z',
-                         'chassis.pid.pos.yaw', 'chassis.pid.pos.yaw_rate'):
-                self.pids[path].reset()
+            if self.cascade_4dof:
+                # Mirror CascadeController.cpp bumpless transition: only reset
+                # outer/inner loops when entering POSITION mode, so high-rate
+                # streaming SET goals (e.g. 10 Hz visual alignment) do not wipe
+                # inner-loop integrators or trigger D-kick on uncommanded axes.
+                if switching_mode:
+                    for path in ('chassis.pid.pos.x', 'chassis.pid.pos.y', 'chassis.pid.pos.z',
+                                 'chassis.pid.pos.yaw', 'chassis.pid.pos.yaw_rate',
+                                 'chassis.pid.vel.x', 'chassis.pid.vel.y', 'chassis.pid.vel.z'):
+                        self.pids[path].reset()
+            else:
+                for path in ('chassis.pid.pos.x', 'chassis.pid.pos.y', 'chassis.pid.pos.z',
+                             'chassis.pid.pos.yaw', 'chassis.pid.pos.yaw_rate'):
+                    self.pids[path].reset()
             return None
 
         # control_key & 0x03 == 3: no branch matched.  The previous mode, its
@@ -264,31 +289,51 @@ class McuController:
         return clamp(dt, 0.001, 0.2)
 
     def step_position(self, dt: float) -> list[float]:
-        """Position mode: x/y/z single loops + yaw two-level cascade.
+        """Position mode.
 
-        Returns the 4-DOF body force ``[Fx, Fy, Fz, Mz]`` for the caller to mix.
+        When ``self.cascade_4dof`` is True, runs full 4-DOF position -> velocity
+        cascade aligned with ``AUV_zit6_cmake/CascadeController.cpp``:
+          outer loop (world frame): pos error -> target velocity (clamped)
+          rotate target velocity world -> body
+          inner loop (body frame):  vel error -> body force/torque
+        Otherwise preserves the legacy x/y/z single-loop + yaw cascade path
+        pinned by ``test/data/thrust_golden.json``.
         """
         x, y, z, yaw = self.pos['x'], self.pos['y'], self.pos['z'], self.pos['rz']
 
         ex_w = self.target_pos['x'] - x
         ey_w = self.target_pos['y'] - y
+        ez = self.target_pos['z'] - z
+        eyaw = wrap_angle_deg(self.target_pos['rz'] - yaw)
 
         yaw_rad = math.radians(yaw)
         cy, sy = math.cos(yaw_rad), math.sin(yaw_rad)
-        ex_body = cy * ex_w + sy * ey_w
-        ey_body = -sy * ex_w + cy * ey_w
-
-        ez = self.target_pos['z'] - z
-        eyaw = wrap_angle_deg(self.target_pos['rz'] - yaw)
 
         target_yaw_rate = self.pids['chassis.pid.pos.yaw'].step(eyaw, dt)
         target_yaw_rate = clamp(target_yaw_rate, -MAX_YAW_RATE_DEG, MAX_YAW_RATE_DEG)
         eyaw_rate = target_yaw_rate - self.vel['rz']
+        cmd_rz = float(self.pids['chassis.pid.pos.yaw_rate'].step(eyaw_rate, dt))
+
+        if self.cascade_4dof:
+            vx_w = clamp(self.pids['chassis.pid.pos.x'].step(ex_w, dt), -MAX_VX_MPS, MAX_VX_MPS)
+            vy_w = clamp(self.pids['chassis.pid.pos.y'].step(ey_w, dt), -MAX_VY_MPS, MAX_VY_MPS)
+            vz_b = clamp(self.pids['chassis.pid.pos.z'].step(ez, dt), -MAX_VZ_MPS, MAX_VZ_MPS)
+
+            # Rotate world target velocity to body frame (R_ZYX^T for yaw)
+            vx_b = cy * vx_w + sy * vy_w
+            vy_b = -sy * vx_w + cy * vy_w
+
+            cmd_x = float(self.pids['chassis.pid.vel.x'].step(vx_b - self.vel['x'], dt))
+            cmd_y = float(self.pids['chassis.pid.vel.y'].step(vy_b - self.vel['y'], dt))
+            cmd_z = float(self.pids['chassis.pid.vel.z'].step(vz_b - self.vel['z'], dt))
+            return [cmd_x, cmd_y, cmd_z, cmd_rz]
+
+        ex_body = cy * ex_w + sy * ey_w
+        ey_body = -sy * ex_w + cy * ey_w
 
         cmd_x = float(self.pids['chassis.pid.pos.x'].step(ex_body, dt))
         cmd_y = float(self.pids['chassis.pid.pos.y'].step(ey_body, dt))
         cmd_z = float(self.pids['chassis.pid.pos.z'].step(ez, dt))
-        cmd_rz = float(self.pids['chassis.pid.pos.yaw_rate'].step(eyaw_rate, dt))
         return [cmd_x, cmd_y, cmd_z, cmd_rz]
 
     def step_velocity(self, dt: float) -> list[float]:

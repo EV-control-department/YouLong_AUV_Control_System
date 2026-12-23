@@ -1,0 +1,706 @@
+<?xml version="1.0"?>
+<!--
+  2026SAUV robot definition for Stonefish (exported from 2026SAUV.STEP).
+  Coordinate frame: NED (X=Forward/Bow, Y=Right/Starboard, Z=Down), units: meters.
+  Mass target: ~20.0 kg in air, gravity ~= buoyancy (slightly positive ~0.3 N).
+  Color palette matched to real-world hardware photo.
+-->
+<scenario>
+	<robot name="$(arg robot_name)" fixed="false" self_collisions="false">
+		<base_link name="Vehicle" type="compound" physics="submerged">
+
+			<!-- TOP: Syntactic buoyancy foam proxy inside yellow foam (z=-0.089 m).
+			     Scale box (0.48 x 0.32 x 0.115) -> z-scaled to 0.050 m => V=0.00768 m^3 (7.68 dm^3).
+			     Density=240 kg/m^3 -> mass=1.84 kg, net UPWARD buoyancy=+5.84 kg*g (+57.3 N)! -->
+			<external_part name="BuoyancyFoamPhys" type="model" physics="submerged" buoyant="true">
+				<visual>
+					<mesh filename="sauv2026/tiny_cube.obj" scale="0.01"/>
+					<origin rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.0"/>
+				</visual>
+				<physical>
+					<mesh filename="sauv2026/body_foam.obj" scale="1.0"/>
+					<origin rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.0"/>
+				</physical>
+				<material name="SAUVFoamPhys"/>
+				<look name="sauv_foam_yellow"/>
+				<compound_transform rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.0"/>
+			</external_part>
+
+			<!-- BOTTOM: Dense lower hull mass proxy (z=+0.065 m, far BELOW the yellow foam!).
+			     Uses hull_box.obj (0.48 x 0.32 x 0.115 => 17.66 dm^3), visually hidden.
+			     WAIT: exact volume matched in LowerHullPhys below via tiny_cube/box scale! -->
+			<external_part name="LowerHullPhys" type="model" physics="submerged" buoyant="true">
+				<visual>
+					<mesh filename="sauv2026/tiny_cube.obj" scale="0.01"/>
+					<origin rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.0"/>
+				</visual>
+				<physical>
+					<mesh filename="sauv2026/hull_box.obj" scale="0.90"/>
+					<origin rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.0"/>
+				</physical>
+				<material name="SAUVLowerHull"/>
+				<look name="sauv_invisible"/>
+				<compound_transform rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.070"/>
+			</external_part>
+
+			<!-- Real CAD lead block visual -->
+			<external_part name="VisualLead" type="model" physics="submerged" buoyant="true">
+				<visual>
+					<mesh filename="sauv2026/body_lead.obj" scale="1.0"/>
+					<origin rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.0"/>
+				</visual>
+				<physical>
+					<mesh filename="sauv2026/tiny_cube.obj" scale="1.0"/>
+					<origin rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.0"/>
+				</physical>
+				<material name="SAUVVisual"/>
+				<look name="sauv_lead"/>
+				<compound_transform rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.0"/>
+			</external_part>
+
+			<!-- Invisible dropper chute collision walls (EXACT CAD cylinder axis: -0.2575, +0.0513)
+			     Inner radius: 23.5 mm (Ø47mm), outer: 27.5 mm, Z: +0.025 .. +0.125 m -->
+			<external_part name="DropperWallFront" type="model" physics="submerged" buoyant="true">
+				<visual>
+					<mesh filename="sauv2026/tiny_cube.obj" scale="0.01"/>
+					<origin rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.0"/>
+				</visual>
+				<physical>
+					<mesh filename="sauv2026/chute_wall_x.obj" scale="1.0"/>
+					<origin rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.0"/>
+				</physical>
+				<material name="SAUVVisual"/>
+				<look name="sauv_invisible"/>
+				<compound_transform rpy="0.0 0.0 0.0" xyz="-0.2310 0.0513 0.075"/>
+			</external_part>
+			<external_part name="DropperWallBack" type="model" physics="submerged" buoyant="true">
+				<visual>
+					<mesh filename="sauv2026/tiny_cube.obj" scale="0.01"/>
+					<origin rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.0"/>
+				</visual>
+				<physical>
+					<mesh filename="sauv2026/chute_wall_x.obj" scale="1.0"/>
+					<origin rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.0"/>
+				</physical>
+				<material name="SAUVVisual"/>
+				<look name="sauv_invisible"/>
+				<compound_transform rpy="0.0 0.0 0.0" xyz="-0.2840 0.0513 0.075"/>
+			</external_part>
+			<external_part name="DropperWallLeft" type="model" physics="submerged" buoyant="true">
+				<visual>
+					<mesh filename="sauv2026/tiny_cube.obj" scale="0.01"/>
+					<origin rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.0"/>
+				</visual>
+				<physical>
+					<mesh filename="sauv2026/chute_wall_y.obj" scale="1.0"/>
+					<origin rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.0"/>
+				</physical>
+				<material name="SAUVVisual"/>
+				<look name="sauv_invisible"/>
+				<compound_transform rpy="0.0 0.0 0.0" xyz="-0.2575 0.0248 0.075"/>
+			</external_part>
+			<external_part name="DropperWallRight" type="model" physics="submerged" buoyant="true">
+				<visual>
+					<mesh filename="sauv2026/tiny_cube.obj" scale="0.01"/>
+					<origin rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.0"/>
+				</visual>
+				<physical>
+					<mesh filename="sauv2026/chute_wall_y.obj" scale="1.0"/>
+					<origin rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.0"/>
+				</physical>
+				<material name="SAUVVisual"/>
+				<look name="sauv_invisible"/>
+				<compound_transform rpy="0.0 0.0 0.0" xyz="-0.2575 0.0778 0.075"/>
+			</external_part>
+
+			<!-- ===== Visual-only CAD meshes (matched to real photo) ===== -->
+			<!-- Tiny 4mm physical proxy keeps visual meshes zero-cost & watertight for buoyancy -->
+
+			<!-- Off-white HDPE/nylon frame plates, brackets, guards, dropper chute, hydrophone array -->
+			<external_part name="VisualWhiteFrame" type="model" physics="submerged" buoyant="true">
+				<visual>
+					<mesh filename="sauv2026/body_white.obj" scale="1.0"/>
+					<origin rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.0"/>
+				</visual>
+				<physical>
+					<mesh filename="sauv2026/tiny_cube.obj" scale="1.0"/>
+					<origin rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.0"/>
+				</physical>
+				<material name="SAUVVisual"/>
+				<look name="sauv_white"/>
+				<compound_transform rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.0"/>
+			</external_part>
+
+			<!-- Bright yellow-orange syntactic buoyancy foam -->
+			<external_part name="VisualFoam" type="model" physics="submerged" buoyant="true">
+				<visual>
+					<mesh filename="sauv2026/body_foam.obj" scale="1.0"/>
+					<origin rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.0"/>
+				</visual>
+				<physical>
+					<mesh filename="sauv2026/tiny_cube.obj" scale="1.0"/>
+					<origin rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.0"/>
+				</physical>
+				<material name="SAUVVisual"/>
+				<look name="sauv_foam_yellow"/>
+				<compound_transform rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.0"/>
+			</external_part>
+
+			<!-- Brushed aluminum/stainless pressure hull, USBL, INS/DVL -->
+			<external_part name="VisualMetal" type="model" physics="submerged" buoyant="true">
+				<visual>
+					<mesh filename="sauv2026/body_metal.obj" scale="1.0"/>
+					<origin rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.0"/>
+				</visual>
+				<physical>
+					<mesh filename="sauv2026/tiny_cube.obj" scale="1.0"/>
+					<origin rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.0"/>
+				</physical>
+				<material name="SAUVVisual"/>
+				<look name="sauv_metal"/>
+				<compound_transform rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.0"/>
+			</external_part>
+
+			<!-- Blue thruster propellers & housings (6x Z60-Z60F) -->
+			<external_part name="VisualThrusters" type="model" physics="submerged" buoyant="true">
+				<visual>
+					<mesh filename="sauv2026/body_thrusters.obj" scale="1.0"/>
+					<origin rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.0"/>
+				</visual>
+				<physical>
+					<mesh filename="sauv2026/tiny_cube.obj" scale="1.0"/>
+					<origin rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.0"/>
+				</physical>
+				<material name="SAUVVisual"/>
+				<look name="sauv_thruster_blue"/>
+				<compound_transform rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.0"/>
+			</external_part>
+
+			<!-- Black stereo camera housing -->
+			<external_part name="VisualCamera" type="model" physics="submerged" buoyant="true">
+				<visual>
+					<mesh filename="sauv2026/body_camera.obj" scale="1.0"/>
+					<origin rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.0"/>
+				</visual>
+				<physical>
+					<mesh filename="sauv2026/tiny_cube.obj" scale="1.0"/>
+					<origin rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.0"/>
+				</physical>
+				<material name="SAUVVisual"/>
+				<look name="sauv_black"/>
+				<compound_transform rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.0"/>
+			</external_part>
+
+			<!-- Black servo actuator (策海舵机) -->
+			<external_part name="VisualServo" type="model" physics="submerged" buoyant="true">
+				<visual>
+					<mesh filename="sauv2026/body_servo.obj" scale="1.0"/>
+					<origin rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.0"/>
+				</visual>
+				<physical>
+					<mesh filename="sauv2026/tiny_cube.obj" scale="1.0"/>
+					<origin rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.0"/>
+				</physical>
+				<material name="SAUVVisual"/>
+				<look name="sauv_black"/>
+				<compound_transform rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.0"/>
+			</external_part>
+
+			<!-- Indicator light dome (指示灯) -->
+			<external_part name="VisualIndicator" type="model" physics="submerged" buoyant="true">
+				<visual>
+					<mesh filename="sauv2026/body_indicator.obj" scale="1.0"/>
+					<origin rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.0"/>
+				</visual>
+				<physical>
+					<mesh filename="sauv2026/tiny_cube.obj" scale="1.0"/>
+					<origin rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.0"/>
+				</physical>
+				<material name="SAUVVisual"/>
+				<look name="sauv_indicator"/>
+				<compound_transform rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.0"/>
+			</external_part>
+		</base_link>
+
+		<!-- ====================================================================== -->
+		<!--  Four-bar linkage robotic arm (open-chain equivalent for stability)    -->
+		<!--  Coupled via ROS 2 bridge so a single servo command drives all links.  -->
+		<!-- ====================================================================== -->
+
+		<!-- Main servo-driven lower arm link (机械臂3) -->
+		<!-- Servo pivot in Vehicle frame: (-0.0705, +0.1420, +0.1080) -->
+		<link name="ArmLink3" type="model" physics="submerged" buoyant="true">
+			<visual>
+				<mesh filename="sauv2026/arm_link3.obj" scale="1.0"/>
+				<origin rpy="0.0 0.0 0.0" xyz="0.0705 -0.1420 -0.1080"/>
+			</visual>
+			<physical>
+				<mesh filename="sauv2026/tiny_cube.obj" scale="20.0"/>
+				<origin rpy="0.0 0.0 0.0" xyz="0.0 -0.11 0.0"/>
+			</physical>
+			<material name="SAUVLink"/>
+			<look name="sauv_white"/>
+		</link>
+
+		<joint name="ArmLink3Joint" type="revolute">
+			<parent name="Vehicle"/>
+			<child name="ArmLink3"/>
+			<origin rpy="0.0 0.0 0.0" xyz="-0.0705 0.1420 0.1080"/>
+			<axis xyz="1.0 0.0 0.0"/>
+			<limits min="-1.65" max="0.15"/>
+			<damping value="0.05"/>
+		</joint>
+
+		<!-- End-effector carrier (机械臂2) + Permanent Magnet (磁铁) -->
+		<!-- Joint relative to ArmLink3 pivot: (0.0, -0.2240, +0.0080) -> body (-0.0705, -0.0820, +0.1160) -->
+		<link name="ArmLink2" type="model" physics="submerged" buoyant="true">
+			<visual>
+				<mesh filename="sauv2026/arm_link2.obj" scale="1.0"/>
+				<origin rpy="0.0 0.0 0.0" xyz="0.0705 0.0820 -0.1160"/>
+			</visual>
+			<physical>
+				<mesh filename="sauv2026/tiny_cube.obj" scale="20.0"/>
+				<origin rpy="0.0 0.0 0.0" xyz="-0.012 -0.034 0.0"/>
+			</physical>
+			<material name="SAUVLink"/>
+			<look name="sauv_white"/>
+		</link>
+
+		<link name="ArmMagnet" type="model" physics="submerged" buoyant="false">
+			<visual>
+				<mesh filename="sauv2026/arm_magnet.obj" scale="1.0"/>
+				<origin rpy="0.0 0.0 0.0" xyz="0.0705 0.0820 -0.1160"/>
+			</visual>
+			<physical>
+				<mesh filename="sauv2026/tiny_cube.obj" scale="15.0"/>
+				<origin rpy="0.0 0.0 0.0" xyz="-0.0225 -0.034 0.0027"/>
+			</physical>
+			<material name="SAUVLink"/>
+			<look name="sauv_magnet_nickel"/>
+		</link>
+
+		<joint name="ArmMagnetFixed" type="fixed">
+			<parent name="ArmLink2"/>
+			<child name="ArmMagnet"/>
+			<origin rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.0"/>
+		</joint>
+
+		<joint name="ArmLink2Joint" type="revolute">
+			<parent name="ArmLink3"/>
+			<child name="ArmLink2"/>
+			<origin rpy="0.0 0.0 0.0" xyz="0.0 -0.2240 0.0080"/>
+			<axis xyz="1.0 0.0 0.0"/>
+			<limits min="-0.15" max="1.65"/>
+			<damping value="0.05"/>
+		</joint>
+
+		<!-- Parallel upper arm link (机械臂1) -->
+		<!-- Pivot in Vehicle frame: (-0.0705, +0.0720, +0.0990) -->
+		<link name="ArmLink1" type="model" physics="submerged" buoyant="true">
+			<visual>
+				<mesh filename="sauv2026/arm_link1.obj" scale="1.0"/>
+				<origin rpy="0.0 0.0 0.0" xyz="0.0705 -0.0720 -0.0990"/>
+			</visual>
+			<physical>
+				<mesh filename="sauv2026/tiny_cube.obj" scale="20.0"/>
+				<origin rpy="0.0 0.0 0.0" xyz="0.0 -0.11 0.0"/>
+			</physical>
+			<material name="SAUVLink"/>
+			<look name="sauv_white"/>
+		</link>
+
+		<joint name="ArmLink1Joint" type="revolute">
+			<parent name="Vehicle"/>
+			<child name="ArmLink1"/>
+			<origin rpy="0.0 0.0 0.0" xyz="-0.0705 0.0720 0.0990"/>
+			<axis xyz="1.0 0.0 0.0"/>
+			<limits min="-1.65" max="0.15"/>
+			<damping value="0.05"/>
+		</joint>
+
+		<!-- ====================================================================== -->
+		<!--  Ball dropper baffle (球挡板) & pushrod (零件105)                      -->
+		<!--  Independent joint coupled to the same main servo in the ROS 2 bridge. -->
+		<!-- ====================================================================== -->
+
+		<!-- Baffle plate hinge aligned directly to exact chute axis (-0.2575, +0.0513).
+		     Hinge sits at (-0.2575, +0.0200, +0.1310), flush beneath tube exit (z=+0.125). -->
+		<link name="DropperBaffle" type="box" physics="submerged" buoyant="true">
+			<dimensions xyz="0.056 0.064 0.010"/>
+			<origin rpy="0.0 0.0 0.0" xyz="0.0 0.032 0.0"/>
+			<material name="SAUVLink"/>
+			<look name="sauv_white"/>
+		</link>
+
+		<joint name="DropperBaffleJoint" type="revolute">
+			<parent name="Vehicle"/>
+			<child name="DropperBaffle"/>
+			<origin rpy="0.0 0.0 0.0" xyz="-0.2575 0.0200 0.1310"/>
+			<axis xyz="1.0 0.0 0.0"/>
+			<limits min="-0.10" max="1.65"/>
+			<damping value="0.05"/>
+		</joint>
+
+		<!-- Dropper pushrod (零件105) sliding along X axis -->
+		<link name="DropperPushrod" type="model" physics="submerged" buoyant="true">
+			<visual>
+				<mesh filename="sauv2026/dropper_pushrod.obj" scale="1.0"/>
+				<origin rpy="0.0 0.0 0.0" xyz="0.1605 0.0444 -0.1250"/>
+			</visual>
+			<physical>
+				<mesh filename="sauv2026/tiny_cube.obj" scale="20.0"/>
+				<origin rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.0"/>
+			</physical>
+			<material name="SAUVLink"/>
+			<look name="sauv_white"/>
+		</link>
+
+		<joint name="DropperPushrodJoint" type="prismatic">
+			<parent name="Vehicle"/>
+			<child name="DropperPushrod"/>
+			<origin rpy="0.0 0.0 0.0" xyz="-0.1605 -0.0444 0.1250"/>
+			<axis xyz="1.0 0.0 0.0"/>
+			<limits min="-0.03" max="0.06"/>
+			<damping value="0.1"/>
+		</joint>
+
+		<!-- ====================================================================== -->
+		<!--  Actuators                                                             -->
+		<!-- ====================================================================== -->
+
+		<!-- Servos for the arm linkage (tuned for Featherstone stability) -->
+		<actuator name="ArmLink3Servo" type="servo">
+			<joint name="ArmLink3Joint"/>
+			<controller position_gain="1.0" velocity_gain="0.6" max_torque="0.5" max_velocity="2.5"/>
+			<initial position="0.0"/>
+		</actuator>
+
+		<actuator name="ArmLink2Servo" type="servo">
+			<joint name="ArmLink2Joint"/>
+			<controller position_gain="1.0" velocity_gain="0.6" max_torque="0.5" max_velocity="2.5"/>
+			<initial position="0.0"/>
+		</actuator>
+
+		<actuator name="ArmLink1Servo" type="servo">
+			<joint name="ArmLink1Joint"/>
+			<controller position_gain="1.0" velocity_gain="0.6" max_torque="0.5" max_velocity="2.5"/>
+			<initial position="0.0"/>
+		</actuator>
+
+		<!-- Servos for the dropper baffle & pushrod -->
+		<actuator name="DropperBaffleServo" type="servo">
+			<joint name="DropperBaffleJoint"/>
+			<controller position_gain="1.0" velocity_gain="0.6" max_torque="0.5" max_velocity="3.0"/>
+			<initial position="0.0"/>
+		</actuator>
+
+		<actuator name="DropperPushrodServo" type="servo">
+			<joint name="DropperPushrodJoint"/>
+			<controller position_gain="1.0" velocity_gain="0.6" max_torque="0.5" max_velocity="0.4"/>
+			<initial position="0.0"/>
+		</actuator>
+
+		<!-- Permanent Magnet emulated via Stonefish SuctionCup (bridge keeps it ALWAYS ON) -->
+		<actuator name="PermanentMagnet" type="suction_cup">
+			<link name="ArmMagnet"/>
+			<origin rpy="0.0 -1.5708 0.0" xyz="-0.0250 -0.0340 0.0027"/>
+			<ros_publisher topic="/sauv2026/magnet/state"/>
+			<ros_service topic="/sauv2026/magnet/set_enabled"/>
+		</actuator>
+
+		<!-- Indicator Light (指示灯) controllable via ROS 2 SetBool service -->
+		<light name="IndicatorLight">
+			<specs radius="0.015" cone_angle="180.0" illuminance="120.0"/>
+			<color rgb="0.2 1.0 0.4"/>
+			<link name="Vehicle"/>
+			<origin rpy="0.0 0.0 0.0" xyz="0.3120 -0.1745 -0.0220"/>
+			<ros_service topic="/sauv2026/indicator_light/set_enabled"/>
+		</light>
+
+		<!-- ROS 2 servo feedback (enables virtual-pin tracking so ArmLink1/2/3 stay locked) -->
+		<ros_publisher servos="/sauv2026/servos"/>
+
+		<!-- ROS 2 joint command subscribers (coupled by sauv2026_arm_dropper_bridge.py) -->
+		<ros_joint_subscriber joint_name="ArmLink3Joint" topic="/sauv2026/joint/arm_link3" control_mode="position"/>
+		<ros_joint_subscriber joint_name="ArmLink2Joint" topic="/sauv2026/joint/arm_link2" control_mode="position"/>
+		<ros_joint_subscriber joint_name="ArmLink1Joint" topic="/sauv2026/joint/arm_link1" control_mode="position"/>
+		<ros_joint_subscriber joint_name="DropperBaffleJoint" topic="/sauv2026/joint/dropper_baffle" control_mode="position"/>
+		<ros_joint_subscriber joint_name="DropperPushrodJoint" topic="/sauv2026/joint/dropper_pushrod" control_mode="position"/>
+
+
+		<!-- === Sensors & 6 Thrusters merged from xunyun_dropper.scn === -->
+		<sensor name="dynamics" type="odometry" rate="30.0">
+			<link name="Vehicle"/>
+			<origin rpy="0 0 -2.65359e-06" xyz="0 0 0"/>
+            <!-- 直接向 ROS 发布话题 -->
+			<ros_publisher topic="/auv/odometry"/>
+		</sensor>
+
+        <!-- 深度压力传感器 -->
+		<sensor name="pressure" type="pressure" rate="5.0">
+			<link name="Vehicle"/>
+			<origin rpy="0 0 -2.65359e-06" xyz="-0.24 0.175 -0.2"/>
+			<noise pressure="5.0"/>
+			<ros_publisher topic="/auv/pressure"/>
+		</sensor>
+
+        <!-- DVL：四波束下视，离竖直 30°，方位 45/135/225/315（DVL 斜置，与实机一致） -->
+		<sensor name="dvl" type="dvl" rate="20.0">
+			<history samples="1000"/>
+			<link name="Vehicle"/>
+            <!-- 适配 sauv2026 新车体（车尾 x=-0.293，底面 z=0.125） -->
+			<origin rpy="0 0 0" xyz="-0.18 0 0.145"/>
+			<!-- beam_positive_z=true：波束沿传感器 +z（NED 下即向下）。默认 false 会让波束朝上，
+			     旧配置靠 180° 翻滚补偿，代价是速度系 y/z 翻转 -->
+			<specs beam_angle="30.0" beam_positive_z="true"/> <!-- 波束与传感器 z 轴夹角 -->
+            <!-- 模拟范围: x,y,z方向最大测量速度均为9.0m/s，对地测量高度0.5米到81米 -->
+			<range velocity="9.0 9.0 9.0" altitude_min="0.5" altitude_max="81.0"/>
+            <!-- 对水流层（如果无法打海底，打杂质跟踪水流）的要求 -->
+			<water_layer minimum_layer_size="5.0" boundary_near="10.0" boundary_far="30.0"/>
+			<noise velocity="0.0015" altitude="0.001"/> <!-- 速度及高度白噪声 -->
+            <!-- 将测量数值通过 Topic 发布 -->
+			<ros_publisher topic="/auv/dvl" altitude_topic="/auv/dvl_altitude"/>
+		</sensor>
+
+        <!-- 惯性导航单元 (IMU)，含九轴数据；200 Hz + 噪声注入（对齐 AQUA-SLAM 的 NoiseGyro=1e-3 / NoiseAcc=1e-2） -->
+		<sensor name="imu_filter" type="imu" rate="200.0">
+			<history samples="1000"/>
+			<link name="Vehicle"/>
+			<origin rpy="0 0 -2.65359e-06" xyz="0 0 0"/>
+			<!-- σ = 噪声密度 × √rate：1e-3×√200 = 0.0141 rad/s，1e-2×√200 = 0.1414 m/s² -->
+			<noise angle="0 0 0" angular_velocity="0.0141" linear_acceleration="0.1414"/>
+			<ros_publisher topic="/auv/imu"/>
+		</sensor>
+
+		<sensor name="front_cam_left" type="camera" rate="20.0">
+			<link name="Vehicle"/>
+			<!-- 适配 sauv2026 body_camera.obj (x∈[0.255,0.286], z∈[0.059,0.110])：置于镜头前方零遮挡 -->
+			<origin rpy="1.5708 0 1.5708" xyz="0.295 -0.05 0.085"/>
+			<specs resolution_x="1280" resolution_y="960" horizontal_fov="57.19"/>
+			<ros_publisher topic="/sim/front_cam/left"/>
+		</sensor>
+
+		<sensor name="front_cam_right" type="camera" rate="20.0">
+			<link name="Vehicle"/>
+			<origin rpy="1.5708 0 1.5708" xyz="0.295 0.05 0.085"/>
+			<specs resolution_x="1280" resolution_y="960" horizontal_fov="57.19"/>
+			<ros_publisher topic="/sim/front_cam/right"/>
+		</sensor>
+
+		<!-- 分辨率与实机对齐（2026-09-12 实测录像 /home/origin/recordings）：
+		     前视单目 1280x960（实机 2560x960 stitched），下视单目 1920x1080（实机 3840x1080 stitched）。
+		     horizontal_fov 严格作用于宽度，垂直视场由宽高比推出（Stonefish OpenGLRealCamera）。 -->
+		<sensor name="down_cam_left" type="camera" rate="30.0">
+			<link name="Vehicle"/>
+			<origin rpy="0 0 1.5708" xyz="-0.13 -0.05 0.185"/>
+			<specs resolution_x="1920" resolution_y="1080" horizontal_fov="87.19"/>
+			<ros_publisher topic="/sim/down_cam/left"/>
+		</sensor>
+
+		<sensor name="down_cam_right" type="camera" rate="30.0">
+			<link name="Vehicle"/>
+			<origin rpy="0 0 1.5708" xyz="-0.13 0.05 0.185"/>
+			<specs resolution_x="1920" resolution_y="1080" horizontal_fov="87.19"/>
+			<ros_publisher topic="/sim/down_cam/right"/>
+		</sensor>
+
+		<!-- ====== 线激光器 (line laser / 单线结构光) ======
+		     Stonefish 没有"激光"这类传感器。这里用 type="multibeam" 精确表示**一个光平面**：
+		     引擎源码的注释就是 "raycasting, single plane of beams"，它在传感器 xy 平面内打
+		     steps+1 条射线（Multibeam.cpp:45），打到海床上就是**一根线**。与相机的区别是它
+		     直接给出射线的三维距离（真值），不经过渲染，所以 console(无头) 模式也能跑。
+
+		     安装（FRD 机体系：x 前 / y 右舷 / z 下）：
+		       * 垂直向下：扇形中心射线 = 机体 +z
+		       * 线沿机体 y 轴（横跨航向；随 AUV 前进扫出海床剖面）：扇形平面 = 机体 y-z 平面
+		         故传感器 x 轴 = 机体 +z、y 轴 = 机体 +y、z 轴 = 机体 -x
+		         => <origin rpy="0 -1.5708 0">（纯俯仰 -90°），R_b_s = [[0,0,-1],[0,1,0],[1,0,0]]
+		       * x=+0.05：在下视双目（x=-0.13）前方 0.18 m。垂直向下的光平面与下视相机光轴
+		         **平行**，单目三角化因此是退化的（见 docs/frames/extrinsics_reference.md）；
+		         前移 0.18 m 是给将来"相机看条纹"留一条基线，本传感器的三维点不依赖相机。
+		       * z=+0.19：机体中心线最低面在 z≈0.18（InsBasePlate），两侧板底到 z=0.21
+		         （y=±0.18 的薄壁）。fov/2=43.6° 的射线在 y=±0.18 处已降到 z≈0.37，
+		         从侧板下方通过 —— 对全部 5726 个机体三角面离线求交验证过无自遮挡。
+		         <range distance_min="0.3"> 再加一道保护：射线从 0.3 m 外才起算。
+		     fov=87.19 与下视相机水平 FOV 相同；steps=959 => 960 条射线，在 3 m 站高上
+		     采样间隔约 4.8 mm（下视 1920 px 在同一高度约 2.5 mm/px）。
+		     <noise distance="0.002"> 是 2 mm 测距白噪声（真实线激光条纹提取+标定的量级）；
+		     要无噪声真值就改成 0.0。引擎在 historyLength<0 时仍保留最后一条样本
+		     （ScalarSensor::AddSampleToHistory），所以这里不需要 <history>。
+		-->
+		<sensor name="line_laser" type="multibeam" rate="30.0">
+			<link name="Vehicle"/>
+			<origin rpy="0 -1.5708 0" xyz="0.05 0 0.19"/>
+			<specs fov="87.19" steps="959"/>
+			<range distance_min="0.3" distance_max="15.0"/>
+			<noise distance="0.002"/>
+			<!-- 引擎发 LaserScan；三维点由 uv_sim 的 laser_sim 节点换算成 PointCloud2 -->
+			<ros_publisher topic="/auv/laser_scan"/>
+		</sensor>
+
+		<!-- ====== 执行机构 / 推进器 (Actuators/Thrusters) ====== -->
+
+		<actuator name="Thruster0" type="thruster">
+			<link name="Vehicle"/>
+            <!-- 适配 sauv2026 body_thrusters.obj 右后矢量推真实中心 -->
+			<origin rpy="0 0 0.780003" xyz="-0.2321 0.1306 0.0222"/>
+            <!-- 最大设定点 (归一控制量 -1到1 被缩放为真实的物理转速) -->
+			<specs max_setpoint="${1000.0/60.0*2.0*pi}" inverted_setpoint="false" normalized_setpoint="true"/>
+            <!-- 螺旋桨尺寸和模型 -->
+			<propeller diameter="0.1" right="true">
+				<mesh filename="propeller.obj" scale="0.35" />
+				<material name="Neutral" />
+				<look name="propeller" />
+			</propeller>
+            <!-- 电机闭环动态响应 PI 调参参数 (模拟真实螺旋桨响应并非瞬间达到目标转速) -->
+			<rotor_dynamics type="mechanical_pi">
+				<rotor_inertia value="0.05"/>
+				<kp value="1.0"/>
+				<ki value="0.5"/>
+				<ilimit value="2.0"/>
+			</rotor_dynamics>
+            <!-- 推力模型设定：从转速映射到推力和扭矩 (CT计算参数) -->
+			<thrust_model type="fluid_dynamics">
+				<thrust_coeff forward="1" reverse="1"/>
+				<torque_coeff value="0.05"/>
+			</thrust_model>
+		</actuator>
+
+		<actuator name="Thruster1" type="thruster">
+			<link name="Vehicle"/>
+            <!-- 适配 sauv2026 body_thrusters.obj 左后矢量推真实中心 -->
+			<origin rpy="0 0 -0.780003" xyz="-0.2321 -0.1306 0.0222"/>
+            <!-- 最大设定点 (归一控制量 -1到1 被缩放为真实的物理转速) -->
+			<specs max_setpoint="${1000.0/60.0*2.0*pi}" inverted_setpoint="true" normalized_setpoint="true"/>
+            <!-- 螺旋桨尺寸和模型 -->
+			<propeller diameter="0.1" right="false">
+				<mesh filename="propeller.obj" scale="0.35" />
+				<material name="Neutral" />
+				<look name="propeller" />
+			</propeller>
+            <!-- 电机闭环动态响应 PI 调参参数 (模拟真实螺旋桨响应并非瞬间达到目标转速) -->
+			<rotor_dynamics type="mechanical_pi">
+				<rotor_inertia value="0.05"/>
+				<kp value="1.0"/>
+				<ki value="0.5"/>
+				<ilimit value="2.0"/>
+			</rotor_dynamics>
+            <!-- 推力模型设定：从转速映射到推力和扭矩 (CT计算参数) -->
+			<thrust_model type="fluid_dynamics">
+				<thrust_coeff forward="1" reverse="1"/>
+				<torque_coeff value="0.05"/>
+			</thrust_model>
+		</actuator>
+
+		<actuator name="Thruster2" type="thruster">
+			<link name="Vehicle"/>
+			<!-- 适配 sauv2026 body_thrusters.obj 左中垂推真实中心 -->
+			<origin rpy="0 -1.5708 -2.65359e-06" xyz="0.0250 -0.1422 0.0061"/>
+            <!-- 最大设定点 (归一控制量 -1到1 被缩放为真实的物理转速) -->
+			<specs max_setpoint="${1000.0/60.0*2.0*pi}" inverted_setpoint="false" normalized_setpoint="true"/>
+            <!-- 螺旋桨尺寸和模型 -->
+			<propeller diameter="0.1" right="true">
+				<mesh filename="propeller.obj" scale="0.35" />
+				<material name="Neutral" />
+				<look name="propeller" />
+			</propeller>
+            <!-- 电机闭环动态响应 PI 调参参数 (模拟真实螺旋桨响应并非瞬间达到目标转速) -->
+			<rotor_dynamics type="mechanical_pi">
+				<rotor_inertia value="0.05"/>
+				<kp value="1.0"/>
+				<ki value="0.5"/>
+				<ilimit value="2.0"/>
+			</rotor_dynamics>
+            <!-- 推力模型设定：从转速映射到推力和扭矩 (CT计算参数) -->
+			<thrust_model type="fluid_dynamics">
+				<thrust_coeff forward="1" reverse="1"/>
+				<torque_coeff value="0.05"/>
+			</thrust_model>
+		</actuator>
+
+		<actuator name="Thruster3" type="thruster">
+			<link name="Vehicle"/>
+			<!-- 适配 sauv2026 body_thrusters.obj 右中垂推真实中心 -->
+			<origin rpy="0 -1.5708 -2.65359e-06" xyz="0.0250 0.1422 0.0061"/>
+            <!-- 最大设定点 (归一控制量 -1到1 被缩放为真实的物理转速) -->
+			<specs max_setpoint="${1000.0/60.0*2.0*pi}" inverted_setpoint="true" normalized_setpoint="true"/>
+            <!-- 螺旋桨尺寸和模型 -->
+			<propeller diameter="0.1" right="false">
+				<mesh filename="propeller.obj" scale="0.35" />
+				<material name="Neutral" />
+				<look name="propeller" />
+			</propeller>
+            <!-- 电机闭环动态响应 PI 调参参数 (模拟真实螺旋桨响应并非瞬间达到目标转速) -->
+			<rotor_dynamics type="mechanical_pi">
+				<rotor_inertia value="0.05"/>
+				<kp value="1.0"/>
+				<ki value="0.5"/>
+				<ilimit value="2.0"/>
+			</rotor_dynamics>
+            <!-- 推力模型设定：从转速映射到推力和扭矩 (CT计算参数) -->
+			<thrust_model type="fluid_dynamics">
+				<thrust_coeff forward="1" reverse="1"/>
+				<torque_coeff value="0.05"/>
+			</thrust_model>
+		</actuator>
+
+		<actuator name="Thruster4" type="thruster">
+			<link name="Vehicle"/>
+            <!-- 适配 sauv2026 body_thrusters.obj 右前矢量推真实中心 -->
+			<origin rpy="0 0 2.356" xyz="0.2221 0.1306 0.0222"/>
+            <!-- 最大设定点 (归一控制量 -1到1 被缩放为真实的物理转速) -->
+			<specs max_setpoint="${1000.0/60.0*2.0*pi}" inverted_setpoint="false" normalized_setpoint="true"/>
+            <!-- 螺旋桨尺寸和模型 -->
+			<propeller diameter="0.1" right="true">
+				<mesh filename="propeller.obj" scale="0.35" />
+				<material name="Neutral" />
+				<look name="propeller" />
+			</propeller>
+            <!-- 电机闭环动态响应 PI 调参参数 (模拟真实螺旋桨响应并非瞬间达到目标转速) -->
+			<rotor_dynamics type="mechanical_pi">
+				<rotor_inertia value="0.05"/>
+				<kp value="1.0"/>
+				<ki value="0.5"/>
+				<ilimit value="2.0"/>
+			</rotor_dynamics>
+            <!-- 推力模型设定：从转速映射到推力和扭矩 (CT计算参数) -->
+			<thrust_model type="fluid_dynamics">
+				<thrust_coeff forward="1" reverse="1"/>
+				<torque_coeff value="0.05"/>
+			</thrust_model>
+		</actuator>
+
+		<actuator name="Thruster5" type="thruster">
+			<link name="Vehicle"/>
+            <!-- 适配 sauv2026 body_thrusters.obj 左前矢量推真实中心 -->
+			<origin rpy="0 0 -2.356" xyz="0.2221 -0.1306 0.0222"/>
+            <!-- 最大设定点 (归一控制量 -1到1 被缩放为真实的物理转速) -->
+			<specs max_setpoint="${1000.0/60.0*2.0*pi}" inverted_setpoint="true" normalized_setpoint="true"/>
+            <!-- 螺旋桨尺寸和模型 -->
+			<propeller diameter="0.1" right="false">
+				<mesh filename="propeller.obj" scale="0.35" />
+				<material name="Neutral" />
+				<look name="propeller" />
+			</propeller>
+            <!-- 电机闭环动态响应 PI 调参参数 (模拟真实螺旋桨响应并非瞬间达到目标转速) -->
+			<rotor_dynamics type="mechanical_pi">
+				<rotor_inertia value="0.05"/>
+				<kp value="1.0"/>
+				<ki value="0.5"/>
+				<ilimit value="2.0"/>
+			</rotor_dynamics>
+            <!-- 推力模型设定：从转速映射到推力和扭矩 (CT计算参数) -->
+			<thrust_model type="fluid_dynamics">
+				<thrust_coeff forward="1" reverse="1"/>
+				<torque_coeff value="0.05"/>
+			</thrust_model>
+		</actuator>
+		
+		
+		<!-- Thruster ROS 2 bridge (shared with uv_sim / uv_control / uv_task) -->
+		<ros_subscriber thrusters="/auv/thrusters_cmd"/>
+		<ros_publisher thrusters="/auv/thrusters_state"/>
+
+		<world_transform rpy="$(arg robot_orientation)" xyz="$(arg robot_position)"/>
+	</robot>
+</scenario>

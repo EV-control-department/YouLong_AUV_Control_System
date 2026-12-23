@@ -27,15 +27,23 @@
 #   那种测试最后会被人删掉而不是被遵守。回退值可以略微滞后。
 # ============================================================================
 
-chassis.pid.pos.x: {kp: 800.0, ki: 130.0, kd: 160.0, i_limit: 1000.0}
-chassis.pid.pos.y: {kp: 600.0, ki: 120.0, kd: 120.0, i_limit: 1000.0}
-chassis.pid.pos.z: {kp: 4500.0, ki: 650.0, kd: 500.0, i_limit: 5500.0, z_thrust_ff: 0.0}
-chassis.pid.pos.yaw: {kp: 5.0, ki: 0.3, kd: 0.0, i_limit: 20.0}
+# 2026-12-23 sauv2026 4-DOF 全串级 PID 参数 (对齐 third_party/AUV_zit6_cmake/CascadeController.cpp)：
+#   - 位置外环（纯 P，防积分饱和与 D-kick）：
+#       x/y/z 误差(m, 世界系) -> 目标速度(m/s, 限幅 0.8/0.6/0.5) -> 旋转至机体系
+#       yaw 误差(deg) -> 目标角速度(deg/s, 限幅 ±45)
+#   - 速度内环（PI/PID -> 4-DOF 归一化前力/力矩，MAX_THRUST_SIL=1000）：
+#       vel.x / vel.y / vel.z / pos.yaw_rate
+#   - 垂推悬停浮力前馈 z_thrust_ff=380.0 已移至内环 vel.z（避免污染外环目标速度）。
+#   - pos.yaw_rate 由引起 ±15° 极限环震荡的 kp=10.0/kd=0.25 回调至 kp=4.5/kd=0.05。
+chassis.pid.pos.x: {kp: 1.0, ki: 0.0, kd: 0.0, i_limit: 0.3}
+chassis.pid.pos.y: {kp: 1.0, ki: 0.0, kd: 0.0, i_limit: 0.2}
+chassis.pid.pos.z: {kp: 1.5, ki: 0.0, kd: 0.0, i_limit: 0.2, z_thrust_ff: 0.0}
+chassis.pid.pos.yaw: {kp: 3.0, ki: 0.0, kd: 0.0, i_limit: 20.0}
 
 # yaw 串级的内环；此前不在参数服务里，既读不到也调不了，现已纳入
-chassis.pid.pos.yaw_rate: {kp: 5.3, ki: 0.0, kd: 0.15, i_limit: 6.0}
+chassis.pid.pos.yaw_rate: {kp: 4.5, ki: 0.0, kd: 0.05, i_limit: 6.0}
 
-chassis.pid.vel.x: {kp: 600.0, ki: 50.0, kd: 10.0, i_limit: 500.0}                       # * kp 由 300 更正为实际生效的 600
-chassis.pid.vel.y: {kp: 300.0, ki: 50.0, kd: 10.0, i_limit: 500.0}
-chassis.pid.vel.z: {kp: 9000000.0, ki: 3000.0, kd: 50.0, i_limit: 500.0, z_thrust_ff: 0.0}
+chassis.pid.vel.x: {kp: 1200.0, ki: 100.0, kd: 10.0, i_limit: 2.0}
+chassis.pid.vel.y: {kp: 1200.0, ki: 100.0, kd: 10.0, i_limit: 2.0}
+chassis.pid.vel.z: {kp: 1500.0, ki: 150.0, kd: 20.0, i_limit: 2.0, z_thrust_ff: 380.0}
 chassis.pid.vel.yaw: {kp: 35.0, ki: 20.0, kd: 2.0, i_limit: 300.0}

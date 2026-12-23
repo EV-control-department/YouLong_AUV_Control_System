@@ -18,6 +18,8 @@ import numpy as np
 import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from std_msgs.msg import String
 
 from uv_msgs.msg import DetectionArray, ObjectPosition, ObjectPositionArray, PoseInfo
 from uv_perception.localization_quality import localization_geometry
@@ -96,19 +98,31 @@ def _euler_to_rotation_matrix(rx_deg: float, ry_deg: float, rz_deg: float) -> np
     return R
 
 
+LABEL_ALIASES = {
+    'red_drum': 'red_drump',
+    'blue_drum': 'blue_drump',
+}
 RED_DRUM_NAMES = frozenset({'red_drump', 'red_drum'})
 BLUE_DRUM_NAMES = frozenset({'blue_drump', 'blue_drum'})
 
+# 默认与当前 SAUVC 模型 (SAUVC_2027_yolo11n.pt / SAUVC_sim52.pt / SAUVC_sim4302.pt)
+# 的 model.names 严格一致；使用其它模型 (如 SAUVC_yolo11n_seg.pt 或 WUURC) 时
+# 通过 ROS 参数 class_names_json 或环境变量 AUV_CLASS_NAMES_JSON 覆盖。
 CLASS_NAMES = {
-    0: "arrow", 1: "basket", 2: "green_sector",
-    3: "pipe", 4: "red_sector", 5: "square",
-    6: "start", 7: "triangle", 8: "yellow_sector",
+    0: "blue_drump",
+    1: "blue_stick",
+    2: "gate_green_stick",
+    3: "gate_red_stick",
+    4: "red_drump",
+    5: "red_stick",
+    6: "yellow_flag",
+    7: "yellow_stick",
 }
 
 # Class IDs that may appear multiple times in the same scene.
 # Only these use angle-based instance matching; all others always go to instance 0.
-# 实机模型顺序: arrow=0, triangle=7, square=5
-MULTI_INSTANCE_CLASSES = {0, 7, 5}   # arrow, triangle, square
+# SAUVC 2027 场景只有 red_drump (id=4) 有多个实例 (3 个红桶)。
+MULTI_INSTANCE_CLASSES = {4}   # red_drump
 
 
 class PositionNode(Node):
@@ -219,18 +233,8 @@ class PositionNode(Node):
         # Scene cardinality constraint: in SAUVC exactly one instance exists
         # for every class except red_drump (several red drums).  WUURC keeps
         # its historic multi-instance set.  Can be overridden for test scenes.
-        names = set(self._class_names.values())
-        self._multi_instance_classes = set(MULTI_INSTANCE_CLASSES)
-        red_drum_ids = {
-            cid for cid, cname in self._class_names.items()
-            if cname in RED_DRUM_NAMES
-        }
-        if red_drum_ids and 'gate_red_stick' in names:
-            self._multi_instance_classes = set(red_drum_ids)  # SAUVC red drums, plus optional ball class below
-            for class_id, name in self._class_names.items():
-                if name == 'golf_ball':
-                    self._multi_instance_classes.add(class_id)
-                    self._max_instances_per_class.setdefault(class_id, 3)
+        self._multi_instance_classes = self._derive_multi_instance_classes(
+            self._class_names, self._max_instances_per_class)
         raw_multi = os.environ.get('AUV_MULTI_INSTANCE_CLASSES_JSON', '').strip()
         if raw_multi:
             try:
@@ -241,6 +245,21 @@ class PositionNode(Node):
                     f'bad AUV_MULTI_INSTANCE_CLASSES_JSON, using defaults: {exc}')
         self.get_logger().info(
             f'position multi-instance classes: {sorted(self._multi_instance_classes)}')
+
+        # Auto-sync class mapping from vision node (transient_local QoS).
+        # Explicit class_names_json / AUV_CLASS_NAMES_JSON still wins if supplied.
+        self._explicit_class_names = bool(raw_names)
+        model_classes_qos = QoSProfile(
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
+        self.create_subscription(
+            String,
+            '/perception/model_classes',
+            self._model_classes_cb,
+            model_classes_qos,
+        )
 
         # Precompute focal lengths and centers per camera
         self._cam_params = {}
@@ -274,6 +293,51 @@ class PositionNode(Node):
         self.create_timer(0.1, self._broadcast_objects)  # 10Hz
 
         self.get_logger().info('Position node started')
+
+    @staticmethod
+    def _derive_multi_instance_classes(
+        class_names: dict[int, str],
+        max_instances_per_class: dict[int, int],
+    ) -> set[int]:
+        """Compute multi-instance class IDs from a class-name mapping."""
+        names = set(class_names.values())
+        multi = set(MULTI_INSTANCE_CLASSES)
+        red_drum_ids = {
+            cid for cid, cname in class_names.items()
+            if cname in RED_DRUM_NAMES
+        }
+        if red_drum_ids and 'gate_red_stick' in names:
+            multi = set(red_drum_ids)
+            for class_id, name in class_names.items():
+                if name == 'golf_ball':
+                    multi.add(class_id)
+                    max_instances_per_class.setdefault(class_id, 3)
+        return multi
+
+    def _model_classes_cb(self, msg: String):
+        """Sync class names from vision node unless explicitly overridden."""
+        if self._explicit_class_names:
+            return
+        try:
+            payload = json.loads(msg.data)
+            raw_classes = payload.get('classes', {})
+            parsed = {int(k): str(v) for k, v in raw_classes.items()}
+            if not parsed:
+                return
+        except Exception as exc:  # noqa: BLE001
+            self.get_logger().warning(
+                f'Ignored malformed /perception/model_classes payload: {exc}')
+            return
+
+        if parsed != self._class_names:
+            self._class_names = parsed
+            raw_multi = os.environ.get('AUV_MULTI_INSTANCE_CLASSES_JSON', '').strip()
+            if not raw_multi:
+                self._multi_instance_classes = self._derive_multi_instance_classes(
+                    self._class_names, self._max_instances_per_class)
+            self.get_logger().info(
+                f"Synced model classes from vision ({payload.get('model', '?')}): "
+                f"{self._class_names}; multi={sorted(self._multi_instance_classes)}")
 
     def _pose_cb(self, msg: PoseInfo):
         # Append to time-aligned buffer

@@ -38,7 +38,85 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Optional
+from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, unquote, urlparse
+from urllib.request import ProxyHandler, Request, build_opener
+
+_LOCAL_OPENER = build_opener(ProxyHandler({}))
+_VALID_VISION_STREAMS = frozenset({
+    "front",
+    "down",
+    "front_annotated",
+    "down_annotated",
+})
+
+
+def _probe_gortc_status(gortc_port: int, timeout_s: float = 0.4) -> dict:
+    """Check whether local go2rtc gateway is online and list its active streams."""
+    base = f"http://127.0.0.1:{int(gortc_port)}"
+    try:
+        req = Request(f"{base}/api/streams", method="GET")
+        with _LOCAL_OPENER.open(req, timeout=timeout_s) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+        streams = sorted(payload.keys()) if isinstance(payload, dict) else []
+        return {
+            "gortc_online": True,
+            "gortc_port": int(gortc_port),
+            "gortc_streams": streams,
+        }
+    except (HTTPError, URLError, TimeoutError, OSError, ValueError):
+        return {
+            "gortc_online": False,
+            "gortc_port": int(gortc_port),
+            "gortc_streams": [],
+        }
+
+
+def _fetch_vision_status(mjpeg_port: int, timeout_s: float = 0.8) -> dict:
+    """Query vision.py /status (falling back gracefully for older vision processes)."""
+    gortc_port = int(os.environ.get("YOULONG_GORTC_HTTP_PORT", "1984"))
+    gortc_info = _probe_gortc_status(gortc_port)
+    base = f"http://127.0.0.1:{int(mjpeg_port)}"
+    try:
+        req = Request(f"{base}/status", method="GET")
+        with _LOCAL_OPENER.open(req, timeout=timeout_s) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        if isinstance(data, dict):
+            data.setdefault("ok", True)
+            data["online"] = True
+            data["mjpeg_port"] = int(mjpeg_port)
+            data.update(gortc_info)
+            return data
+    except HTTPError as exc:
+        if exc.code == 404:
+            # Older vision.py without /status endpoint, check TCP reachability via /front_annotated headers
+            return {
+                "online": True,
+                "legacy": True,
+                "mjpeg_port": int(mjpeg_port),
+                "model_name": "unknown (legacy vision.py)",
+                "message": "vision.py 在线，但为旧版本（无 /status 接口，重启 vision 后可显示权重/FPS 元数据）",
+                **gortc_info,
+            }
+        return {
+            "online": False,
+            "mjpeg_port": int(mjpeg_port),
+            "error": f"HTTP {exc.code}",
+            **gortc_info,
+        }
+    except (URLError, TimeoutError, OSError, ValueError) as exc:
+        return {
+            "online": False,
+            "mjpeg_port": int(mjpeg_port),
+            "error": str(exc),
+            **gortc_info,
+        }
+    return {
+        "online": False,
+        "mjpeg_port": int(mjpeg_port),
+        "error": "invalid status payload",
+        **gortc_info,
+    }
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
@@ -97,6 +175,13 @@ from session_io import (  # noqa: E402
     render_trajectory_png_bytes,
     resolve_run_path,
     summarize_session,
+)
+from sim_launcher import (
+    SimManager,
+    list_env_presets,
+    list_scenarios,
+    read_tasks_config,
+    write_tasks_config,
 )
 
 
@@ -413,6 +498,7 @@ class WorkbenchHub:
         self._recorder: Optional[SessionRecorder] = None
         self._replay_cache: dict[str, dict] = {}
         self._custom_runs: dict[str, Path] = {}
+        self.sim = SimManager()
 
         self.logs.set_append_hook(self._on_log_entry)
         if record_dir is not None:
@@ -597,6 +683,72 @@ class WorkbenchHub:
             return {"ok": False, "message": "ROS 2 node not connected"}
         return self._cmd_handler(action, payload)
 
+    def start_sim(self, payload: dict) -> dict:
+        base_scenario = str(payload.get("scenario") or "").strip()
+        if not base_scenario:
+            opts = list_scenarios()
+            base_scenario = opts[0] if opts else self.scene_path.name
+        raw_seed = payload.get("seed")
+        seed = None
+        if raw_seed not in (None, "", "none"):
+            seed = int(raw_seed)
+        env_name = str(payload.get("env") or "clear_default").strip()
+        speed = float(payload.get("speed") or 1.0)
+        auto_run = bool(payload.get("auto_run", False))
+        raw_domain = payload.get("domain")
+        domain = int(raw_domain) if raw_domain not in (None, "") else int(self.ros_domain_id)
+        sim_rate = float(payload.get("sim_rate") or 240.0)
+        model_path = str(payload.get("model_path") or "").strip()
+
+        if self._recorder is not None and self._recorder.active:
+            self._recorder.stop()
+        if self._tailer is not None:
+            self._tailer.stop()
+            self._tailer = None
+
+        meta = self.sim.start(
+            base_scenario=base_scenario,
+            seed=seed,
+            env_name=env_name,
+            speed=speed,
+            domain=domain,
+            auto_run=auto_run,
+            sim_rate=sim_rate,
+            model_path=model_path,
+        )
+        scn_path = Path(meta["scenario_path"])
+        try:
+            new_scene = parse_scene(scn_path)
+            with self.lock:
+                self.scene = new_scene
+                self.scene_path = scn_path
+                self.trail_map.clear()
+                self.live_frames.clear()
+                self.objects = []
+                self.pose = None
+        except Exception as exc:  # noqa: BLE001
+            self.logs.append("workbench", LEVEL_WARN, f"parse_scene failed: {exc}")
+
+        self.launch_log = Path(meta["log_path"])
+        self._tailer = LaunchLogTailer(self.launch_log, self.logs)
+        self.start_recording(Path(meta["run_dir"]), record_rosbag=False)
+        self.logs.append(
+            "workbench",
+            LEVEL_INFO,
+            f"Sim started: scenario={meta['scenario']} seed={seed} env={env_name} speed={speed}x auto_run={auto_run}",
+        )
+        return {"ok": True, "sim": meta}
+
+    def stop_sim(self) -> dict:
+        if self._tailer is not None:
+            self._tailer.stop()
+            self._tailer = None
+        if self._recorder is not None and self._recorder.active:
+            self._recorder.stop()
+        meta = self.sim.stop()
+        self.logs.append("workbench", LEVEL_INFO, "Simulation stopped cleanly.")
+        return {"ok": True, "sim": meta}
+
     def snapshot(self) -> dict:
         now_mono = time.monotonic()
         now_wall = time.time()
@@ -660,6 +812,10 @@ class WorkbenchHub:
             self._tailer.stop()
         if self._recorder is not None and self._recorder.active:
             self._recorder.stop()
+        try:
+            self.sim.stop()
+        except Exception:  # noqa: BLE001
+            pass
 
     def _demo_loop(self) -> None:
         demo_nodes = [
@@ -1100,6 +1256,28 @@ def make_handler(hub: WorkbenchHub, html_path: Path):
                 self._send_json(hub.snapshot())
                 return
 
+            if path == "/api/vision/status":
+                self._send_json(_fetch_vision_status(hub.mjpeg_port))
+                return
+
+            if path.startswith("/api/vision/snapshot/"):
+                stream_name = path[len("/api/vision/snapshot/"):].strip("/")
+                if stream_name not in _VALID_VISION_STREAMS:
+                    self._send_json({"ok": False, "error": "invalid stream"}, status=400)
+                    return
+                upstream_url = f"http://127.0.0.1:{int(hub.mjpeg_port)}/snapshot/{stream_name}"
+                try:
+                    req = Request(upstream_url, method="GET")
+                    with _LOCAL_OPENER.open(req, timeout=2.0) as resp:
+                        body = resp.read()
+                    self._send_bytes(body, "image/jpeg")
+                except (HTTPError, URLError, TimeoutError, OSError) as exc:
+                    self._send_json(
+                        {"ok": False, "error": f"snapshot unavailable: {exc}", "stream": stream_name},
+                        status=503,
+                    )
+                return
+
             if path == "/api/logs":
                 node = (qs.get("node") or ["__all__"])[0]
                 since = int((qs.get("since") or ["0"])[0] or 0)
@@ -1149,6 +1327,27 @@ def make_handler(hub: WorkbenchHub, html_path: Path):
 
             if path == "/api/runs":
                 self._send_json({"runs": hub.list_runs()})
+                return
+
+            if path == "/api/sim/options":
+                self._send_json({
+                    "scenarios": list_scenarios(),
+                    "envs": list_env_presets(),
+                    "sim": hub.sim.status(),
+                })
+                return
+
+            if path == "/api/sim/status":
+                self._send_json(hub.sim.status())
+                return
+
+            if path == "/api/tasks/config":
+                try:
+                    self._send_json(
+                        read_tasks_config(hub.tasks_config) if hub.tasks_config else read_tasks_config()
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    self._send_json({"ok": False, "message": str(exc)}, status=500)
                 return
 
             # Replay endpoints: /api/runs/<run_id>/<subpath>
@@ -1253,6 +1452,26 @@ def make_handler(hub: WorkbenchHub, html_path: Path):
 
             if parsed.path == "/api/record/stop":
                 self._send_json(hub.stop_recording())
+                return
+
+            if parsed.path == "/api/sim/start":
+                try:
+                    self._send_json(hub.start_sim(payload))
+                except Exception as exc:  # noqa: BLE001
+                    self._send_json({"ok": False, "message": str(exc)}, status=400)
+                return
+
+            if parsed.path == "/api/sim/stop":
+                self._send_json(hub.stop_sim())
+                return
+
+            if parsed.path == "/api/tasks/config":
+                raw_text = str(payload.get("raw", ""))
+                try:
+                    res = write_tasks_config(raw_text)
+                    self._send_json(res)
+                except Exception as exc:  # noqa: BLE001
+                    self._send_json({"ok": False, "message": str(exc)}, status=400)
                 return
 
             if parsed.path == "/api/runs/load":

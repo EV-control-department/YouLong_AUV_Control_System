@@ -1371,15 +1371,30 @@ class BasicMotionNode(Node):
                 BasicMotion.Result.NOT_READY, False,
                 "odom origin not set, call start() first", start_time)
 
-        # Normal ARM needs ten new heartbeats after SetOrigin.
+        # Normal ARM needs ten new heartbeats after SetOrigin; also tolerate brief
+        # sim/sensor odom pauses (< 1.5s) without immediately aborting as "not armed".
         deadline = time.monotonic() + 3.0
-        while not self.status.is_armed and time.monotonic() < deadline and not self._is_interrupted():
+        while ((not self.status.is_armed or not self._fresh_pose())
+               and time.monotonic() < deadline and not self._is_interrupted()):
             time.sleep(0.02)
-        if (self._is_interrupted() or not self._fresh_pose() or not self._origin_generation or not self.status.is_armed
-                or time.monotonic() - self._status_at > 1.0):
+        if self._is_interrupted():
             goal_handle.abort()
             return self._make_result(BasicMotion.Result.NOT_READY, False,
-                                     "waiting for valid odom and ARM", start_time)
+                                     "waiting for valid odom and ARM (interrupted)", start_time)
+        if not self._origin_generation or not self.status.is_armed:
+            goal_handle.abort()
+            return self._make_result(BasicMotion.Result.NOT_READY, False,
+                                     "waiting for valid odom and ARM (not armed)", start_time)
+        if not self._fresh_pose():
+            age = time.monotonic() - self._sample_at if self._pose_received else float('inf')
+            goal_handle.abort()
+            return self._make_result(BasicMotion.Result.NOT_READY, False,
+                                     f"waiting for valid odom and ARM (odom stale {age:.2f}s)", start_time)
+        if time.monotonic() - self._status_at > 1.0:
+            age = time.monotonic() - self._status_at
+            goal_handle.abort()
+            return self._make_result(BasicMotion.Result.NOT_READY, False,
+                                     f"waiting for valid odom and ARM (status stale {age:.2f}s)", start_time)
         if (not all(map(math.isfinite, req.target)) or
                 (req.cmd_type in (BasicMotion.Goal.BFORCE, BasicMotion.Goal.WFORCE)
                  and any(abs(v) > 1.0 for v in req.target))):

@@ -120,6 +120,23 @@ _KF_GATE_MIN_M = 0.80        # 新息门限最小值 (m)，直接拒收浑水偶
 _KF_GATE_SIGMA = 3.0         # 新息门限 σ 倍数
 _KF_RESET_STREAK = 5         # 连续离群达到此次数时，判定旧锁定为误检并重置到新簇
 
+# ── 圆滑对门参数（非 PID：提前锁门 → 朝门前进 → 边横移边转正 → 精对准穿门）──
+_SMOOTH_APPROACH_ENABLED = False     # 是否启用圆滑对门（tasks.json 默认 true，单测默认关）
+_SMOOTH_EARLY_LOCK_MIN_COUNT = 2     # 提前锁门所需的最小有效三角测距观测数
+_SMOOTH_EARLY_LOCK_WAIT_S = 1.0      # 进入任务后原地收集早期观测时长 (s)
+_SMOOTH_ADVANCE_STEP_M = 0.45        # 朝门推进单步距离 (m)
+_SMOOTH_ADVANCE_MAX_STEPS = 12       # 朝门推进最大步数
+_SMOOTH_MAX_BEARING_DEG = 40.0       # 朝门前进阶段允许的最大偏航角幅值 (deg)
+_SMOOTH_TRANSITION_DIST_M = 3.5      # 距估算门中心 x 小于此值时开始边横移边转正 (m)
+_SMOOTH_BLEND_STEPS = 6              # 边横移边转正的平滑插值步数
+_SMOOTH_BLEND_INTERVAL_S = 0.25      # 插值步间等待时长 (s)
+_SMOOTH_STEP_TIMEOUT = 12.0          # 单步圆滑移动超时 (s)
+_SMOOTH_PRE_ALIGN_YAW_DEG = 0.0      # 转正后的穿门预备偏航角 (deg)
+
+
+def _wrap_angle_deg(angle_deg: float) -> float:
+    return (angle_deg + 180.0) % 360.0 - 180.0
+
 
 class GatePasser:
     """SAUVC 导航门搜索、前视三角测距对准 Y、并直行穿门子任务。"""
@@ -327,6 +344,39 @@ class GatePasser:
         )
         self._use_static_kalman = bool(
             self._params.get('use_static_kalman', _USE_STATIC_KALMAN)
+        )
+        self._smooth_approach_enabled = bool(
+            self._params.get('smooth_approach_enabled', _SMOOTH_APPROACH_ENABLED)
+        )
+        self._smooth_early_lock_min_count = max(
+            1, int(self._params.get('smooth_early_lock_min_count', _SMOOTH_EARLY_LOCK_MIN_COUNT))
+        )
+        self._smooth_early_lock_wait_s = max(
+            0.0, float(self._params.get('smooth_early_lock_wait_s', _SMOOTH_EARLY_LOCK_WAIT_S))
+        )
+        self._smooth_advance_step_m = max(
+            0.1, float(self._params.get('smooth_advance_step_m', _SMOOTH_ADVANCE_STEP_M))
+        )
+        self._smooth_advance_max_steps = max(
+            1, int(self._params.get('smooth_advance_max_steps', _SMOOTH_ADVANCE_MAX_STEPS))
+        )
+        self._smooth_max_bearing_deg = abs(float(
+            self._params.get('smooth_max_bearing_deg', _SMOOTH_MAX_BEARING_DEG)
+        ))
+        self._smooth_transition_dist_m = max(
+            1.0, float(self._params.get('smooth_transition_dist_m', _SMOOTH_TRANSITION_DIST_M))
+        )
+        self._smooth_blend_steps = max(
+            1, int(self._params.get('smooth_blend_steps', _SMOOTH_BLEND_STEPS))
+        )
+        self._smooth_blend_interval_s = max(
+            0.0, float(self._params.get('smooth_blend_interval_s', _SMOOTH_BLEND_INTERVAL_S))
+        )
+        self._smooth_step_timeout = max(
+            1.0, float(self._params.get('smooth_step_timeout', _SMOOTH_STEP_TIMEOUT))
+        )
+        self._smooth_pre_align_yaw_deg = float(
+            self._params.get('smooth_pre_align_yaw_deg', _SMOOTH_PRE_ALIGN_YAW_DEG)
         )
         self._target_filter = StaticTargetFilter(
             base_std_m=float(self._params.get('kf_base_std_m', _KF_BASE_STD_M)),
@@ -977,6 +1027,132 @@ class GatePasser:
         )
         return True
 
+    def _update_filter_from_stereo(self):
+        """采集一帧前视双目/单柱三角测距，喂入 StaticTargetFilter 并返回当前估计。"""
+        pt = self._triangulate_gate_center()
+        if pt is None:
+            return None
+        rx, ry = self._current_xy()
+        dist = math.hypot(pt[0] - rx, pt[1] - ry)
+        self._target_filter.update(pt, dist)
+        est = self._target_filter.estimate
+        return est if est is not None else pt
+
+    def _smooth_approach_gate(
+        self, start_x: float, fixed_z: float, target_yaw: float
+    ) -> tuple[bool, float, float]:
+        """非 PID 圆滑对门：提前锁门 → 朝门前进 → 过渡区边横移边转正。
+
+        Returns:
+            (locked_and_aligned, current_x, advance_offset_m)
+            若早期未锁定门则返回 (False, start_x, 0.0)，由 execute() 回退常规搜索。
+        """
+        t_end = self._clock() + self._smooth_early_lock_wait_s
+        while not self._is_cancelled():
+            self._update_filter_from_stereo()
+            if self._target_filter.count >= self._smooth_early_lock_min_count:
+                break
+            if self._clock() >= t_end:
+                break
+            self._sleep(0.05)
+
+        est = self._target_filter.estimate
+        if (
+            self._is_cancelled()
+            or self._target_filter.count < self._smooth_early_lock_min_count
+            or est is None
+        ):
+            return False, start_x, 0.0
+
+        cur_x, cur_y = self._current_xy()
+        cur_yaw = float(getattr(self._node, '_cmd_yaw', target_yaw))
+        est_x, est_y = est[0], est[1]
+        self._logger.info(
+            f'GatePasser: smooth approach locked gate at '
+            f'({est_x:.2f}, {est_y:.2f}), n={self._target_filter.count}'
+        )
+
+        # 阶段 B：朝估算门中心转向并小步推进（纯几何方位 + 卡尔曼估计，非像素 PID）
+        for step_idx in range(self._smooth_advance_max_steps):
+            if self._is_cancelled():
+                return False, cur_x, max(0.0, cur_x - start_x)
+            self._update_filter_from_stereo()
+            est = self._target_filter.estimate
+            if est is None:
+                break
+            est_x, est_y = est[0], est[1]
+            dist_x = est_x - cur_x
+            if dist_x <= self._smooth_transition_dist_m:
+                self._logger.info(
+                    f'GatePasser: reached transition zone (dx={dist_x:.2f}m '
+                    f'<= {self._smooth_transition_dist_m:.2f}m), blending to gate yaw'
+                )
+                break
+            bearing = _wrap_angle_deg(math.degrees(math.atan2(est_y - cur_y, dist_x)))
+            bearing = max(-self._smooth_max_bearing_deg, min(self._smooth_max_bearing_deg, bearing))
+            step_dx = min(self._smooth_advance_step_m, dist_x - self._smooth_transition_dist_m)
+            bearing_rad = math.radians(bearing)
+            next_x = cur_x + step_dx * math.cos(bearing_rad)
+            next_y = cur_y + step_dx * math.sin(bearing_rad)
+            ok, msg = self._node._send_action_goal(
+                BasicMotion.Goal.SET,
+                [next_x, next_y, fixed_z, bearing],
+                'xyrz',
+                timeout=self._smooth_step_timeout,
+                quiet=True,
+                update_only=True,
+            )
+            if not ok:
+                self._logger.warn(
+                    f'GatePasser: smooth advance step {step_idx + 1} failed: {msg}'
+                )
+                break
+            self._node._cmd_x = next_x
+            self._node._cmd_y = next_y
+            self._node._cmd_yaw = bearing
+            cur_x, cur_y, cur_yaw = next_x, next_y, bearing
+            if self._smooth_blend_interval_s > 0.0:
+                self._sleep(self._smooth_blend_interval_s)
+
+        # 阶段 C：一边横移到估算门 y，一边平滑旋转到穿门预备 yaw（默认 0°）
+        blend_start_y = cur_y
+        blend_start_yaw = cur_yaw
+        yaw_delta = _wrap_angle_deg(target_yaw - blend_start_yaw)
+        for k in range(1, self._smooth_blend_steps + 1):
+            if self._is_cancelled():
+                return False, cur_x, max(0.0, cur_x - start_x)
+            self._update_filter_from_stereo()
+            est = self._target_filter.estimate
+            if est is None:
+                break
+            est_x, est_y = est[0], est[1]
+            frac = float(k) / float(self._smooth_blend_steps)
+            blend_y = blend_start_y + frac * (est_y - blend_start_y)
+            blend_yaw = _wrap_angle_deg(blend_start_yaw + frac * yaw_delta)
+            ok, msg = self._node._send_action_goal(
+                BasicMotion.Goal.SET,
+                [cur_x, blend_y, fixed_z, blend_yaw],
+                'yrz',
+                timeout=self._smooth_step_timeout,
+                quiet=True,
+                update_only=True,
+            )
+            if not ok:
+                self._logger.warn(f'GatePasser: smooth blend step {k} failed: {msg}')
+                break
+            self._node._cmd_y = blend_y
+            self._node._cmd_yaw = blend_yaw
+            cur_y, cur_yaw = blend_y, blend_yaw
+            if self._smooth_blend_interval_s > 0.0:
+                self._sleep(self._smooth_blend_interval_s)
+
+        advance_offset = max(0.0, cur_x - start_x)
+        self._logger.info(
+            f'GatePasser: smooth approach done -> pose=({cur_x:.2f}, {cur_y:.2f}, '
+            f'yaw={cur_yaw:.1f}°), advance_offset={advance_offset:.2f}m'
+        )
+        return True, cur_x, advance_offset
+
     # ── 主执行入口 ─────────────────────────────────────────────────────────
 
     def execute(self) -> bool:
@@ -987,6 +1163,21 @@ class GatePasser:
         fixed_yaw = float(self._node._cmd_yaw)
         advance_offset = 0.0
         self._target_filter.reset()
+
+        if self._smooth_approach_enabled:
+            target_yaw = self._smooth_pre_align_yaw_deg
+            ok_smooth, aligned_x, smooth_offset = self._smooth_approach_gate(
+                base_x, fixed_z, target_yaw
+            )
+            if self._is_cancelled():
+                return False
+            if ok_smooth:
+                return self._pass_through_gate(
+                    aligned_x, fixed_z, target_yaw, advance_offset=smooth_offset
+                )
+            self._logger.info(
+                'GatePasser: smooth approach did not lock early, falling back to sweep search'
+            )
 
         for attempt in range(self._search_retry_max_advances + 1):
             cur_x = base_x + advance_offset

@@ -32,6 +32,7 @@ import numpy as np
 import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import Image
 from std_msgs.msg import Header, Int32MultiArray, String
 from uv_perception.gate_evidence import image_gate_evidence
@@ -95,10 +96,92 @@ GORTC_HTTP_PORT = int(os.environ.get('YOULONG_GORTC_HTTP_PORT', '1984'))
 VISION_MJPEG_PORT = int(os.environ.get('YOULONG_MJPEG_PORT', '8090'))
 GORTC_EXECUTABLE = 'go2rtc'
 STREAM_ANNOTATED = True              # 通过 go2rtc 额外提供带检测框的视频
+STREAM_JPEG_QUALITY = 45             # MJPEG JPEG 编码质量 (30..95)
+STREAM_MAX_FPS = 8.0                 # 单路 MJPEG 推流编码上限 FPS (0=不限)
+STREAM_MAX_WIDTH = 960               # 推流最大宽度 (0=保持原分辨率；不影响 YOLO 推理分辨率)
 
 # ROS 参数默认值。
 SIM_MODE = False                      # False=V4L2，True=ROS stitched 话题
 SAVE_DATASET = False                  # 是否保存训练数据帧
+
+# 视觉检查流类别配色 (BGR)：常见目标语义配色，其余类别按 class_id 稳定取色
+_CLASS_COLOR_MAP = {
+    'pipe': (0, 165, 255),
+    'red_drump': (48, 48, 255),
+    'red_drum': (48, 48, 255),
+    'red_stick': (80, 80, 255),
+    'gate_red_stick': (40, 40, 240),
+    'red_sector': (60, 60, 235),
+    'blue_drump': (255, 140, 40),
+    'blue_drum': (255, 140, 40),
+    'blue_stick': (255, 190, 60),
+    'gate_green_stick': (60, 225, 80),
+    'green_sector': (70, 220, 70),
+    'yellow_flag': (0, 235, 255),
+    'yellow_stick': (40, 220, 255),
+    'orange_flare': (0, 140, 255),
+}
+_FALLBACK_PALETTE = (
+    (0, 255, 127),
+    (255, 200, 0),
+    (255, 100, 220),
+    (80, 220, 255),
+    (120, 120, 255),
+    (255, 160, 100),
+    (180, 255, 80),
+    (220, 100, 255),
+)
+
+
+def _class_color(class_id: int, name: str) -> tuple:
+    """Return a high-contrast BGR color for a detection class."""
+    key = str(name).strip().lower()
+    if key in _CLASS_COLOR_MAP:
+        return _CLASS_COLOR_MAP[key]
+    return _FALLBACK_PALETTE[abs(int(class_id)) % len(_FALLBACK_PALETTE)]
+
+
+def _draw_hud_panel(img, lines: list, origin=(10, 10)):
+    """Draw a compact semi-transparent dark HUD panel at top-left."""
+    if not lines:
+        return img
+    h, w = img.shape[:2]
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    scale = max(0.45, min(0.68, w / 1600.0))
+    thickness = 1 if scale < 0.58 else 2
+    line_gap = int(round(24 * (scale / 0.55)))
+    pad_x = 10
+    pad_y = 8
+
+    max_tw = 0
+    for text, _color in lines:
+        (tw, _th), _ = cv2.getTextSize(text, font, scale, thickness)
+        if tw > max_tw:
+            max_tw = tw
+
+    x0, y0 = int(origin[0]), int(origin[1])
+    box_w = min(w - x0 - 4, max_tw + pad_x * 2)
+    box_h = min(h - y0 - 4, pad_y * 2 + line_gap * len(lines))
+    if box_w <= 10 or box_h <= 10:
+        return img
+
+    roi = img[y0:y0 + box_h, x0:x0 + box_w]
+    bg = np.zeros_like(roi)
+    bg[:] = (18, 22, 30)
+    cv2.addWeighted(bg, 0.72, roi, 0.28, 0, roi)
+    cv2.rectangle(img, (x0, y0), (x0 + box_w, y0 + box_h), (120, 180, 230), 1)
+
+    for idx, (text, color) in enumerate(lines):
+        ty = y0 + pad_y + int(round((idx + 0.78) * line_gap))
+        if ty >= y0 + box_h:
+            break
+        cv2.putText(
+            img, text, (x0 + pad_x, ty),
+            font, scale, (0, 0, 0), thickness + 2, cv2.LINE_AA)
+        cv2.putText(
+            img, text, (x0 + pad_x, ty),
+            font, scale, color, thickness, cv2.LINE_AA)
+    return img
 
 
 def _resolve_model_imgsz(model, requested_imgsz: int = 0, default: int = DEFAULT_IMGSZ) -> int:
@@ -148,7 +231,7 @@ def _find_repo_root(start):
 _REPO_ROOT = _find_repo_root(os.path.dirname(os.path.abspath(__file__)))
 DATASET_DIR = (os.path.join(_REPO_ROOT, 'datasets') if _REPO_ROOT
                else '~/.ros/auv_dataset')
-DEFAULT_MODEL_FILENAME = 'WUURC2026_sim_719.pt'
+DEFAULT_MODEL_FILENAME = 'SAUVC_2027_yolo11n.pt'
 
 import ultralytics.utils.loss
 
@@ -202,20 +285,67 @@ class _LineFilterState:
 
 
 class _MjpegHandler(BaseHTTPRequestHandler):
-    """Very small MJPEG source used by go2rtc (and directly by a browser)."""
+    """Lightweight MJPEG, snapshot and status HTTP server for go2rtc and browsers."""
     node = None
 
+    def _send_json(self, payload: dict, status: int = 200):
+        body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+        self.send_response(status)
+        self.send_header('Content-Type', 'application/json; charset=utf-8')
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Access-Control-Allow-Origin', '*')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self):  # noqa: N802 - required by BaseHTTPRequestHandler
-        stream = self.path.strip('/').split('?', 1)[0]
+        raw_path = self.path.split('?', 1)[0].strip('/')
         valid_streams = {
             'front': ('front', False),
             'down': ('down', False),
             'front_annotated': ('front', True),
             'down_annotated': ('down', True),
         }
+
+        if raw_path == 'status':
+            if self.node is None:
+                self._send_json({'ok': False, 'error': 'vision node not ready'}, 503)
+                return
+            self._send_json(self.node.get_stream_status())
+            return
+
+        if raw_path.startswith('snapshot/'):
+            snap_name = raw_path[len('snapshot/'):]
+            if snap_name not in valid_streams:
+                self.send_error(
+                    404, 'use /snapshot/{front|down|front_annotated|down_annotated}')
+                return
+            camera, annotated = valid_streams[snap_name]
+            if annotated and (self.node is None or not self.node._stream_annotated):
+                self.send_error(404, 'annotated streams are disabled')
+                return
+            payload = (
+                self.node._get_stream_snapshot(camera, annotated)
+                if self.node is not None else None
+            )
+            if payload is None:
+                self.send_error(503, f'no frame available yet for {snap_name}')
+                return
+            self.send_response(200)
+            self.send_header('Content-Type', 'image/jpeg')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Access-Control-Allow-Origin', '*')
+            self.send_header('Content-Length', str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+
+        stream = raw_path
         if stream not in valid_streams:
             self.send_error(
-                404, 'use /front, /down, /front_annotated or /down_annotated')
+                404,
+                'use /front, /down, /front_annotated, /down_annotated, '
+                '/snapshot/<stream> or /status')
             return
         camera, annotated = valid_streams[stream]
         if annotated and (self.node is None or not self.node._stream_annotated):
@@ -224,13 +354,19 @@ class _MjpegHandler(BaseHTTPRequestHandler):
 
         self.send_response(200)
         self.send_header('Cache-Control', 'no-cache, private')
+        self.send_header('Pragma', 'no-cache')
+        self.send_header('Access-Control-Allow-Origin', '*')
         self.send_header('Connection', 'close')
         self.send_header('Content-Type', 'multipart/x-mixed-replace; boundary=frame')
         self.end_headers()
+
+        node = self.node
+        if node is not None:
+            node._adjust_stream_subscriber(camera, annotated, +1)
         try:
             last_sequence = 0
-            while rclpy.ok() and self.node is not None:
-                result = self.node._wait_for_stream_frame(
+            while rclpy.ok() and node is not None:
+                result = node._wait_for_stream_frame(
                     camera, annotated, last_sequence)
                 if result is None:
                     break
@@ -243,6 +379,9 @@ class _MjpegHandler(BaseHTTPRequestHandler):
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
+        finally:
+            if node is not None:
+                node._adjust_stream_subscriber(camera, annotated, -1)
 
     def log_message(self, *_args):
         pass
@@ -283,6 +422,18 @@ class VisionNode(Node):
         self.declare_parameter('stream_annotated', STREAM_ANNOTATED)
         self._stream_annotated = self.get_parameter(
             'stream_annotated').get_parameter_value().bool_value
+        self.declare_parameter('stream_jpeg_quality', STREAM_JPEG_QUALITY)
+        raw_quality = int(self.get_parameter(
+            'stream_jpeg_quality').get_parameter_value().integer_value)
+        self._stream_jpeg_quality = max(30, min(95, raw_quality))
+        self.declare_parameter('stream_max_fps', STREAM_MAX_FPS)
+        raw_max_fps = float(self.get_parameter(
+            'stream_max_fps').get_parameter_value().double_value)
+        self._stream_max_fps = max(0.0, raw_max_fps)
+        self.declare_parameter('stream_max_width', STREAM_MAX_WIDTH)
+        raw_max_width = int(self.get_parameter(
+            'stream_max_width').get_parameter_value().integer_value)
+        self._stream_max_width = max(0, raw_max_width)
         self._mjpeg_port = self.get_parameter(
             'mjpeg_port').get_parameter_value().integer_value
         gortc_port = self.get_parameter(
@@ -341,6 +492,8 @@ class VisionNode(Node):
 
         self.bridge = None
         self._model = None
+        self._model_path = ''
+        self._model_name = 'none'
         self._confidence = raw_conf
         self._requested_imgsz = raw_imgsz
         self._imgsz = raw_imgsz if raw_imgsz > 0 else DEFAULT_IMGSZ
@@ -365,6 +518,32 @@ class VisionNode(Node):
         self._stream_annotated_jpegs = {'front': None, 'down': None}
         self._stream_sequence = {'front': 0, 'down': 0}
         self._stream_annotated_sequence = {'front': 0, 'down': 0}
+        self._stream_subscribers = {
+            ('front', False): 0,
+            ('front', True): 0,
+            ('down', False): 0,
+            ('down', True): 0,
+        }
+        self._stream_last_encode = {
+            ('front', False): 0.0,
+            ('front', True): 0.0,
+            ('down', False): 0.0,
+            ('down', True): 0.0,
+        }
+        self._camera_stats = {
+            cam: {
+                'fps': 0.0,
+                'frames_total': 0,
+                'det_count': 0,
+                'last_frame_ts': 0.0,
+                'last_annotated_ts': 0.0,
+                'last_raw_ts': 0.0,
+                'width': 0,
+                'height': 0,
+                'last_detections': [],
+            }
+            for cam in ('front', 'down')
+        }
         self._stream_condition = threading.Condition(self._stream_lock)
         self._stream_stop = threading.Event()
         self._stream_frame_count = {'front': 0, 'down': 0}
@@ -445,6 +624,15 @@ class VisionNode(Node):
         self.pub_det = {}
         self.pub_gate_evidence = self.create_publisher(String, '/perception/gate_evidence', 10)
         self.pub_instance_geometry = self.create_publisher(String, '/perception/instance_geometry', 10)
+        model_classes_qos = QoSProfile(
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
+        self.pub_model_classes = self.create_publisher(
+            String, '/perception/model_classes', model_classes_qos)
+        self._publish_model_classes()
+        self._undistort_maps: dict[tuple[str, int, int], tuple] = {}
         self.pub_line = {}
         for ch in sorted(self._active_channels):
             self.pub_det[ch] = self.create_publisher(DetectionArray, f'/perception/detection/{ch}', 10)
@@ -558,8 +746,10 @@ class VisionNode(Node):
             candidates.append(os.path.join(get_package_share_directory('uv_perception'), 'bin', 'go2rtc'))
         except Exception:
             pass
-        repo_dir = os.path.abspath(os.path.join(os.path.dirname(os.path.dirname(__file__)), '..', '..', '..'))
-        candidates.append(os.path.join(repo_dir, 'third_party', 'go2rtc', 'go2rtc'))
+        pkg_parent = os.path.abspath(os.path.join(os.path.dirname(os.path.dirname(__file__)), '..', '..'))
+        candidates.append(os.path.join(pkg_parent, '..', '..', 'third_party', 'go2rtc', 'go2rtc'))
+        candidates.append(os.path.join(pkg_parent, '..', 'third_party', 'go2rtc', 'go2rtc'))
+        candidates.append(os.path.expanduser('~/YouLong_AUV_Control_System/third_party/go2rtc/go2rtc'))
         candidates.append('go2rtc')
 
         for candidate in candidates:
@@ -678,6 +868,8 @@ class VisionNode(Node):
 
             if model_path and os.path.exists(model_path):
                 self._model = YOLO(model_path)
+                self._model_path = os.path.abspath(model_path)
+                self._model_name = os.path.basename(model_path)
                 self._imgsz = _resolve_model_imgsz(self._model, self._requested_imgsz, DEFAULT_IMGSZ)
                 self._model_loaded = True
                 self.get_logger().info(f'YOLO model loaded: {model_path}')
@@ -702,6 +894,26 @@ class VisionNode(Node):
             self.get_logger().warn('ultralytics not installed, detection disabled')
         except Exception as e:
             self.get_logger().error(f'Failed to load YOLO model, detection disabled: {e}')
+
+    def _publish_model_classes(self):
+        """Publish loaded YOLO class-id -> name map with transient_local QoS."""
+        pub = getattr(self, 'pub_model_classes', None)
+        if pub is None or self._model is None:
+            return
+        names = getattr(self._model, 'names', None)
+        if names is None:
+            return
+        try:
+            if isinstance(names, dict):
+                mapping = {str(int(k)): str(v) for k, v in names.items()}
+            else:
+                mapping = {str(i): str(v) for i, v in enumerate(names)}
+            pub.publish(String(data=json.dumps({
+                'model': self._model_name,
+                'classes': mapping,
+            })))
+        except Exception as exc:  # noqa: BLE001
+            self.get_logger().warn(f'Failed to publish /perception/model_classes: {exc}')
 
     def _front_img_cb(self, msg: Image):
         self._submit_image(msg, 'front')
@@ -812,7 +1024,13 @@ class VisionNode(Node):
             self._update_stream_frame(camera, cv_img)
 
         if not self._model_loaded:
-            self._update_annotated_stream(camera, cv_img)
+            if self._should_encode_stream(camera, True):
+                hud_frame = cv_img.copy()
+                _draw_hud_panel(hud_frame, [
+                    (f'model=none (detection disabled) | imgsz={self._imgsz} | conf={self._confidence:.2f}', (80, 180, 255)),
+                    (f'{camera} | waiting for weights', (200, 220, 240)),
+                ])
+                self._update_annotated_stream(camera, hud_frame)
             return
 
         K = self._front_K if camera == 'front' else self._down_K
@@ -824,16 +1042,31 @@ class VisionNode(Node):
         #   * 仿真图像由 Stonefish 渲染，本身无畸变；
         #   * 新摄像头尚未标定时 K/D 为空，直接按原图切分（分辨率不变）。
         if ENABLE_UNDISTORT and not self._sim_mode and K is not None and D is not None:
-            left_img = cv2.undistort(cv_img[:, :mid], K, D)
-            right_img = cv2.undistort(cv_img[:, mid:], K, D)
+            left_raw = cv_img[:, :mid]
+            right_raw = cv_img[:, mid:]
+            lh, lw = left_raw.shape[:2]
+            rh, rw = right_raw.shape[:2]
+            l_key = (f'{camera}_left', lh, lw)
+            r_key = (f'{camera}_right', rh, rw)
+            if l_key not in self._undistort_maps:
+                self._undistort_maps[l_key] = cv2.initUndistortRectifyMap(
+                    K, D, None, K, (lw, lh), cv2.CV_16SC2)
+            if r_key not in self._undistort_maps:
+                self._undistort_maps[r_key] = cv2.initUndistortRectifyMap(
+                    K, D, None, K, (rw, rh), cv2.CV_16SC2)
+            lm1, lm2 = self._undistort_maps[l_key]
+            rm1, rm2 = self._undistort_maps[r_key]
+            left_img = cv2.remap(left_raw, lm1, lm2, cv2.INTER_LINEAR)
+            right_img = cv2.remap(right_raw, rm1, rm2, cv2.INTER_LINEAR)
         else:
             left_img = cv_img[:, :mid]
             right_img = cv_img[:, mid:]
 
-        # 提供给 ArUco 线程
-        if camera == 'front' and self._aruco_detector is not None:
+        # 提供给 ArUco 线程（上一帧未被消费时跳过整图拷贝）
+        if camera == 'front' and self._aruco_detector is not None and self._aruco_frames is None:
             with self._aruco_lock:
-                self._aruco_frames = (left_img.copy(), right_img.copy())
+                if self._aruco_frames is None:
+                    self._aruco_frames = (left_img.copy(), right_img.copy())
 
         left_name = f'{camera}_left'
         right_name = f'{camera}_right'
@@ -842,46 +1075,171 @@ class VisionNode(Node):
         det_left, polys_left, line_left, debug_info_left = self._detect(header, left_name, left_img)
         self.pub_det[left_name].publish(det_left)
         self.pub_line[left_name].publish(line_left)
-        annotated_left = self._draw_boxes(
-            left_img, det_left, polys_left, line_left, debug_info_left)
 
         # Run detection & filtering on right half
         det_right, polys_right, line_right, debug_info_right = self._detect(header, right_name, right_img)
         self.pub_det[right_name].publish(det_right)
         self.pub_line[right_name].publish(line_right)
-        annotated_right = self._draw_boxes(
-            right_img, det_right, polys_right, line_right, debug_info_right)
 
-        # go2rtc 的标注流使用与输入相同的拼接布局。检测完成后再替换
-        # 缓存，因此客户端拿到的是“识别+画框”后的帧。
-        self._update_annotated_stream(
-            camera, np.hstack((annotated_left, annotated_right)))
+        # 更新该相机的 FPS 与检测统计（供 HUD 与 /status 接口使用）
+        now_m = time.monotonic()
+        total_dets = len(det_left.detections) + len(det_right.detections)
+        det_summary = []
+        for side_name, det_msg in ((left_name, det_left), (right_name, det_right)):
+            for d in det_msg.detections[:20]:
+                det_summary.append({
+                    'camera': side_name,
+                    'class_id': int(d.class_id),
+                    'class_name': class_name(self._model.names, d.class_id),
+                    'confidence': round(float(d.confidence), 3),
+                })
+        det_summary.sort(key=lambda item: item['confidence'], reverse=True)
+        with self._stream_lock:
+            st = self._camera_stats[camera]
+            prev_ts = st['last_frame_ts']
+            if prev_ts > 0.0:
+                dt = now_m - prev_ts
+                if 1e-3 < dt < 5.0:
+                    inst_fps = 1.0 / dt
+                    st['fps'] = inst_fps if st['fps'] <= 0.0 else (0.75 * st['fps'] + 0.25 * inst_fps)
+            st['last_frame_ts'] = now_m
+            st['frames_total'] += 1
+            st['det_count'] = total_dets
+            st['width'] = int(w)
+            st['height'] = int(h)
+            st['last_detections'] = det_summary[:12]
+            fps_val = st['fps']
+
+        # 低开销策略：仅在有订阅者或尚未生成首帧缓存时才画框和做 JPEG 编码
+        if self._should_encode_stream(camera, True):
+            annotated_left = self._draw_boxes(
+                left_img, det_left, polys_left, line_left, debug_info_left,
+                cam_label=left_name, fps=fps_val)
+            annotated_right = self._draw_boxes(
+                right_img, det_right, polys_right, line_right, debug_info_right,
+                cam_label=right_name, fps=fps_val)
+            self._update_annotated_stream(
+                camera, np.hstack((annotated_left, annotated_right)))
+
+    def _adjust_stream_subscriber(self, camera: str, annotated: bool, delta: int):
+        key = (camera, bool(annotated))
+        with self._stream_lock:
+            if key in self._stream_subscribers:
+                self._stream_subscribers[key] = max(
+                    0, self._stream_subscribers[key] + int(delta))
+
+    def _should_encode_stream(self, camera: str, annotated: bool) -> bool:
+        """Skip drawing/encoding when nobody is watching (after caching first frame)."""
+        if annotated and not self._stream_annotated:
+            return False
+        key = (camera, bool(annotated))
+        cache = self._stream_annotated_jpegs if annotated else self._stream_jpegs
+        with self._stream_lock:
+            has_cached = cache.get(camera) is not None
+            subs = self._stream_subscribers.get(key, 0)
+            last_enc = self._stream_last_encode.get(key, 0.0)
+        if not has_cached:
+            return True
+        if subs <= 0:
+            return False
+        if self._stream_max_fps > 0.0:
+            min_interval = 1.0 / self._stream_max_fps
+            if (time.monotonic() - last_enc) < min_interval:
+                return False
+        return True
+
+    def _encode_jpeg_for_stream(self, frame):
+        out = frame
+        if self._stream_max_width > 0 and frame.shape[1] > self._stream_max_width:
+            scale = float(self._stream_max_width) / float(frame.shape[1])
+            new_h = max(2, int(round(frame.shape[0] * scale)))
+            out = cv2.resize(
+                frame, (self._stream_max_width, new_h),
+                interpolation=cv2.INTER_AREA)
+        return cv2.imencode(
+            '.jpg', out, [cv2.IMWRITE_JPEG_QUALITY, self._stream_jpeg_quality])
+
+    def _get_stream_snapshot(self, camera: str, annotated: bool):
+        cache = self._stream_annotated_jpegs if annotated else self._stream_jpegs
+        with self._stream_lock:
+            return cache.get(camera)
+
+    def get_stream_status(self) -> dict:
+        now_m = time.monotonic()
+        with self._stream_lock:
+            cams = {}
+            for cam in ('front', 'down'):
+                st = self._camera_stats[cam]
+                age_s = (now_m - st['last_frame_ts']) if st['last_frame_ts'] > 0.0 else None
+                ann_age_s = (now_m - st['last_annotated_ts']) if st['last_annotated_ts'] > 0.0 else None
+                raw_age_s = (now_m - st['last_raw_ts']) if st['last_raw_ts'] > 0.0 else None
+                cams[cam] = {
+                    'fps': round(float(st['fps']), 1),
+                    'frames_total': int(st['frames_total']),
+                    'det_count': int(st['det_count']),
+                    'width': int(st['width']),
+                    'height': int(st['height']),
+                    'age_s': round(age_s, 2) if age_s is not None else None,
+                    'annotated_age_s': round(ann_age_s, 2) if ann_age_s is not None else None,
+                    'raw_age_s': round(raw_age_s, 2) if raw_age_s is not None else None,
+                    'has_raw_frame': self._stream_jpegs[cam] is not None,
+                    'has_annotated_frame': self._stream_annotated_jpegs[cam] is not None,
+                    'top_detections': list(st['last_detections']),
+                }
+            subs = {
+                'front': int(self._stream_subscribers[('front', False)]),
+                'front_annotated': int(self._stream_subscribers[('front', True)]),
+                'down': int(self._stream_subscribers[('down', False)]),
+                'down_annotated': int(self._stream_subscribers[('down', True)]),
+            }
+        return {
+            'ok': True,
+            'model_loaded': bool(self._model_loaded),
+            'model_name': self._model_name,
+            'model_path': self._model_path,
+            'imgsz': int(self._imgsz),
+            'confidence': round(float(self._confidence), 3),
+            'stream_annotated': bool(self._stream_annotated),
+            'stream_max_fps': float(self._stream_max_fps),
+            'stream_jpeg_quality': int(self._stream_jpeg_quality),
+            'mjpeg_port': int(self._mjpeg_port),
+            'sim_mode': bool(self._sim_mode),
+            'cameras': cams,
+            'subscribers': subs,
+            'timestamp': time.time(),
+        }
 
     def _update_stream_frame(self, camera: str, frame):
         """Update the raw MJPEG frame cache consumed by go2rtc."""
-        ok, encoded = cv2.imencode(
-            '.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
+        if not self._should_encode_stream(camera, False):
+            return
+        ok, encoded = self._encode_jpeg_for_stream(frame)
         if not ok:
             self.get_logger().warn(f'JPEG encoding failed for {camera} raw stream')
             return
+        now_m = time.monotonic()
         with self._stream_condition:
             self._stream_jpegs[camera] = encoded.tobytes()
             self._stream_sequence[camera] += 1
+            self._stream_last_encode[(camera, False)] = now_m
+            self._camera_stats[camera]['last_raw_ts'] = now_m
             self._stream_condition.notify_all()
 
     def _update_annotated_stream(self, camera: str, frame):
         """Update the annotated MJPEG frame cache consumed by go2rtc."""
         if not self._stream_annotated:
             return
-        ok, encoded = cv2.imencode(
-            '.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
+        ok, encoded = self._encode_jpeg_for_stream(frame)
         if not ok:
             self.get_logger().warn(
                 f'JPEG encoding failed for {camera} annotated stream')
             return
+        now_m = time.monotonic()
         with self._stream_condition:
             self._stream_annotated_jpegs[camera] = encoded.tobytes()
             self._stream_annotated_sequence[camera] += 1
+            self._stream_last_encode[(camera, True)] = now_m
+            self._camera_stats[camera]['last_annotated_ts'] = now_m
             self._stream_condition.notify_all()
 
     def _wait_for_stream_frame(self, camera: str, annotated: bool, last_sequence: int):
@@ -996,7 +1354,7 @@ class VisionNode(Node):
                 and self.pub_gate_evidence.get_subscription_count() > 0):
             names = self._model.names
             gate_items = [{
-                'class': names.get(d.class_id, '') if isinstance(names, dict) else names[d.class_id],
+                'class': class_name(names, d.class_id),
                 'conf': float(d.confidence),
                 'bbox': [d.bbox_x1/width, d.bbox_y1/height,
                          d.bbox_x2/width, d.bbox_y2/height],
@@ -1052,65 +1410,116 @@ class VisionNode(Node):
             line_state.heading_error_deg = float(filtered_heading)
             line_state.area_ratio = float(max_pipe_area / (height * width))
 
-        self.pub_instance_geometry.publish(String(data=json.dumps({
-            'camera': camera_name,
-            'stamp': header.stamp.sec + header.stamp.nanosec*1e-9,
-            'instances': debug_info.get('instances', [])})))
+        if self.pub_instance_geometry.get_subscription_count() > 0:
+            self.pub_instance_geometry.publish(String(data=json.dumps({
+                'camera': camera_name,
+                'stamp': header.stamp.sec + header.stamp.nanosec*1e-9,
+                'instances': debug_info.get('instances', [])})))
         return det_array, polygons, line_state, debug_info
 
-    def _draw_boxes(self, cv_img, det_array: DetectionArray, polygons: list, line_state: LineState, debug_info: dict):
-        """混合绘制：检测框 + 分割掩码 + 滤波巡线状态。"""
+    def _draw_boxes(
+            self,
+            cv_img,
+            det_array: DetectionArray,
+            polygons: list,
+            line_state: LineState,
+            debug_info: dict,
+            cam_label: str = '',
+            fps: float = 0.0):
+        """混合绘制：检测框 + 分割掩码 + 类别置信度 + 左上角 HUD + 滤波巡线状态。"""
         annotated = cv_img.copy()
-        overlay = cv_img.copy()
         height, width = cv_img.shape[:2]
+        has_polygons = bool(polygons and any(p is not None for p in polygons))
+        overlay = cv_img.copy() if has_polygons else None
+
+        if has_polygons:
+            for i, det in enumerate(det_array.detections):
+                if i < len(polygons) and polygons[i] is not None:
+                    name = class_name(self._model.names, det.class_id)
+                    color = _class_color(det.class_id, name)
+                    poly = polygons[i].astype(np.int32)
+                    cv2.fillPoly(overlay, [poly], color)
+            cv2.addWeighted(overlay, 0.32, annotated, 0.68, 0, annotated)
+
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        label_scale = max(0.45, min(0.62, width / 1500.0))
+        label_thick = 1 if label_scale < 0.55 else 2
 
         for i, det in enumerate(det_array.detections):
-            x1, y1 = int(det.bbox_x1), int(det.bbox_y1)
-            x2, y2 = int(det.bbox_x2), int(det.bbox_y2)
+            x1 = max(0, min(width - 1, int(det.bbox_x1)))
+            y1 = max(0, min(height - 1, int(det.bbox_y1)))
+            x2 = max(0, min(width - 1, int(det.bbox_x2)))
+            y2 = max(0, min(height - 1, int(det.bbox_y2)))
             name = class_name(self._model.names, det.class_id)
-            color = (0, 165, 255) if name == 'pipe' else (0, 255, 0)
+            color = _class_color(det.class_id, name)
 
             if polygons and i < len(polygons) and polygons[i] is not None:
                 poly = polygons[i].astype(np.int32)
-                cv2.fillPoly(overlay, [poly], color)
                 cv2.polylines(annotated, [poly], isClosed=True, color=color, thickness=2)
+            cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 2)
+
+            label = f'{name} {det.confidence:.2f}'
+            (tw, th), baseline = cv2.getTextSize(label, font, label_scale, label_thick)
+            pad = 4
+            tx = min(max(0, x1), max(0, width - tw - pad * 2 - 1))
+            ty_top = y1 - th - baseline - pad * 2
+            if ty_top < 0:
+                ty_top = min(height - th - baseline - pad * 2 - 1, y1)
+            cv2.rectangle(
+                annotated,
+                (tx, ty_top),
+                (tx + tw + pad * 2, ty_top + th + baseline + pad * 2),
+                color,
+                -1,
+            )
+            lum = 0.114 * color[0] + 0.587 * color[1] + 0.299 * color[2]
+            text_color = (15, 15, 15) if lum > 150 else (255, 255, 255)
+            cv2.putText(
+                annotated, label, (tx + pad, ty_top + th + pad),
+                font, label_scale, text_color, label_thick, cv2.LINE_AA)
+
+        # 中线参考
+        cv2.line(annotated, (width // 2, 0), (width // 2, height), (220, 220, 220), 1)
+
+        # 左上角 HUD 叠字：权重名、推理尺寸、置信度阈值、FPS、检测框数
+        det_count = len(det_array.detections)
+        hud_lines = [
+            (
+                f'model={self._model_name} | imgsz={self._imgsz} | conf={self._confidence:.2f}',
+                (235, 245, 255),
+            ),
+            (
+                f'{cam_label or "cam"} | FPS={fps:.1f} | dets={det_count}',
+                (110, 245, 175) if det_count > 0 else (180, 200, 220),
+            ),
+        ]
+
+        # ── 绘制巡线状态 (仅当模型包含 pipe 类时) ──
+        names = getattr(self._model, 'names', None) or {}
+        if 'pipe' in (names.values() if isinstance(names, dict) else names):
+            if line_state.detected:
+                if 'box_pts' in debug_info:
+                    cv2.polylines(annotated, [debug_info['box_pts']], isClosed=True, color=(255, 128, 0), thickness=2)
+                if 'centroid' in debug_info:
+                    cv2.circle(annotated, debug_info['centroid'], 7, (0, 0, 255), -1)
+
+                center_x = int((0.5 + 0.5 * line_state.center_error) * width)
+                draw_y = debug_info.get('centroid', (0, height // 2))[1]
+                angle = math.radians(line_state.heading_error_deg)
+                half_length = height // 4
+                dx = int(math.sin(angle) * half_length)
+                dy = int(math.cos(angle) * half_length)
+                cv2.line(annotated, (center_x - dx, draw_y + dy), (center_x + dx, draw_y - dy), (0, 0, 255), 3)
+
+                line_text = (
+                    f'pipe center={line_state.center_error:+.3f} '
+                    f'heading={line_state.heading_error_deg:+.1f}deg '
+                    f'area={line_state.area_ratio:.4f}')
             else:
-                cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 2)
+                line_text = 'pipe not detected'
+            hud_lines.append((line_text, (0, 255, 255)))
 
-            label = f'{name}:{det.confidence:.2f}'
-            cv2.putText(annotated, label, (x1, max(y1 - 5, 10)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
-
-        cv2.addWeighted(overlay, 0.4, annotated, 0.6, 0, annotated)
-
-        # ── 绘制巡线状态 (迁移自仿真) ──
-        cv2.line(annotated, (width // 2, 0), (width // 2, height), (255, 255, 255), 1)
-        names = self._model.names
-        if 'pipe' not in (names.values() if isinstance(names, dict) else names):
-            return annotated
-        
-        if line_state.detected:
-            if 'box_pts' in debug_info:
-                cv2.polylines(annotated, [debug_info['box_pts']], isClosed=True, color=(255, 128, 0), thickness=2)
-            if 'centroid' in debug_info:
-                cv2.circle(annotated, debug_info['centroid'], 7, (0, 0, 255), -1)
-
-            center_x = int((0.5 + 0.5 * line_state.center_error) * width)
-            draw_y = debug_info.get('centroid', (0, height // 2))[1]
-            angle = math.radians(line_state.heading_error_deg)
-            half_length = height // 4
-            dx = int(math.sin(angle) * half_length)
-            dy = int(math.cos(angle) * half_length)
-            cv2.line(annotated, (center_x - dx, draw_y + dy), (center_x + dx, draw_y - dy), (0, 0, 255), 3)
-            
-            line_text = (
-                f'pipe center={line_state.center_error:+.3f} '
-                f'heading={line_state.heading_error_deg:+.1f}deg '
-                f'area={line_state.area_ratio:.4f}')
-        else:
-            line_text = 'pipe not detected'
-            
-        cv2.putText(annotated, line_text, (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 255), 2, cv2.LINE_AA)
-
+        _draw_hud_panel(annotated, hud_lines, origin=(10, 10))
         return annotated
 
     def _save_frame(self, img, channel: str):

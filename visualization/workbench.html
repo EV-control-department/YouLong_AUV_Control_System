@@ -134,14 +134,49 @@ header.topbar {
 .t-label { font-size: 10px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.4px; }
 .t-val { font-family: var(--mono); font-size: 12px; color: var(--text); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
-/* Camera Drawer */
+/* Camera Drawer & Vision Inspector */
 #cam-drawer {
-  display: grid; grid-template-columns: 1fr 1fr; gap: 6px;
+  display: flex; flex-direction: column; gap: 6px;
   padding: 6px 8px; background: #09101f; border-top: 1px solid var(--border);
 }
-.cam-box { background: var(--panel); border: 1px solid var(--border); border-radius: 5px; overflow: hidden; }
-.cam-title { font-size: 11px; color: var(--muted); padding: 3px 7px; border-bottom: 1px solid var(--border); }
-.cam-box img { width: 100%; height: 150px; object-fit: contain; display: block; background: #000; }
+.cam-toolbar {
+  display: flex; align-items: center; gap: 5px; flex-wrap: wrap;
+  font-size: 11px; color: var(--muted);
+}
+.cam-toolbar .cam-meta {
+  font-family: var(--mono); color: #cbd5e1; background: #0f172a;
+  border: 1px solid var(--border); border-radius: 999px; padding: 1px 8px;
+}
+.cam-toolbar .cam-meta.online { border-color: #15803d; color: #86efac; }
+.cam-toolbar .cam-meta.stale { border-color: #b45309; color: #fde68a; }
+.cam-toolbar .cam-meta.offline { border-color: #b91c1c; color: #fca5a5; }
+.cam-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.cam-grid.single { grid-template-columns: 1fr; }
+.cam-box {
+  background: var(--panel); border: 1px solid var(--border);
+  border-radius: 5px; overflow: hidden; display: flex; flex-direction: column;
+}
+.cam-title {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  font-size: 11px; color: var(--muted); padding: 3px 7px; border-bottom: 1px solid var(--border);
+}
+.cam-title a { color: #7dd3fc; text-decoration: none; font-family: var(--mono); font-size: 10px; }
+.cam-title a:hover { text-decoration: underline; }
+.cam-stage { position: relative; background: #000; min-height: 150px; display: flex; align-items: center; justify-content: center; }
+.cam-box img { width: 100%; height: 170px; object-fit: contain; display: block; background: #000; }
+.cam-grid.single .cam-box img { height: 240px; }
+.cam-offline {
+  position: absolute; inset: 0; display: flex; flex-direction: column;
+  align-items: center; justify-content: center; gap: 4px; text-align: center;
+  padding: 10px; background: rgba(9, 16, 31, 0.88); color: #cbd5e1;
+  font-size: 12px; pointer-events: none;
+}
+.cam-offline strong { color: #fca5a5; font-size: 12.5px; }
+.cam-offline .hint { color: var(--muted); font-size: 11px; font-family: var(--mono); }
+#vision-modal .modal { width: min(1420px, 96vw); max-height: 94vh; }
+#vision-modal .cam-box img, #vision-modal .cam-box iframe { height: min(64vh, 620px); }
+.cam-box iframe { width: 100%; height: 150px; border: 0; background: #050911; display: block; }
+#vision-modal .cam-stage { min-height: 300px; }
 
 /* Right Column: Per-Node Log Workbench */
 #log-body { flex: 1; display: flex; min-height: 0; overflow: hidden; }
@@ -267,6 +302,33 @@ header.topbar {
     </div>
   </header>
 
+  <!-- HOST SIMULATION LAUNCHER BAR (LIVE MODE) -->
+  <div id="sim-bar" style="display:flex;align-items:center;gap:8px;padding:6px 12px;background:#111827;border-bottom:1px solid #263244;flex-wrap:wrap;font-size:12px;">
+    <span style="color:#7dd3fc;font-weight:700;">🖥 仿真控制台</span>
+    <label style="display:flex;align-items:center;gap:4px;">场景
+      <select id="sim-scenario" style="min-width:210px;"></select>
+    </label>
+    <label style="display:flex;align-items:center;gap:4px;">种子
+      <input id="sim-seed" type="number" placeholder="空=默认" style="width:76px;" />
+    </label>
+    <label style="display:flex;align-items:center;gap:4px;">水质/光照
+      <select id="sim-env" style="min-width:170px;"></select>
+    </label>
+    <label style="display:flex;align-items:center;gap:4px;">速度
+      <select id="sim-speed">
+        <option value="1.0" selected>1×</option>
+        <option value="2.0">2×</option>
+      </select>
+    </label>
+    <label style="display:flex;align-items:center;gap:4px;cursor:pointer;" title="启动仿真后立即自动执行任务列表">
+      <input type="checkbox" id="sim-autorun" style="margin:0;" /> 自动开跑
+    </label>
+    <button id="btn-sim-start" class="ok" onclick="startSimFromUI()">🚀 启动仿真</button>
+    <button id="btn-sim-stop" class="danger" onclick="stopSimFromUI()">⏹ 停止仿真</button>
+    <button onclick="openTasksModal()">📋 配置任务</button>
+    <span class="pill" style="margin-left:auto;">Sim: <strong id="sim-status-txt">STOPPED</strong></span>
+  </div>
+
   <!-- REPLAY TRANSPORT BAR -->
   <div id="replay-bar" class="hidden">
     <button onclick="replaySeek(0)" title="Start">⏮</button>
@@ -335,13 +397,48 @@ header.topbar {
       </div>
 
       <div id="cam-drawer" class="hidden">
-        <div class="cam-box">
-          <div class="cam-title">Front Annotated (MJPEG)</div>
-          <img id="img-front" alt="front stream offline" />
+        <div class="cam-toolbar">
+          <button id="cam-view-both" class="active" onclick="setVisionView('both')">双摄</button>
+          <button id="cam-view-front" onclick="setVisionView('front')">前视</button>
+          <button id="cam-view-down" onclick="setVisionView('down')">下视</button>
+          <button id="cam-mode-ann" class="active" onclick="setVisionAnnotated(true)">标注 BBox</button>
+          <button id="cam-mode-raw" onclick="setVisionAnnotated(false)">原图</button>
+          <span id="cam-status-pill" class="cam-meta offline">OFFLINE</span>
+          <span id="cam-model-pill" class="cam-meta">model: —</span>
+          <div class="spacer"></div>
+          <button onclick="reconnectVisionStreams()" title="重新连接视觉流">↻ 重连</button>
+          <button onclick="openVisionModal()" title="放大为视觉检查窗口">🔍 放大</button>
+          <button onclick="window.open('/?view=vision','_blank')" title="新标签页打开独立视觉检查窗口">↗ 新窗口</button>
         </div>
-        <div class="cam-box">
-          <div class="cam-title">Down Annotated (MJPEG)</div>
-          <img id="img-down" alt="down stream offline" />
+        <div id="cam-grid" class="cam-grid">
+          <div class="cam-box" id="box-front">
+            <div class="cam-title">
+              <span id="lbl-front">Front Annotated (go2rtc)</span>
+              <span id="meta-front" style="font-family:var(--mono);font-size:10px;">—</span>
+              <a id="lnk-front" href="http://127.0.0.1:1984/stream.html?src=front_annotated&mode=webrtc,mse,hls,mjpeg" target="_blank">go2rtc ↗</a>
+            </div>
+            <div class="cam-stage">
+              <iframe id="gortc-front" allow="autoplay; fullscreen" allowfullscreen></iframe>
+              <div class="cam-offline" id="off-front">
+                <strong>前视视觉流未连接</strong>
+                <span class="hint" id="off-front-msg">等待 go2rtc 推流 (:1984/front_annotated)</span>
+              </div>
+            </div>
+          </div>
+          <div class="cam-box" id="box-down">
+            <div class="cam-title">
+              <span id="lbl-down">Down Annotated (go2rtc)</span>
+              <span id="meta-down" style="font-family:var(--mono);font-size:10px;">—</span>
+              <a id="lnk-down" href="http://127.0.0.1:1984/stream.html?src=down_annotated&mode=webrtc,mse,hls,mjpeg" target="_blank">go2rtc ↗</a>
+            </div>
+            <div class="cam-stage">
+              <iframe id="gortc-down" allow="autoplay; fullscreen" allowfullscreen></iframe>
+              <div class="cam-offline" id="off-down">
+                <strong>下视视觉流未连接</strong>
+                <span class="hint" id="off-down-msg">等待 go2rtc 推流 (:1984/down_annotated)</span>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
     </section>
@@ -368,6 +465,73 @@ header.topbar {
         <div id="log-panes" class="grid-1"></div>
       </div>
     </section>
+  </div>
+</div>
+
+<!-- VISION INSPECTOR MODAL -->
+<div id="vision-modal" class="modal-bg hidden" onclick="if(event.target===this)closeVisionModal()">
+  <div class="modal">
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+      <h3 style="margin:0;">👁 视觉检查窗口 (Vision Inspector)</h3>
+      <span id="vmodal-status-pill" class="pill"><strong id="vmodal-status-txt">OFFLINE</strong></span>
+      <span id="vmodal-model-pill" class="pill">权重: <strong id="vmodal-model-txt">—</strong></span>
+      <span id="vmodal-cfg-pill" class="pill">参数: <strong id="vmodal-cfg-txt">—</strong></span>
+      <div class="spacer"></div>
+      <button id="vm-view-both" class="active" onclick="setVisionView('both')">双摄</button>
+      <button id="vm-view-front" onclick="setVisionView('front')">前视</button>
+      <button id="vm-view-down" onclick="setVisionView('down')">下视</button>
+      <button id="vm-mode-ann" class="active" onclick="setVisionAnnotated(true)">标注 BBox</button>
+      <button id="vm-mode-raw" onclick="setVisionAnnotated(false)">原图</button>
+      <button onclick="reconnectVisionStreams()">↻ 重连</button>
+      <button onclick="closeVisionModal()">✕ 关闭</button>
+    </div>
+    <div id="vm-grid" class="cam-grid">
+      <div class="cam-box" id="vm-box-front">
+        <div class="cam-title">
+          <span id="vm-lbl-front">Front Annotated (go2rtc)</span>
+          <span id="vm-meta-front" style="font-family:var(--mono);font-size:10.5px;">—</span>
+          <a id="vm-lnk-front" href="http://127.0.0.1:1984/stream.html?src=front_annotated&mode=webrtc,mse,hls,mjpeg" target="_blank">go2rtc ↗</a>
+        </div>
+        <div class="cam-stage">
+          <iframe id="vm-gortc-front" allow="autoplay; fullscreen" allowfullscreen></iframe>
+          <div class="cam-offline" id="vm-off-front">
+            <strong>前视视觉流未连接</strong>
+            <span class="hint" id="vm-off-front-msg">等待 go2rtc 推流 (:1984/front_annotated)</span>
+          </div>
+        </div>
+      </div>
+      <div class="cam-box" id="vm-box-down">
+        <div class="cam-title">
+          <span id="vm-lbl-down">Down Annotated (go2rtc)</span>
+          <span id="vm-meta-down" style="font-family:var(--mono);font-size:10.5px;">—</span>
+          <a id="vm-lnk-down" href="http://127.0.0.1:1984/stream.html?src=down_annotated&mode=webrtc,mse,hls,mjpeg" target="_blank">go2rtc ↗</a>
+        </div>
+        <div class="cam-stage">
+          <iframe id="vm-gortc-down" allow="autoplay; fullscreen" allowfullscreen></iframe>
+          <div class="cam-offline" id="vm-off-down">
+            <strong>下视视觉流未连接</strong>
+            <span class="hint" id="vm-off-down-msg">等待 go2rtc 推流 (:1984/down_annotated)</span>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div id="vm-dets" style="font-family:var(--mono);font-size:11px;color:#cbd5e1;background:#09101f;border:1px solid var(--border);border-radius:5px;padding:6px 8px;min-height:24px;">
+      当前检测摘要：—
+    </div>
+  </div>
+</div>
+
+<!-- TASK CONFIG EDITOR MODAL -->
+<div id="tasks-modal" class="modal-bg hidden" onclick="if(event.target===this)closeTasksModal()">
+  <div class="modal" style="width:min(780px,94vw);">
+    <h3>📋 任务配置 (tasks.json)</h3>
+    <div id="tasks-path" style="font-size:11px;color:#94a3b8;margin-bottom:6px;"></div>
+    <textarea id="tasks-editor" style="width:100%;height:380px;font-family:monospace;font-size:12px;"></textarea>
+    <div id="tasks-msg" style="font-size:12px;margin-top:6px;min-height:16px;"></div>
+    <div class="modal-actions">
+      <button onclick="closeTasksModal()">取消</button>
+      <button class="primary" onclick="saveTasksConfig()">💾 保存配置</button>
+    </div>
   </div>
 </div>
 
@@ -604,21 +768,248 @@ function submitExec() {
   sendCmd('task_exec', { task_name: name, params_json: params, timeout });
 }
 
+let visionView = 'both';       // 'both' | 'front' | 'down'
+let visionAnnotated = true;    // true=annotated bbox, false=raw
+let gortcOnline = false;
+let gortcPort = 1984;
+let visionModalOpen = false;
+let visionStatusTimer = null;
+
+function _visionStreamName(cam) {
+  return visionAnnotated ? `${cam}_annotated` : cam;
+}
+
+function _gortcStreamUrl(cam) {
+  const host = window.location.hostname || '127.0.0.1';
+  const name = encodeURIComponent(_visionStreamName(cam));
+  return `http://${host}:${gortcPort}/stream.html?src=${name}&mode=webrtc,mse,hls,mjpeg`;
+}
+
+function _visionStreamUrl(cam) {
+  return _gortcStreamUrl(cam);
+}
+
+function _setCamOverlay(cam, isModal, visible, titleText, hintText) {
+  const off = document.getElementById(isModal ? `vm-off-${cam}` : `off-${cam}`);
+  const msg = document.getElementById(isModal ? `vm-off-${cam}-msg` : `off-${cam}-msg`);
+  if (!off) return;
+  off.classList.toggle('hidden', !visible);
+  if (titleText) {
+    const strong = off.querySelector('strong');
+    if (strong) strong.textContent = titleText;
+  }
+  if (msg && hintText != null) msg.textContent = hintText;
+}
+
+function _applyVisionLayout() {
+  const isSingle = visionView !== 'both';
+  for (const prefix of ['', 'vm-']) {
+    const grid = document.getElementById(`${prefix}grid`) || document.getElementById('cam-grid');
+    if (grid) grid.classList.toggle('single', isSingle);
+    const boxF = document.getElementById(`${prefix}box-front`);
+    const boxD = document.getElementById(`${prefix}box-down`);
+    if (boxF) boxF.classList.toggle('hidden', visionView === 'down');
+    if (boxD) boxD.classList.toggle('hidden', visionView === 'front');
+
+    const bBoth = document.getElementById(`${prefix === 'vm-' ? 'vm' : 'cam'}-view-both`);
+    const bFront = document.getElementById(`${prefix === 'vm-' ? 'vm' : 'cam'}-view-front`);
+    const bDown = document.getElementById(`${prefix === 'vm-' ? 'vm' : 'cam'}-view-down`);
+    if (bBoth) bBoth.classList.toggle('active', visionView === 'both');
+    if (bFront) bFront.classList.toggle('active', visionView === 'front');
+    if (bDown) bDown.classList.toggle('active', visionView === 'down');
+
+    const bAnn = document.getElementById(`${prefix === 'vm-' ? 'vm' : 'cam'}-mode-ann`);
+    const bRaw = document.getElementById(`${prefix === 'vm-' ? 'vm' : 'cam'}-mode-raw`);
+    if (bAnn) bAnn.classList.toggle('active', visionAnnotated);
+    if (bRaw) bRaw.classList.toggle('active', !visionAnnotated);
+
+    for (const cam of ['front', 'down']) {
+      const lbl = document.getElementById(`${prefix}lbl-${cam}`);
+      if (lbl) lbl.textContent = `${cam === 'front' ? 'Front' : 'Down'} ${visionAnnotated ? 'Annotated' : 'Raw'} (go2rtc)`;
+      const lnk = document.getElementById(`${prefix}lnk-${cam}`);
+      if (lnk) {
+        lnk.href = _gortcStreamUrl(cam);
+        lnk.textContent = 'go2rtc ↗';
+      }
+    }
+  }
+}
+
+function _stopImgs(isModal) {
+  for (const cam of ['front', 'down']) {
+    const ifr = document.getElementById(isModal ? `vm-gortc-${cam}` : `gortc-${cam}`);
+    if (ifr) ifr.src = 'about:blank';
+  }
+}
+
+function _connectCamPane(cam, isModal, ts) {
+  const visible = visionView === 'both' || visionView === cam;
+  const ifr = document.getElementById(isModal ? `vm-gortc-${cam}` : `gortc-${cam}`);
+  if (!ifr) return;
+  if (!visible) {
+    ifr.src = 'about:blank';
+    return;
+  }
+  if (!gortcOnline) {
+    ifr.src = 'about:blank';
+    _setCamOverlay(
+      cam, isModal, true,
+      'go2rtc 未运行',
+      `未检测到 go2rtc (:${gortcPort})；请重启 vision 节点`
+    );
+  } else {
+    _setCamOverlay(cam, isModal, false);
+    ifr.src = `${_gortcStreamUrl(cam)}&_t=${ts}`;
+  }
+}
+
+function reconnectVisionStreams() {
+  const ts = Date.now();
+  if (camerasOpen) {
+    for (const cam of ['front', 'down']) _connectCamPane(cam, false, ts);
+  }
+  if (visionModalOpen) {
+    for (const cam of ['front', 'down']) _connectCamPane(cam, true, ts);
+  }
+  pollVisionStatus();
+}
+
+function setVisionView(view) {
+  visionView = view;
+  _applyVisionLayout();
+  reconnectVisionStreams();
+  setTimeout(resizeCanvas, 30);
+}
+
+function setVisionAnnotated(flag) {
+  visionAnnotated = !!flag;
+  _applyVisionLayout();
+  reconnectVisionStreams();
+}
+
+async function pollVisionStatus() {
+  if (!camerasOpen && !visionModalOpen) return;
+  try {
+    const res = await fetch('/api/vision/status');
+    const st = await res.json();
+    const prevGortc = gortcOnline;
+    gortcOnline = !!(st && st.gortc_online);
+    gortcPort = (st && st.gortc_port) || 1984;
+    if (gortcOnline !== prevGortc) {
+      const ts = Date.now();
+      if (camerasOpen) for (const cam of ['front', 'down']) _connectCamPane(cam, false, ts);
+      if (visionModalOpen) for (const cam of ['front', 'down']) _connectCamPane(cam, true, ts);
+    }
+    const pill = document.getElementById('cam-status-pill');
+    const modelPill = document.getElementById('cam-model-pill');
+    const vmStatus = document.getElementById('vmodal-status-txt');
+    const vmModel = document.getElementById('vmodal-model-txt');
+    const vmCfg = document.getElementById('vmodal-cfg-txt');
+    const vmDets = document.getElementById('vm-dets');
+
+    if (!st || !st.online) {
+      if (pill) { pill.className = 'cam-meta offline'; pill.textContent = `OFFLINE :${(st && st.mjpeg_port) || liveState.mjpeg_port || 8090}`; }
+      if (modelPill) modelPill.textContent = 'model: —';
+      if (vmStatus) vmStatus.textContent = 'OFFLINE';
+      if (vmModel) vmModel.textContent = '—';
+      if (vmCfg) vmCfg.textContent = '—';
+      if (vmDets) vmDets.textContent = `当前检测摘要：视觉流离线 (${(st && st.error) || 'unavailable'})`;
+      return;
+    }
+
+    const modelName = st.model_name || 'unknown';
+    const cfgTxt = st.legacy ? 'legacy (重启 vision 可显示)' : `imgsz=${st.imgsz ?? '—'} conf=${st.confidence != null ? Number(st.confidence).toFixed(2) : '—'}`;
+    if (modelPill) modelPill.textContent = `${modelName}${st.imgsz ? ` | ${st.imgsz} | c=${Number(st.confidence).toFixed(2)}` : ''}`;
+    if (vmModel) vmModel.textContent = modelName;
+    if (vmCfg) vmCfg.textContent = cfgTxt;
+
+    let anyFresh = false;
+    let anyStale = false;
+    const detLines = [];
+    for (const cam of ['front', 'down']) {
+      const c = (st.cameras && st.cameras[cam]) || null;
+      const metaEl = document.getElementById(`meta-${cam}`);
+      const vmMetaEl = document.getElementById(`vm-meta-${cam}`);
+      if (c) {
+        const age = c.age_s;
+        const stale = age != null && age > 3.0;
+        if (age != null && age <= 3.0) anyFresh = true;
+        if (stale) anyStale = true;
+        const txt = `FPS ${Number(c.fps || 0).toFixed(1)} | dets ${c.det_count ?? 0}${age != null ? ` | age ${age.toFixed(1)}s` : ''}`;
+        if (metaEl) metaEl.textContent = txt;
+        if (vmMetaEl) vmMetaEl.textContent = txt;
+        if (stale) {
+          const tip = `已 ${age.toFixed(1)}s 未收到新帧（可能仿真已暂停或上游未推流）`;
+          if (camerasOpen && !gortcOnline) _setCamOverlay(cam, false, true, `${cam === 'front' ? '前视' : '下视'}画面停滞`, tip);
+          if (visionModalOpen && !gortcOnline) _setCamOverlay(cam, true, true, `${cam === 'front' ? '前视' : '下视'}画面停滞`, tip);
+        }
+        const tops = c.top_detections || [];
+        if (tops.length) {
+          const joined = tops.slice(0, 6).map(d => `${d.class_name} ${Number(d.confidence).toFixed(2)}`).join(', ');
+          detLines.push(`[${cam}] ${joined}`);
+        } else {
+          detLines.push(`[${cam}] 无检测`);
+        }
+      } else {
+        if (metaEl) metaEl.textContent = st.legacy ? 'legacy' : '—';
+        if (vmMetaEl) vmMetaEl.textContent = st.legacy ? 'legacy' : '—';
+      }
+    }
+
+    const statusLabel = st.legacy ? 'ONLINE (LEGACY)' : (anyFresh ? 'ONLINE' : (anyStale ? 'STALE' : 'WAITING'));
+    const statusCls = anyFresh || st.legacy ? 'online' : 'stale';
+    if (pill) { pill.className = `cam-meta ${statusCls}`; pill.textContent = statusLabel; }
+    if (vmStatus) vmStatus.textContent = statusLabel;
+    if (vmDets) {
+      vmDets.textContent = st.legacy
+        ? '当前检测摘要：旧版 vision.py 正在运行，重启 vision 后可实时显示权重名、FPS 与置信度明细。'
+        : `当前检测摘要：${detLines.join('   |   ') || '—'}`;
+    }
+  } catch (e) {
+    const pill = document.getElementById('cam-status-pill');
+    if (pill) { pill.className = 'cam-meta offline'; pill.textContent = 'STATUS ERR'; }
+  }
+}
+
+function _syncVisionTimer() {
+  const active = camerasOpen || visionModalOpen;
+  if (active && !visionStatusTimer) {
+    pollVisionStatus();
+    visionStatusTimer = setInterval(pollVisionStatus, 1200);
+  } else if (!active && visionStatusTimer) {
+    clearInterval(visionStatusTimer);
+    visionStatusTimer = null;
+  }
+}
+
 function toggleCameras() {
   camerasOpen = !camerasOpen;
   const drawer = document.getElementById('cam-drawer');
   drawer.classList.toggle('hidden', !camerasOpen);
   document.getElementById('btn-cam-toggle').classList.toggle('active', camerasOpen);
-  const port = liveState.mjpeg_port || 8090;
-  const host = location.hostname || '127.0.0.1';
+  _applyVisionLayout();
   if (camerasOpen) {
-    document.getElementById('img-front').src = `http://${host}:${port}/front_annotated?t=${Date.now()}`;
-    document.getElementById('img-down').src = `http://${host}:${port}/down_annotated?t=${Date.now()}`;
+    reconnectVisionStreams();
   } else {
-    document.getElementById('img-front').src = '';
-    document.getElementById('img-down').src = '';
+    _stopImgs(false);
   }
+  _syncVisionTimer();
   setTimeout(resizeCanvas, 30);
+}
+
+function openVisionModal() {
+  visionModalOpen = true;
+  document.getElementById('vision-modal').classList.remove('hidden');
+  _applyVisionLayout();
+  reconnectVisionStreams();
+  _syncVisionTimer();
+}
+
+function closeVisionModal() {
+  visionModalOpen = false;
+  document.getElementById('vision-modal').classList.add('hidden');
+  _stopImgs(true);
+  _syncVisionTimer();
 }
 
 // ---------------------------------------------------------------------------
@@ -1513,16 +1904,145 @@ window.addEventListener('mousemove', e => {
 });
 
 // ---------------------------------------------------------------------------
+// Host Simulation Launcher & Task Config Editor
+// ---------------------------------------------------------------------------
+async function loadSimOptions() {
+  try {
+    const res = await fetch('/api/sim/options');
+    const data = await res.json();
+    const scSel = document.getElementById('sim-scenario');
+    scSel.innerHTML = (data.scenarios || [])
+      .map(s => `<option value="${s}">${s}</option>`).join('');
+    const envSel = document.getElementById('sim-env');
+    envSel.innerHTML = (data.envs || [])
+      .map(e => `<option value="${e.id}">${e.label}</option>`).join('');
+    updateSimStatusBadge(data.sim);
+  } catch (e) {
+    console.warn('loadSimOptions failed', e);
+  }
+}
+
+function updateSimStatusBadge(sim) {
+  const el = document.getElementById('sim-status-txt');
+  if (!el || !sim) return;
+  if (sim.running) {
+    const seedTxt = (sim.seed !== null && sim.seed !== undefined) ? ` #${sim.seed}` : '';
+    el.textContent = `RUNNING (${sim.scenario || ''}${seedTxt} ${sim.speed || 1}×)`;
+    el.style.color = '#4ade80';
+  } else {
+    el.textContent = 'STOPPED';
+    el.style.color = '#94a3b8';
+  }
+}
+
+async function pollSimStatus() {
+  try {
+    const res = await fetch('/api/sim/status');
+    updateSimStatusBadge(await res.json());
+  } catch (_) {}
+}
+
+async function startSimFromUI() {
+  const btn = document.getElementById('btn-sim-start');
+  const scenario = document.getElementById('sim-scenario').value;
+  const seedRaw = document.getElementById('sim-seed').value.trim();
+  const env = document.getElementById('sim-env').value;
+  const speed = parseFloat(document.getElementById('sim-speed').value || '1.0');
+  const auto_run = document.getElementById('sim-autorun').checked;
+  const payload = { scenario, env, speed, auto_run };
+  if (seedRaw !== '') payload.seed = parseInt(seedRaw, 10);
+  btn.disabled = true;
+  document.getElementById('sim-status-txt').textContent = 'STARTING...';
+  try {
+    const res = await fetch('/api/sim/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!data.ok) {
+      alert('启动仿真失败: ' + (data.message || 'unknown error'));
+    } else {
+      updateSimStatusBadge(data.sim);
+      setTimeout(() => { fetchLiveScene(); }, 600);
+    }
+  } catch (e) {
+    alert('启动仿真请求异常: ' + e);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function stopSimFromUI() {
+  try {
+    const res = await fetch('/api/sim/stop', { method: 'POST', body: '{}' });
+    const data = await res.json();
+    updateSimStatusBadge(data.sim);
+  } catch (e) {
+    alert('停止仿真请求异常: ' + e);
+  }
+}
+
+async function openTasksModal() {
+  document.getElementById('tasks-modal').classList.remove('hidden');
+  document.getElementById('tasks-msg').textContent = '加载中...';
+  try {
+    const res = await fetch('/api/tasks/config');
+    const data = await res.json();
+    document.getElementById('tasks-path').textContent = data.path || '';
+    document.getElementById('tasks-editor').value = data.raw || '';
+    document.getElementById('tasks-msg').textContent = `已加载 ${(data.tasks || []).length} 个任务`;
+    document.getElementById('tasks-msg').style.color = '#94a3b8';
+  } catch (e) {
+    document.getElementById('tasks-msg').textContent = '加载失败: ' + e;
+    document.getElementById('tasks-msg').style.color = '#f87171';
+  }
+}
+
+function closeTasksModal() {
+  document.getElementById('tasks-modal').classList.add('hidden');
+}
+
+async function saveTasksConfig() {
+  const raw = document.getElementById('tasks-editor').value;
+  const msg = document.getElementById('tasks-msg');
+  try {
+    const res = await fetch('/api/tasks/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ raw }),
+    });
+    const data = await res.json();
+    if (!data.ok) {
+      msg.textContent = '保存失败: ' + (data.message || 'JSON 格式错误');
+      msg.style.color = '#f87171';
+      return;
+    }
+    document.getElementById('tasks-editor').value = data.raw || raw;
+    msg.textContent = `✓ 已保存 ${data.count} 个任务，下次点 ▶ Run 生效`;
+    msg.style.color = '#4ade80';
+  } catch (e) {
+    msg.textContent = '保存异常: ' + e;
+    msg.style.color = '#f87171';
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Boot
 // ---------------------------------------------------------------------------
 setGrid(2);
 resizeCanvas();
+loadSimOptions();
 fetchLiveScene().then(() => {
   pollLiveState();
   pollAllPanes();
 });
 setInterval(pollLiveState, 300);
 setInterval(pollAllPanes, 450);
+setInterval(pollSimStatus, 2000);
+if (new URLSearchParams(location.search).get('view') === 'vision') {
+  openVisionModal();
+}
 requestAnimationFrame(replayAnimLoop);
 </script>
 </body>

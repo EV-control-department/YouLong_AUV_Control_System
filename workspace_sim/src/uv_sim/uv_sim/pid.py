@@ -24,21 +24,28 @@ class Pid:
     kd: float
     i_limit: float = 0.5
     z_thrust_ff: float = 0.0
+    suppress_d_kick: bool = False
 
     def __post_init__(self) -> None:
         self.integral = 0.0
         self.prev_err = 0.0
+        self._has_prev = False
 
     def reset(self) -> None:
         """Clear the integrator and the derivative history."""
         self.integral = 0.0
         self.prev_err = 0.0
+        self._has_prev = False
 
     def step(self, err: float, dt: float) -> float:
         """Return the controller output for ``err`` over ``dt`` seconds."""
         if dt <= 0.0:
             return self.kp * err + self.z_thrust_ff
         self.integral = clamp(self.integral + err * dt, -self.i_limit, self.i_limit)
-        derivative = (err - self.prev_err) / dt
+        if self.suppress_d_kick and not self._has_prev:
+            derivative = 0.0
+        else:
+            derivative = (err - self.prev_err) / dt
         self.prev_err = err
+        self._has_prev = True
         return self.kp * err + self.ki * self.integral + self.kd * derivative + self.z_thrust_ff

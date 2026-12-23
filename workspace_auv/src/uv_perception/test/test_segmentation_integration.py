@@ -60,7 +60,7 @@ def detect_method(gate_evidence_fn=None):
     return namespace['_detect']
 
 
-def run(class_name, confidence=.65, gate_subs=0, gate_evidence_fn=None, imgsz=512, node_conf=0.30):
+def run(class_name, confidence=.65, gate_subs=0, instance_subs=0, gate_evidence_fn=None, imgsz=512, node_conf=0.30):
     poly = np.array([[90, 30], [110, 30], [120, 170], [100, 170]], np.float32)
 
     class Boxes(SimpleNamespace):
@@ -86,7 +86,7 @@ def run(class_name, confidence=.65, gate_subs=0, gate_evidence_fn=None, imgsz=51
         _red_drum_ids=set(),
         _model_calls=calls,
         pub_gate_evidence=Publisher(sub_count=gate_subs),
-        pub_instance_geometry=Publisher(),
+        pub_instance_geometry=Publisher(sub_count=instance_subs),
         _line_contour_min_area=1,
         _line_filters={},
         _line_filter_process_noise=1.,
@@ -100,7 +100,7 @@ def run(class_name, confidence=.65, gate_subs=0, gate_evidence_fn=None, imgsz=51
 
 
 def test_red_gate_class_three_uses_mask_without_pipe_threshold_or_line_state():
-    (detections,polygons,line,debug),node=run('gate_red_stick')
+    (detections,polygons,line,debug),node=run('gate_red_stick', instance_subs=1)
     assert len(detections.detections)==1
     assert len(polygons)==1 and polygons[0] is not None
     assert not line.detected

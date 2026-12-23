@@ -52,17 +52,17 @@ PID_OPTIONAL_FIELDS = ('z_thrust_ff',)
 # to tune: edit sim_pid.yaml, then refresh these (or leave them slightly stale --
 # only a completely missing file reaches them).
 DEFAULT_PID_PARAMS = {
-    'chassis.pid.pos.x': {'kp': 800.0, 'ki': 130.0, 'kd': 200.0, 'i_limit': 1000.0},
-    'chassis.pid.pos.y': {'kp': 600.0, 'ki': 120.0, 'kd': 150.0, 'i_limit': 1000.0},
-    'chassis.pid.pos.z': {'kp': 600.0, 'ki': 80.0, 'kd': 800.0, 'i_limit': 6200.0,
+    'chassis.pid.pos.x': {'kp': 1.0, 'ki': 0.0, 'kd': 0.0, 'i_limit': 0.3},
+    'chassis.pid.pos.y': {'kp': 1.0, 'ki': 0.0, 'kd': 0.0, 'i_limit': 0.2},
+    'chassis.pid.pos.z': {'kp': 1.5, 'ki': 0.0, 'kd': 0.0, 'i_limit': 0.2,
                           'z_thrust_ff': 0.0},
-    'chassis.pid.pos.yaw': {'kp': 10.0, 'ki': 1.0, 'kd': 0.0, 'i_limit': 30.0},
-    'chassis.pid.pos.yaw_rate': {'kp': 5.3, 'ki': 0.0, 'kd': 0.7, 'i_limit': 6.0},
-    'chassis.pid.vel.x': {'kp': 600.0, 'ki': 50.0, 'kd': 10.0, 'i_limit': 500.0},
-    'chassis.pid.vel.y': {'kp': 300.0, 'ki': 50.0, 'kd': 10.0, 'i_limit': 500.0},
-    'chassis.pid.vel.z': {'kp': 300.0, 'ki': 30.0, 'kd': 50.0, 'i_limit': 500.0,
-                          'z_thrust_ff': 0.0},
-    'chassis.pid.vel.yaw': {'kp': 40.0, 'ki': 20.0, 'kd': 2.0, 'i_limit': 300.0},
+    'chassis.pid.pos.yaw': {'kp': 3.0, 'ki': 0.0, 'kd': 0.0, 'i_limit': 20.0},
+    'chassis.pid.pos.yaw_rate': {'kp': 4.5, 'ki': 0.0, 'kd': 0.05, 'i_limit': 6.0},
+    'chassis.pid.vel.x': {'kp': 1200.0, 'ki': 100.0, 'kd': 10.0, 'i_limit': 2.0},
+    'chassis.pid.vel.y': {'kp': 1200.0, 'ki': 100.0, 'kd': 10.0, 'i_limit': 2.0},
+    'chassis.pid.vel.z': {'kp': 1500.0, 'ki': 150.0, 'kd': 20.0, 'i_limit': 2.0,
+                          'z_thrust_ff': 380.0},
+    'chassis.pid.vel.yaw': {'kp': 35.0, 'ki': 20.0, 'kd': 2.0, 'i_limit': 300.0},
 }
 
 

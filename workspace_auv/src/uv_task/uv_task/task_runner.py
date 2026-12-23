@@ -237,7 +237,7 @@ class TaskRunnerNode(Node):
 
         # _align_to_class 对准的 EMA 平滑系数 (1.0=无滤波, 0.1=强平滑)
         self.declare_parameter('align_ema_alpha', 0.08)
-        self.declare_parameter('align_camera_offset_z',0.0645)
+        self.declare_parameter('align_camera_offset_z',0.185)
 
         # Task map (shared by _execute_task and _exec_task_cb)
         self.task_map = {
@@ -568,12 +568,12 @@ class TaskRunnerNode(Node):
                 if d.class_id == class_id: candidates.append(d)
         return max(candidates, key=lambda d: d.confidence) if candidates else None
 
-    def _stereo_pair(self, class_id: int):
+    def _stereo_pair(self, class_id: int, max_age: float = 1.50):
         """返回 (left_stamp_sec, left_det, right_stamp_sec, right_det) 或 None。
 
         左右目各自帧的 header.stamp 用于时间戳对齐位姿。
         """
-        max_age = 0.60; now = time.monotonic()
+        now = time.monotonic()
         with self._perception_lock:
             le = self._down_detections.get('down_left')
             re = self._down_detections.get('down_right')
@@ -610,13 +610,12 @@ class TaskRunnerNode(Node):
                            self._alignment_image_size or (1920,1080),
                            offset_z=float(self.get_parameter('align_camera_offset_z').value))
 
-    def _single_eye_estimate(self, class_id: int):
+    def _single_eye_estimate(self, class_id: int, max_age: float = 1.50):
         """单目兜底：只有单眼看到时，返回机器人位置 + 视野方位偏置（0.1m）。
 
         物体在视野左 → body y-0.1；左上 → body x+0.1, y-0.1（上=前，左=左）。
         都看不到或机器人位姿未知时返回 None。
         """
-        max_age = 0.60
         now = time.monotonic()
         with self._perception_lock:
             le = self._down_detections.get('down_left')
@@ -684,7 +683,7 @@ class TaskRunnerNode(Node):
             if point is None:return None
             now=time.monotonic()
             with self._perception_lock:
-                entries=[(camera,t,msg) for camera,(t,msg) in self._down_detections.items() if now-t<=.6]
+                entries=[(camera,t,msg) for camera,(t,msg) in self._down_detections.items() if now-t<=1.5]
             if not entries:return None
             return dict(target_xy=list(point[:2]),
                         frame_id=tuple((camera,msg.header.stamp.sec,msg.header.stamp.nanosec) for camera,t,msg in entries),
@@ -702,6 +701,7 @@ class TaskRunnerNode(Node):
         try:
             result=align_down(target,pose,move,hold,cancelled=lambda:self.stopped,
                               timeout_s=60.,updates=200,depth=self._cmd_z,
+                              max_age_s=1.5,max_missing_s=3.5,
                               alpha=float(self.get_parameter('align_ema_alpha').value))
             self.get_logger().info(f'Align [{label}]: {result}')
             return result['success']

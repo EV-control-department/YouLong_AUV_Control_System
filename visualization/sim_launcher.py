@@ -1,0 +1,357 @@
+"""Simulation lifecycle & scenario/seed/task manager for YouLong AUV Workbench.
+
+Lets the Workbench act as a true standalone host station:
+- Launch Workbench UI alone (no Stonefish started until user clicks Start Sim).
+- Select scenario, optional randomization seed, turbidity/lighting preset, speed, and ROS domain.
+- Safely sweep stray workspace ROS 2 nodes before starting so zombie mcu_sim conflicts cannot happen.
+- Read/save tasks.json right from the browser UI (works immediately with --symlink-install on next Run).
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import random
+import signal
+import subprocess
+import threading
+import time
+from typing import Any, Optional
+import xml.etree.ElementTree as ET
+
+
+HERE = Path(__file__).resolve().parent
+REPO_ROOT = HERE.parent
+DATA_DIR = REPO_ROOT / "workspace_sim" / "src" / "stonefish_ros2" / "Data"
+RUNS_ROOT = REPO_ROOT / "youlong" / "runs"
+TASKS_JSON = REPO_ROOT / "workspace_auv" / "src" / "uv_task" / "config" / "tasks.json"
+ACTIVE_SCN_NAME = "sauvc_2027_wb_active.scn"
+ACTIVE_SCN_PATH = DATA_DIR / ACTIVE_SCN_NAME
+
+# Robot include / temp files hidden from the scenario dropdown
+_HIDDEN_PREFIXES = ("xunyun_", "sauv2026_robot")
+_HIDDEN_SUBSTRS = ("_bench_tmp", "_wb_active")
+
+ENV_PRESETS: dict[str, dict[str, Any]] = {
+    "clear_default": {
+        "label": "清澈默认 (jerlov=0.00)",
+        "jerlov": 0.0, "particles": False,
+        "illuminance": 1200, "light_rgb": "1 .97 .91",
+        "sun_az": 30, "sun_el": 65,
+    },
+    "light_turbid": {
+        "label": "轻度浑浊 (jerlov=0.20)",
+        "jerlov": 0.20, "particles": False,
+        "illuminance": 1200, "light_rgb": "1 .97 .91",
+        "sun_az": 30, "sun_el": 65,
+    },
+    "mid_turbid": {
+        "label": "中度浑浊 (jerlov=0.45)",
+        "jerlov": 0.45, "particles": False,
+        "illuminance": 1200, "light_rgb": "1 .97 .91",
+        "sun_az": 30, "sun_el": 65,
+    },
+    "heavy_turbid": {
+        "label": "重度浑浊+颗粒 (jerlov=0.70)",
+        "jerlov": 0.70, "particles": True,
+        "illuminance": 1200, "light_rgb": "1 .97 .91",
+        "sun_az": 30, "sun_el": 65,
+    },
+    "dim_cool_turbid": {
+        "label": "暗冷光+浑浊 (jerlov=0.35, 250lx)",
+        "jerlov": 0.35, "particles": False,
+        "illuminance": 250, "light_rgb": "0.72 0.90 1.0",
+        "sun_az": 140, "sun_el": 25,
+    },
+    "bright_warm_turbid": {
+        "label": "强暖光+浑浊 (jerlov=0.35, 2600lx)",
+        "jerlov": 0.35, "particles": False,
+        "illuminance": 2600, "light_rgb": "1.0 0.84 0.62",
+        "sun_az": 210, "sun_el": 82,
+    },
+}
+
+
+def list_scenarios() -> list[str]:
+    if not DATA_DIR.is_dir():
+        return []
+    out = []
+    for p in sorted(DATA_DIR.glob("*.scn")):
+        name = p.name
+        if name.startswith(_HIDDEN_PREFIXES):
+            continue
+        if any(s in name for s in _HIDDEN_SUBSTRS):
+            continue
+        out.append(name)
+    # Put the latest SAUVC 2027 scenes first for convenience
+    preferred = [
+        "sauvc_2027_finals_sauv2026.scn",
+        "sauvc_2027_finals_dropper.scn",
+        "sauvc_2027_finals.scn",
+        "sauvc_2027_qualification.scn",
+    ]
+    ordered = [n for n in preferred if n in out]
+    ordered.extend(n for n in out if n not in ordered)
+    return ordered
+
+
+def list_env_presets() -> list[dict[str, Any]]:
+    return [{"id": k, "label": v["label"]} for k, v in ENV_PRESETS.items()]
+
+
+def prepare_scenario(
+    base_scenario: str,
+    seed: Optional[int] = None,
+    env_name: str = "clear_default",
+) -> tuple[str, Path, dict[str, Any]]:
+    """Return (filename, full_path, info_dict) for Stonefish to launch."""
+    base_path = DATA_DIR / base_scenario
+    if not base_path.is_file():
+        raise FileNotFoundError(f"Scenario not found: {base_path}")
+
+    env_cfg = ENV_PRESETS.get(env_name) if env_name else None
+    if seed is None and (not env_name or env_name == "clear_default"):
+        return base_scenario, base_path, {"base": base_scenario, "seed": None, "env": "clear_default"}
+
+    root = ET.parse(base_path).getroot()
+    info: dict[str, Any] = {"base": base_scenario, "seed": seed, "env": env_name or "clear_default"}
+
+    if seed is not None:
+        rng = random.Random(20271000 + int(seed))
+        if int(seed) == 0:
+            gate_x, gate_y = 27.0, 0.5
+            orange_x, orange_y = 31.8, 6.5
+        elif int(seed) % 2 == 1:
+            gate_x = round(rng.uniform(33.5, 37.0), 2)
+            gate_y = round(rng.uniform(-0.3, 0.8), 2)
+            orange_x = round(rng.uniform(30.5, 33.2), 2)
+            orange_y = round(rng.uniform(5.2, 7.8), 2)
+        else:
+            gate_x = round(rng.uniform(26.5, 30.5), 2)
+            gate_y = round(rng.uniform(-0.3, 0.8), 2)
+            orange_x = round(rng.uniform(29.5, 33.0), 2)
+            orange_y = round(rng.uniform(5.2, 7.8), 2)
+
+        drum_xs = [22.0, 24.0, 26.0, 28.0]
+        blue_x = round(rng.choice([22.0, 24.0]), 2)
+        other_xs = [x for x in drum_xs if x != blue_x]
+        rng.shuffle(other_xs)
+        drum_map = {
+            "drum_01_blue": blue_x,
+            "drum_02_red": other_xs[0],
+            "pinger_housing": other_xs[0],
+            "drum_03_red": other_xs[1],
+            "drum_04_red": other_xs[2],
+        }
+        flares = {
+            "flare_red": [round(36.0 + rng.uniform(-0.9, 0.9), 2), round(-5.0 + rng.uniform(-0.9, 0.9), 2)],
+            "flare_yellow": [round(23.0 + rng.uniform(-0.9, 0.9), 2), round(-4.0 + rng.uniform(-0.9, 0.9), 2)],
+            "flare_blue": [round(44.0 + rng.uniform(-0.9, 0.9), 2), round(-2.0 + rng.uniform(-0.9, 0.9), 2)],
+        }
+        for elem in root.findall(".//static"):
+            name = elem.get("name", "")
+            wt = elem.find("world_transform")
+            if wt is None:
+                continue
+            xyz = wt.get("xyz", "0 0 0").split()
+            if name == "navigation_gate":
+                wt.set("xyz", f"{gate_x} {gate_y} {xyz[2]}")
+            elif name == "orange_obstacle":
+                wt.set("xyz", f"{orange_x} {orange_y} {xyz[2]}")
+            elif name in drum_map:
+                wt.set("xyz", f"{drum_map[name]} {xyz[1]} {xyz[2]}")
+            elif name in flares:
+                fx, fy = flares[name]
+                wt.set("xyz", f"{fx} {fy} {xyz[2]}")
+        info.update({"gate": [gate_x, gate_y], "orange": [orange_x, orange_y], "blue_drum": [blue_x, -10.0], "flares": flares})
+
+    if env_cfg:
+        water = root.find(".//ocean/water")
+        if water is not None:
+            water.set("jerlov", f"{env_cfg['jerlov']:.2f}")
+        particles = root.find(".//ocean/particles")
+        if particles is not None:
+            particles.set("enabled", "true" if env_cfg["particles"] else "false")
+        sun = root.find(".//atmosphere/sun")
+        if sun is not None:
+            sun.set("azimuth", str(env_cfg["sun_az"]))
+            sun.set("elevation", str(env_cfg["sun_el"]))
+        for light in root.findall(".//light"):
+            if not light.get("name", "").startswith("ceiling_"):
+                continue
+            specs = light.find("specs")
+            if specs is not None:
+                specs.set("illuminance", str(env_cfg["illuminance"]))
+            color = light.find("color")
+            if color is not None:
+                color.set("rgb", env_cfg["light_rgb"])
+
+    ET.ElementTree(root).write(ACTIVE_SCN_PATH, encoding="utf-8", xml_declaration=True)
+    return ACTIVE_SCN_NAME, ACTIVE_SCN_PATH, info
+
+
+def sweep_stray_nodes() -> None:
+    pattern = f"{REPO_ROOT}/workspace_(sim|auv)/install/"
+    try:
+        r = subprocess.run(["pgrep", "-f", pattern], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if r.returncode == 0:
+            subprocess.run(["pkill", "-TERM", "-f", pattern], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(0.8)
+            subprocess.run(["pkill", "-KILL", "-f", pattern], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
+def default_model_path() -> str:
+    datas = REPO_ROOT / "workspace_auv" / "src" / "datas"
+    for name in ("SAUVC_2027_yolo11n.pt", "SAUVC_sim52.pt"):
+        p = datas / name
+        if p.is_file():
+            return str(p)
+    return ""
+
+
+class SimManager:
+    """Thread-safe controller for the Stonefish + ROS 2 simulation subprocess."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._proc: Optional[subprocess.Popen] = None
+        self._meta: dict[str, Any] = {
+            "running": False,
+            "pid": None,
+            "scenario": None,
+            "base_scenario": None,
+            "seed": None,
+            "env": "clear_default",
+            "speed": 1.0,
+            "domain": int(os.environ.get("ROS_DOMAIN_ID", "44")),
+            "run_dir": None,
+            "log_path": None,
+            "started_at": None,
+        }
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is not None:
+                self._proc = None
+                self._meta["running"] = False
+                self._meta["pid"] = None
+            return dict(self._meta)
+
+    def start(
+        self,
+        *,
+        base_scenario: str,
+        seed: Optional[int] = None,
+        env_name: str = "clear_default",
+        speed: float = 1.0,
+        domain: Optional[int] = None,
+        auto_run: bool = False,
+        sim_rate: float = 240.0,
+        model_path: str = "",
+    ) -> dict[str, Any]:
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None:
+                self._stop_locked()
+            else:
+                sweep_stray_nodes()
+
+            scn_name, scn_path, info = prepare_scenario(base_scenario, seed=seed, env_name=env_name)
+            run_dir = RUNS_ROOT / f"workbench_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+            run_dir.mkdir(parents=True, exist_ok=True)
+            log_path = run_dir / "sim_launch.log"
+
+            dom = int(domain) if domain is not None else int(os.environ.get("ROS_DOMAIN_ID", "44"))
+            spd = max(0.1, min(10.0, float(speed)))
+            mdl = model_path.strip() or default_model_path()
+            debug_mode = "false" if auto_run else "true"
+
+            launch_args = [
+                f"scenario_desc:={scn_name}",
+                f"simulation_rate:={sim_rate}",
+                "enable_ai:=true",
+                "enable_task:=true",
+                f"debug_mode:={debug_mode}",
+            ]
+            if mdl:
+                launch_args.append(f"perception_model_path:={mdl}")
+
+            cmd_str = (
+                "source /opt/ros/jazzy/setup.bash && "
+                f"source {REPO_ROOT}/workspace_auv/install/setup.bash && "
+                f"source {REPO_ROOT}/workspace_sim/install/setup.bash && "
+                f"exec ros2 launch uv_sim_bringup sim_bringup.py {' '.join(launch_args)}"
+            )
+            env = dict(os.environ)
+            env.setdefault("DISPLAY", ":1")
+            env["ROS_DOMAIN_ID"] = str(dom)
+            env["STONEFISH_REALTIME_FACTOR"] = str(spd)
+
+            log_fh = log_path.open("wb")
+            self._proc = subprocess.Popen(
+                ["bash", "-lc", cmd_str],
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                env=env,
+                start_new_session=True,
+            )
+            self._meta = {
+                "running": True,
+                "pid": self._proc.pid,
+                "scenario": scn_name,
+                "scenario_path": str(scn_path),
+                "base_scenario": base_scenario,
+                "seed": seed,
+                "env": env_name or "clear_default",
+                "speed": spd,
+                "domain": dom,
+                "auto_run": auto_run,
+                "run_dir": str(run_dir),
+                "log_path": str(log_path),
+                "started_at": datetime.now().strftime("%H:%M:%S"),
+                "info": info,
+            }
+            return dict(self._meta)
+
+    def _stop_locked(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is not None and proc.poll() is None:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait(timeout=2.0)
+        sweep_stray_nodes()
+        self._meta["running"] = False
+        self._meta["pid"] = None
+
+    def stop(self) -> dict[str, Any]:
+        with self._lock:
+            self._stop_locked()
+            return dict(self._meta)
+
+
+def read_tasks_config(path: Path = TASKS_JSON) -> dict[str, Any]:
+    raw = path.read_text(encoding="utf-8")
+    data = json.loads(raw)
+    return {"path": str(path), "raw": raw, "tasks": data.get("tasks", [])}
+
+
+def write_tasks_config(raw_text: str, path: Path = TASKS_JSON) -> dict[str, Any]:
+    parsed = json.loads(raw_text)
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("tasks"), list):
+        raise ValueError("JSON must be an object containing a 'tasks' list")
+    pretty = json.dumps(parsed, indent=2, ensure_ascii=False) + "\n"
+    path.write_text(pretty, encoding="utf-8")
+    return {"ok": True, "path": str(path), "count": len(parsed["tasks"]), "raw": pretty}

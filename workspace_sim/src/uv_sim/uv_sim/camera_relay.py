@@ -38,9 +38,10 @@ RELAY_PERIOD_SECONDS = 0.01
 RATE_LOG_PERIOD_SECONDS = 1.0
 #: Maximum allowed timestamp skew between left and right eyes for a synced stitch.
 #: Real hardware stereo cameras capture both sensors simultaneously on one ISP chip;
-#: in Stonefish, left/right callbacks arrive separately, so we require both eyes to
-#: deliver a fresh frame from the same sim tick before stitching.
-MAX_PAIR_STAMP_DIFF_SECONDS = 0.025
+#: in Stonefish, sequential OpenGL readback of two 1920x1080 cameras can introduce
+#: 30-80ms skew under load (or 2x speed), so 0.12s prevents ping-pong drop deadlocks
+#: while still rejecting stale multi-frame desyncs.
+MAX_PAIR_STAMP_DIFF_SECONDS = 0.12
 
 #: The two stereo pairs and their frame keys.
 PAIRS = ('front', 'down')

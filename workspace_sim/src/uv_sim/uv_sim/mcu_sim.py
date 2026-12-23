@@ -62,10 +62,12 @@ class McuSimNode(Node):
         self.declare_parameter('hil_mode', False)
         self.declare_parameter('pid_config_file', '')
         self.declare_parameter('heartbeat_timeout', 0.0)
+        self.declare_parameter('cascade_4dof', True)
         self._hil_mode = bool(self.get_parameter('hil_mode').value)
         self._pid_config_file = self.get_parameter('pid_config_file').value
         self._heartbeat_timeout = float(
             self.get_parameter('heartbeat_timeout').value)
+        self._cascade_4dof = bool(self.get_parameter('cascade_4dof').value)
 
         self._controller = None
         self.thrust = [0.0] * 6
@@ -111,7 +113,9 @@ class McuSimNode(Node):
         self._pid_config_path = resolve_pid_config_path(self._pid_config_file)
         self._pid_params = load_pid_params(self._pid_config_path, self.get_logger())
         self._controller = McuController(
-            self._pid_params, start_time=self._now_seconds()
+            self._pid_params,
+            start_time=self._now_seconds(),
+            cascade_4dof=self._cascade_4dof,
         )
 
         self._controller.force_disarm()
@@ -121,6 +125,8 @@ class McuSimNode(Node):
         self._servo = ZitServoState()
         self._servo_pub = self.create_publisher(ZitServoState, '/zit6/state/servo', 10)
         self._dropper_servo_pub = self.create_publisher(Float64, '/auv/dropper_servo', 10)
+        self._sauv_baffle_pub = self.create_publisher(Float64, '/sauv2026/joint/dropper_baffle', 10)
+        self._sauv_pushrod_pub = self.create_publisher(Float64, '/sauv2026/joint/dropper_pushrod', 10)
         self.create_timer(0.2, lambda: self._servo_pub.publish(self._servo))
         self._odom_pub = self.create_publisher(ZitOdom, '/zit6/state/odom', 10)
         self.create_service(SetOrigin, '/zit6/cmd/setorigin', self._set_origin)
@@ -199,9 +205,21 @@ class McuSimNode(Node):
         if msg.servo_id in (1, 2) and math.isfinite(msg.angle):
             setattr(self._servo, f'servo{msg.servo_id}_angle', msg.angle)
             if msg.servo_id == 1:
+                angle = float(msg.angle)
                 pub = getattr(self, '_dropper_servo_pub', None)
                 if pub is not None:
-                    pub.publish(Float64(data=float(msg.angle)))
+                    pub.publish(Float64(data=angle))
+                baffle_pub = getattr(self, '_sauv_baffle_pub', None)
+                if baffle_pub is not None:
+                    baffle_rad = max(0.0, min(1.35, angle))
+                    baffle_pub.publish(Float64(data=baffle_rad))
+                pushrod_pub = getattr(self, '_sauv_pushrod_pub', None)
+                if pushrod_pub is not None:
+                    pushrod_pub.publish(Float64(data=0.035 if angle > 0.3 else 0.0))
+                self.get_logger().info(
+                    f'Dropper servo1 cmd: angle={angle:.3f}rad -> '
+                    f'baffle={max(0.0, min(1.35, angle)):.3f}rad'
+                )
 
     def _set_origin(self, request, response):
         result = self._nav.set_origin(self._controller, time.monotonic(), response)
