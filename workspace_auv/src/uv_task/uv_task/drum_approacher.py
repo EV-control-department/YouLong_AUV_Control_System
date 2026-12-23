@@ -19,6 +19,8 @@
      自动抬升至 ``lift_depth``（默认 1.20 m），随后安全驶抵预设坐标上方。
 """
 
+from __future__ import annotations
+
 from collections import deque
 import math
 import threading
@@ -26,7 +28,7 @@ import time
 from typing import TYPE_CHECKING
 
 from uv_msgs.action import BasicMotion
-from uv_msgs.msg import DetectionArray
+from uv_msgs.msg import DetectionArray, ObjectPosition, ObjectPositionArray
 
 from .stereo_alignment import triangulate_front
 
@@ -60,6 +62,14 @@ _STOP_BEFORE_DRUM = 0.0         # 看到桶后，相对桶中心提前停下的�
 _CRUISE_YAW_EMA = 0.20          # 远距接近阶段边走边对准的 Yaw EMA 系数
 _MAX_YAW_STEP_DEG = 8.0         # 单次精密对准观测允许的最大跳变角 (deg)，抑制偶发单目误跳
 _MAX_DRUM_OFFSET_FROM_PRESET = 4.0  # 双目 3D 估计相对预设蓝桶坐标的最大允许偏差 (m)，过滤远距误匹配跳点
+
+# ── position.py 高置信度定位覆盖先验门限默认参数 ─────────────────────────────
+_POS_OVERRIDE_ENABLED = True        # 当 /perception/objects 给出高置信度蓝桶定位时，允许突破 max_drum_offset_from_preset
+_POS_OVERRIDE_MIN_QUALITY = 0.45    # position.py 定位质量阈值 (localization_quality >= 此值才采信)
+_POS_OVERRIDE_MIN_OBS = 6           # position.py 最少累积射线观测数 (num_observations >= 此值才采信)
+_POS_OVERRIDE_MAX_OFFSET = 8.0      # 覆盖先验门限时的最大允许偏差安全上限 (m)，防止远端异常点劫持航线
+_POS_OVERRIDE_MAX_AGE = 5.0         # /perception/objects 缓存最大有效时长 (s)
+_POS_OVERRIDE_AGREE_RADIUS = 1.5    # 突破先验门限时，双目 3D 点需与 position.py 估计一致的最大半径 (m)
 
 # ── 推进与滤波默认参数 ───────────────────────────────────────────────────────
 _FILTER_WINDOW = 6              # 蓝桶确认滑动窗口帧数
@@ -168,6 +178,28 @@ class DrumApproacher:
                 )
             ),
         )
+        self._pos_override_enabled = bool(
+            self._params.get('position_override_enabled', _POS_OVERRIDE_ENABLED)
+        )
+        self._pos_override_min_quality = float(
+            self._params.get('position_override_min_quality', _POS_OVERRIDE_MIN_QUALITY)
+        )
+        self._pos_override_min_obs = max(
+            1, int(self._params.get('position_override_min_obs', _POS_OVERRIDE_MIN_OBS))
+        )
+        self._pos_override_max_offset = max(
+            self._max_drum_offset,
+            float(self._params.get('position_override_max_offset', _POS_OVERRIDE_MAX_OFFSET)),
+        )
+        self._pos_override_max_age = max(
+            0.5, float(self._params.get('position_override_max_age', _POS_OVERRIDE_MAX_AGE))
+        )
+        self._pos_override_agree_radius = max(
+            0.3,
+            float(
+                self._params.get('position_override_agree_radius', _POS_OVERRIDE_AGREE_RADIUS)
+            ),
+        )
 
         # ── 推进与滤波参数 ─────────────────────────────────────────────────
         self._filter_window = max(1, int(self._params.get('filter_window', _FILTER_WINDOW)))
@@ -220,6 +252,7 @@ class DrumApproacher:
         # ── 感知订阅（任务开始建立，结束销毁）──────────────────────────────
         self._lock = threading.Lock()
         self._front_detections: dict[str, tuple[float, DetectionArray]] = {}
+        self._tracked_objects: tuple[float, list[ObjectPosition]] | None = None
         self._detect_windows: dict[str, deque] = {
             'front_left': deque(maxlen=self._filter_window),
             'front_right': deque(maxlen=self._filter_window),
@@ -233,6 +266,14 @@ class DrumApproacher:
                 10,
             )
             self._subs.append(sub)
+        if self._pos_override_enabled:
+            obj_sub = node.create_subscription(
+                ObjectPositionArray,
+                '/perception/objects',
+                self._obj_cb,
+                10,
+            )
+            self._subs.append(obj_sub)
 
         self._logger.info(
             f'DrumApproacher created: class_id={self._drum_cid}, '
@@ -248,6 +289,37 @@ class DrumApproacher:
             self._front_detections[camera_name] = (self._clock(), msg)
             if camera_name in self._detect_windows:
                 self._detect_windows[camera_name].append(1 if has_drum else 0)
+
+    def _obj_cb(self, msg: ObjectPositionArray) -> None:
+        with self._lock:
+            self._tracked_objects = (self._clock(), list(msg.objects))
+
+    def _get_confident_drum_object(self) -> tuple[float, float, float, float, int] | None:
+        """返回 /perception/objects 中最高质量的高置信度蓝桶估计 (x, y, z, quality, n_obs)。"""
+        if not self._pos_override_enabled:
+            return None
+        now = self._clock()
+        with self._lock:
+            entry = self._tracked_objects
+        if entry is None or (now - entry[0]) > self._pos_override_max_age:
+            return None
+        best = None
+        map_to_odom = getattr(self._node, 'map_to_odom', None)
+        for obj in entry[1]:
+            if int(obj.class_id) != self._drum_cid:
+                continue
+            q = float(obj.localization_quality)
+            n = int(obj.num_observations)
+            if q < self._pos_override_min_quality or n < self._pos_override_min_obs:
+                continue
+            ox, oy, oz = float(obj.world_x), float(obj.world_y), float(obj.world_z)
+            if callable(map_to_odom):
+                ox, oy, oz = map_to_odom(ox, oy, oz)
+            if math.hypot(ox - self._target_x, oy - self._target_y) > self._pos_override_max_offset:
+                continue
+            if best is None or (q, n) > (best[3], best[4]):
+                best = (ox, oy, oz, q, n)
+        return best
 
     def _is_cancelled(self) -> bool:
         return bool(self._stopped or getattr(self._node, 'stopped', False))
@@ -298,17 +370,35 @@ class DrumApproacher:
     def _is_valid_drum_3d(
         self, pos3d: tuple[float, float, float], cur_x: float, cur_y: float
     ) -> bool:
-        """校验双目三角测距 3D 点是否在预设蓝桶合理邻域内，过滤远距像素抖动导致的近场跳点。"""
+        """校验双目三角测距 3D 点是否在预设蓝桶合理邻域内，过滤远距像素抖动导致的近场跳点。
+
+        若超出 ``max_drum_offset_from_preset`` 但仍在 ``position_override_max_offset`` 内，
+        且 ``/perception/objects`` 提供了高置信度蓝桶定位并与双目点一致，则放行覆盖先验门限。
+        """
         dist_from_auv = math.hypot(pos3d[0] - cur_x, pos3d[1] - cur_y)
         if dist_from_auv < 0.25:
             return False
         rem_dist = math.hypot(self._target_x - cur_x, self._target_y - cur_y)
         if rem_dist > 4.0 and dist_from_auv < 1.5:
-            return False
+            conf_obj = self._get_confident_drum_object()
+            if (
+                conf_obj is None
+                or math.hypot(pos3d[0] - conf_obj[0], pos3d[1] - conf_obj[1])
+                > self._pos_override_agree_radius
+            ):
+                return False
         offset_from_preset = math.hypot(
             pos3d[0] - self._target_x, pos3d[1] - self._target_y
         )
-        return offset_from_preset <= self._max_drum_offset
+        if offset_from_preset <= self._max_drum_offset:
+            return True
+        if offset_from_preset <= self._pos_override_max_offset:
+            conf_obj = self._get_confident_drum_object()
+            if conf_obj is not None:
+                agree_dist = math.hypot(pos3d[0] - conf_obj[0], pos3d[1] - conf_obj[1])
+                if agree_dist <= self._pos_override_agree_radius:
+                    return True
+        return False
 
     def _measure_drum_bearing_and_pos(
         self,
@@ -589,6 +679,10 @@ class DrumApproacher:
             drum_dist = rem_dist
             if meas_now is not None and meas_now[1] is not None:
                 drum_dist = math.hypot(meas_now[1][0] - cur_x, meas_now[1][1] - cur_y)
+            else:
+                conf_obj = self._get_confident_drum_object()
+                if conf_obj is not None:
+                    drum_dist = math.hypot(conf_obj[0] - cur_x, conf_obj[1] - cur_y)
 
             if self._is_drum_confirmed():
                 if not ever_spotted:
@@ -690,6 +784,14 @@ class DrumApproacher:
                 return False
 
             cur_x, cur_y, _, _ = self._current_pose_xyzyaw()
+            if aligned_ok and est_xy is None:
+                conf_obj = self._get_confident_drum_object()
+                if conf_obj is not None:
+                    est_xy = (conf_obj[0], conf_obj[1])
+                    self._logger.info(
+                        f'DrumApproacher: using high-confidence position.py override '
+                        f'({est_xy[0]:.2f}, {est_xy[1]:.2f}, q={conf_obj[3]:.2f}, n={conf_obj[4]})'
+                    )
             if aligned_ok and est_xy is not None:
                 dx = est_xy[0] - cur_x
                 dy = est_xy[1] - cur_y
@@ -734,28 +836,38 @@ class DrumApproacher:
             )
             return True
 
-        # 4B. 若未识别到蓝桶 -> 已到距预设点 <= lift_before_dist -> 抬升后安全驶抵预设点
+        # 4B. 若未识别到蓝桶 -> 已到距预设点 <= lift_before_dist -> 抬升后安全驶抵目标点
         if not self._set_depth(self._lift_depth, 'lift to lift_depth before preset target'):
             return False
 
-        self._logger.info(
-            f'DrumApproacher: finishing approach to preset '
-            f'({self._target_x:.2f}, {self._target_y:.2f}, z={self._lift_depth:.2f}m)'
-        )
+        fallback_x, fallback_y = self._target_x, self._target_y
+        conf_obj = self._get_confident_drum_object()
+        if conf_obj is not None:
+            fallback_x, fallback_y = conf_obj[0], conf_obj[1]
+            self._logger.info(
+                f'DrumApproacher: unseen by front stereo, redirecting to high-confidence '
+                f'position.py drum ({fallback_x:.2f}, {fallback_y:.2f}, '
+                f'q={conf_obj[3]:.2f}, n={conf_obj[4]})'
+            )
+        else:
+            self._logger.info(
+                f'DrumApproacher: finishing approach to preset '
+                f'({fallback_x:.2f}, {fallback_y:.2f}, z={self._lift_depth:.2f}m)'
+            )
         ok, msg = self._node._send_action_goal(
             BasicMotion.Goal.WMOVE,
-            [self._target_x, self._target_y, self._lift_depth, heading],
+            [fallback_x, fallback_y, self._lift_depth, heading],
             'xyzrz',
             timeout=self._final_move_timeout,
         )
         if not ok:
             self._logger.error(f'DrumApproacher: preset WMOVE failed: {msg}')
             return False
-        self._node._cmd_x, self._node._cmd_y = self._target_x, self._target_y
+        self._node._cmd_x, self._node._cmd_y = fallback_x, fallback_y
         self._node._cmd_z, self._node._cmd_yaw = self._lift_depth, heading
         self._logger.info(
-            f'DrumApproacher: arrived at preset target '
-            f'({self._target_x:.2f}, {self._target_y:.2f}, z={self._lift_depth:.2f}m)'
+            f'DrumApproacher: arrived at fallback target '
+            f'({fallback_x:.2f}, {fallback_y:.2f}, z={self._lift_depth:.2f}m)'
         )
         return True
 

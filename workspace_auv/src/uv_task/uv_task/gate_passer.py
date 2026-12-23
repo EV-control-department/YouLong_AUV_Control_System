@@ -17,6 +17,8 @@
    - 对准完成后直接执行 ``bmovex``，向前移动 ``pass_distance``（默认 4.0 m）穿门。
 """
 
+from __future__ import annotations
+
 from collections import deque
 import math
 import threading
@@ -982,6 +984,32 @@ class GatePasser:
 
         if self._align_settle_s > 0.0 and not self._is_cancelled():
             self._sleep(self._align_settle_s)
+
+        if self._is_cancelled():
+            return False
+
+        # 关键修复：60 次非阻塞 wset 仅耗时 ~3s，横向大位移（如从 y=+3m 扫到 -5m）后船体往往仍在
+        # 滑行逼近中心；直接发起 bmovex 会偏着撞柱！先阻塞式 SET 'y' 确认横坐标落稳在门中心再穿门。
+        cur_x, cur_y = self._current_xy()
+        if abs(cur_y - filtered_y) > 0.12 and not self._is_cancelled():
+            self._logger.info(
+                f'GatePasser: confirming lateral settle y={cur_y:.3f}m -> {filtered_y:.3f}m '
+                f'before bmovex (z={fixed_z:.2f}m, yaw={fixed_yaw:.1f}°)'
+            )
+            ok_lat, msg_lat = self._node._send_action_goal(
+                BasicMotion.Goal.SET,
+                [cur_x, filtered_y, fixed_z, fixed_yaw],
+                'yrz',
+                timeout=15.0,
+            )
+            if not ok_lat:
+                self._logger.warn(
+                    f'GatePasser: lateral settle SET returned {msg_lat}; continuing with current pose'
+                )
+            else:
+                self._node._cmd_y = filtered_y
+                self._node._cmd_z = fixed_z
+                self._node._cmd_yaw = fixed_yaw
 
         if self._is_cancelled():
             return False

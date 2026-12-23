@@ -12,6 +12,8 @@
    随后在框内保持 ``surface_hold_s``（默认 3.0 s）完成比赛上浮判定。
 """
 
+from __future__ import annotations
+
 import math
 import time
 from typing import TYPE_CHECKING

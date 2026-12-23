@@ -118,8 +118,12 @@ void ROS2SimulationManager::SimulationClockSleep(uint64_t us)
     double rf = static_cast<double>(getRealtimeFactor());
     if (rf <= 0.0) rf = 1.0;
     uint64_t scaled_us = static_cast<uint64_t>(std::ceil(static_cast<double>(us) / rf));
+#ifdef STONEFISH_ROS2_FOXY
+    std::this_thread::sleep_for(std::chrono::microseconds(scaled_us));
+#else
     rclcpp::Duration duration = rclcpp::Duration::from_nanoseconds(scaled_us * 1000ULL);
     nh_->get_clock()->sleep_for(duration);
+#endif
 }
 
 std::map<std::string, rclcpp::ServiceBase::SharedPtr>& ROS2SimulationManager::getServices()
@@ -188,7 +192,11 @@ void ROS2SimulationManager::BuildScenario()
     bool success = parser.Parse(scenarioPath_);
 
     // Save log
+#ifdef STONEFISH_ROS2_FOXY
+    std::string logPath = "/tmp/stonefish_ros2_parser.log";
+#else
     std::string logPath = rclcpp::get_logging_directory().string() + "/stonefish_ros2_parser.log";
+#endif
     bool success2 = parser.SaveLog(logPath);
 
     if(!success)

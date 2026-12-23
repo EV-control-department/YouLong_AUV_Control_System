@@ -15,7 +15,7 @@ now the same entry point with the upper layers switched off::
 
 from launch import LaunchDescription
 from launch.actions import LogInfo
-from launch.substitutions import LaunchConfiguration, OrSubstitution
+from launch.substitutions import LaunchConfiguration, PythonExpression
 
 from uv_bringup.launch_common import arg, include
 from uv_sim_bringup.stonefish_common import (
@@ -112,9 +112,11 @@ def generate_launch_description():
                 when='enable_ai'),
         include('uv_nav', 'nav_launch.py', when='enable_nav'),
         include('uv_task', 'task_launch.py',
-                arguments={'debug_mode': OrSubstitution(
-                    LaunchConfiguration('debug_mode'),
-                    LaunchConfiguration('enable_llm_agent'))},
+                arguments={'debug_mode': PythonExpression([
+                    "'true' if ('", LaunchConfiguration('debug_mode'),
+                    "'.lower() == 'true' or '", LaunchConfiguration('enable_llm_agent'),
+                    "'.lower() == 'true') else 'false'"
+                ])},
                 when='enable_task'),
         include('uv_agent', 'agent_launch.py',
                 arguments={

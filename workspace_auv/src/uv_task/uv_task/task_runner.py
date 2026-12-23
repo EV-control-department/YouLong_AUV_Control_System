@@ -5,6 +5,8 @@ The task runner is the single source of truth for commanded position,
 tracked locally (not from external topics).
 """
 
+from __future__ import annotations
+
 import bisect
 import json
 import math
@@ -38,6 +40,7 @@ from uv_msgs.srv import ExecTask, RunTask
 from uv_task.arrow_surfacer import ArrowSurfacer
 from uv_task.drum_approacher import DrumApproacher
 from uv_task.flare_bumper import FlareBumper
+from uv_task.qualification_gate import QualificationGatePasser
 from uv_task.surfacing_zone import SurfacingZone
 from uv_task.gate_passer import GatePasser
 from uv_task.line_follower import LineFollower, _apply_body_delta
@@ -147,8 +150,20 @@ AGENT_DENIED_TASKS = frozenset({
     'get_sample', 'release_sampler',
     'avoid_orange_flare', 'pass_gate', 'approach_blue_drum', 'bump_flare',
     'dive_calibrate',
+    'pass_qualification_gate',
     'surface_in_square',
 })
+
+# ── drop_beacon 下视兜底搜桶与投球防吹走默认参数（均可在 tasks.json 中覆盖）────
+_DROP_DOWN_SEARCH_ENABLED = True     # 下视对准 TARGET_LOST 时，是否执行小半径兜底搜桶
+_DROP_DOWN_SEARCH_RADIUS = 1.5       # 下视兜底搜桶最大半径 (m)
+_DROP_DOWN_SEARCH_STEP = 0.75        # 下视兜底搜桶每圈扩展步长 (m)
+_DROP_DOWN_SEARCH_DEPTH = None       # 兜底搜桶可选深度 (m)；None 表示沿用当前/对准深度
+_DROP_DOWN_SEARCH_MIN_HITS = 2       # 兜底搜桶期间确认看到目标的最少连续命中次数
+_DROP_DOWN_SEARCH_TIMEOUT = 45.0     # 下视兜底搜桶总超时 (s)
+_DROP_DOWN_SEARCH_ARRIVE_TOL = 0.25  # 到达每个搜桶航点的容差 (m)
+_DROP_DOWN_SEARCH_HOLD_S = 0.4       # 到达每个搜桶航点后的短暂悬停观察时长 (s)
+_DROP_POST_OPEN_WAIT_S = 3.0         # 打开撒放器后原地悬停等待球落稳的时长 (s)，防止走太快把球吹跑
 
 
 class TaskRunnerNode(Node):
@@ -297,6 +312,7 @@ class TaskRunnerNode(Node):
             'pass_gate': self._task_pass_gate,
             'approach_blue_drum': self._task_approach_blue_drum,
             'bump_flare': self._task_bump_flare,
+            'pass_qualification_gate': self._task_pass_qualification_gate,
             'surface_in_square': self._task_surface_in_square,
         }
 
@@ -376,6 +392,12 @@ class TaskRunnerNode(Node):
             entry = (t, msg.robot_x, msg.robot_y, msg.robot_z,
                      msg.robot_roll, msg.robot_pitch, msg.robot_yaw)
             self._pose_buffer.append(entry)
+            self._pose_origin = (
+                float(msg.origin_x),
+                float(msg.origin_y),
+                float(msg.origin_z),
+                float(msg.origin_yaw),
+            )
 
             # 修剪过期条目（按时间衰减，不按 monotonic）
             cutoff = t - self._pose_buffer_duration
@@ -386,6 +408,23 @@ class TaskRunnerNode(Node):
 
             # 最新位姿（兼容旧逻辑 / fallback）
             self._robot_pose = entry[1:]
+
+    def map_to_odom(self, mx: float, my: float, mz: float = 0.0) -> tuple[float, float, float]:
+        """将 /perception/objects 的 map 坐标转换回任务执行使用的 odom 坐标系。"""
+        with self._perception_lock:
+            origin = getattr(self, '_pose_origin', None)
+        if origin is None:
+            return float(mx), float(my), float(mz)
+        ox, oy, oz, oyaw_deg = origin
+        rad = math.radians(oyaw_deg)
+        cy, sy = math.cos(rad), math.sin(rad)
+        dx = float(mx) - ox
+        dy = float(my) - oy
+        return (
+            cy * dx + sy * dy,
+            -sy * dx + cy * dy,
+            float(mz) - oz,
+        )
 
     @staticmethod
     def _lerp_angle_deg(a0: float, a1: float, frac: float) -> float:
@@ -691,7 +730,11 @@ class TaskRunnerNode(Node):
         return False
 
     def _alignment_image_cb(self,msg):
-        self._alignment_image_size=(msg.width//2,msg.height)
+        # vision.py scales published Detection coords to canonical (1920, 1080)
+        # for the down camera, so ignore downscaled sim streams (e.g. 640x360) here.
+        eye_w, eye_h = msg.width // 2, msg.height
+        if eye_w >= 1280 and eye_h >= 720:
+            self._alignment_image_size = (eye_w, eye_h)
 
     def _align_to_class(self, class_id: int, label: str) -> bool:
         """Track stereo target estimates with 200 continuous SET target updates."""
@@ -716,7 +759,7 @@ class TaskRunnerNode(Node):
             if ok:self._cmd_x,self._cmd_y,self._cmd_z,self._cmd_yaw=point
             return ok
         def hold():
-            ok,_=self._send_action_goal(BasicMotion.Goal.STAY,[0,0,0,0],timeout=2.)
+            ok,_=self._send_action_goal(BasicMotion.Goal.STAY,[0.0,0.0,0.0,0.0],timeout=2.0)
             return ok
         previous=self._indicator_state
         self.set_indicator(INDICATOR_ALIGNING)
@@ -948,7 +991,7 @@ class TaskRunnerNode(Node):
         goal = BasicMotion.Goal()
         goal.cmd_type = cmd_type
         goal.axes = axes
-        goal.target = target
+        goal.target = [float(v) for v in target]
         goal.timeout = float(effective_timeout)
         goal.duration = float(duration)
         goal.update_only=bool(update_only)
@@ -1597,6 +1640,14 @@ class TaskRunnerNode(Node):
         finally:
             bumper.destroy()
 
+    def _task_pass_qualification_gate(self, p: dict) -> bool:
+        """执行 SAUVC 资格赛正向穿门 -> 180° 掉头 -> 反向穿门任务。"""
+        qual = QualificationGatePasser(self, p)
+        try:
+            return qual.execute()
+        finally:
+            qual.destroy()
+
     def _task_surface_in_square(self, p: dict) -> bool:
         """执行 SAUVC 上浮区航渡与垂直上浮任务 — 创建 SurfacingZone 子对象并运行。"""
         surf = SurfacingZone(self, p)
@@ -1607,8 +1658,118 @@ class TaskRunnerNode(Node):
 
     # ── 投信标 / 采水 / 释放取水器 ─────────────────────────────────
 
+    def _downward_fallback_search(
+        self,
+        class_id: int,
+        label: str,
+        *,
+        radius: float = _DROP_DOWN_SEARCH_RADIUS,
+        step: float = _DROP_DOWN_SEARCH_STEP,
+        search_depth: float | None = _DROP_DOWN_SEARCH_DEPTH,
+        min_hits: int = _DROP_DOWN_SEARCH_MIN_HITS,
+        timeout_s: float = _DROP_DOWN_SEARCH_TIMEOUT,
+        arrive_tol: float = _DROP_DOWN_SEARCH_ARRIVE_TOL,
+        hold_s: float = _DROP_DOWN_SEARCH_HOLD_S,
+    ) -> bool:
+        """下视对准失败 (TARGET_LOST) 时的可调深小半径方阵兜底搜索。"""
+        if search_depth is not None:
+            sz = float(search_depth)
+            if abs(sz - self._cmd_z) > 0.03:
+                self.get_logger().info(
+                    f'🔍 Fallback search [{label}]: setting search_depth -> z={sz:.2f}m'
+                )
+                ok, msg = self._send_action_goal(
+                    BasicMotion.Goal.SET,
+                    [self._cmd_x, self._cmd_y, sz, self._cmd_yaw],
+                    'z',
+                    timeout=25.0,
+                )
+                if ok:
+                    self._cmd_z = sz
+                else:
+                    self.get_logger().warn(
+                        f'Fallback search [{label}]: search_depth SET failed: {msg}'
+                    )
+
+        pose = self._robot_pose
+        if pose is not None:
+            ox, oy, oyaw = float(pose[0]), float(pose[1]), float(pose[5])
+        else:
+            ox, oy, oyaw = float(self._cmd_x), float(self._cmd_y), float(self._cmd_yaw)
+
+        radius = max(0.2, float(radius))
+        step = max(0.2, min(radius, float(step)))
+        rings: list[float] = []
+        r = step
+        while r < radius - 1e-3:
+            rings.append(r)
+            r += step
+        rings.append(radius)
+
+        waypoints: list[tuple[float, float]] = []
+        for ring_r in rings:
+            for dx, dy in self._SEARCH_DIRS:
+                waypoints.append((ox + ring_r * dx, oy + ring_r * dy))
+
+        self.get_logger().info(
+            f'🔍 Fallback search [{label}]: origin=({ox:.2f}, {oy:.2f}, z={self._cmd_z:.2f}m), '
+            f'radius={radius:.2f}m, step={step:.2f}m, waypoints={len(waypoints)}'
+        )
+
+        deadline = time.monotonic() + max(1.0, float(timeout_s))
+        hits = 0
+        min_hits = max(1, int(min_hits))
+
+        def _check_found() -> bool:
+            nonlocal hits
+            if self._best_down_detection(class_id) is not None:
+                hits += 1
+                if hits >= min_hits:
+                    self._send_action_goal(
+                        BasicMotion.Goal.STAY, [0.0, 0.0, 0.0, 0.0], '', timeout=2.0, quiet=True
+                    )
+                    self.get_logger().info(
+                        f'🔍 Fallback search [{label}]: reacquired target (hits={hits})'
+                    )
+                    return True
+            else:
+                hits = 0
+            return False
+
+        for wx, wy in waypoints:
+            if self.stopped or time.monotonic() >= deadline:
+                return False
+            arrived_at: float | None = None
+            while not self.stopped and time.monotonic() < deadline:
+                if _check_found():
+                    return True
+                ok, _ = self._send_action_goal(
+                    BasicMotion.Goal.SET,
+                    [wx, wy, self._cmd_z, oyaw],
+                    'xyzrz',
+                    timeout=2.0,
+                    quiet=True,
+                    update_only=True,
+                )
+                if ok:
+                    self._cmd_x, self._cmd_y, self._cmd_yaw = wx, wy, oyaw
+                cur = self._robot_pose
+                if cur is not None:
+                    dist = math.hypot(wx - float(cur[0]), wy - float(cur[1]))
+                    if dist <= arrive_tol:
+                        if arrived_at is None:
+                            arrived_at = time.monotonic()
+                        elif (time.monotonic() - arrived_at) >= hold_s:
+                            break
+                else:
+                    break
+                time.sleep(0.10)
+
+        self.get_logger().warn(f'🔍 Fallback search [{label}]: target not found within {radius:.2f}m')
+        return False
+
     def _task_drop_beacon(self, p: dict) -> bool:
-        """可选下视对准 + 机体系偏置微调 + 稳态 + 舵机开仓投球。
+        """可选下视对准（含失锁兜底搜桶与深度调节）+ 机体系偏置微调 + 下潜至投球深度 + 稳态 + 舵机开仓 + 投后悬停防吹跑。
 
         不传 ``align_class_id`` / ``drop_offset_*`` 时保持原有纯舵机触发行为。
         """
@@ -1618,6 +1779,17 @@ class TaskRunnerNode(Node):
         drop_offset_x = float(p.get('drop_offset_x', 0.0))
         drop_offset_y = float(p.get('drop_offset_y', 0.0))
         drop_settle_s = max(0.0, float(p.get('drop_settle_s', 0.0)))
+        post_open_wait_s = max(0.0, float(p.get('drop_post_open_wait_s', _DROP_POST_OPEN_WAIT_S)))
+        down_search_enabled = bool(p.get('down_search_enabled', _DROP_DOWN_SEARCH_ENABLED))
+        down_search_radius = float(p.get('down_search_radius', _DROP_DOWN_SEARCH_RADIUS))
+        down_search_step = float(p.get('down_search_step', _DROP_DOWN_SEARCH_STEP))
+        down_search_depth = p.get('down_search_depth', _DROP_DOWN_SEARCH_DEPTH)
+        down_search_min_hits = int(p.get('down_search_min_hits', _DROP_DOWN_SEARCH_MIN_HITS))
+        down_search_timeout = float(p.get('down_search_timeout', _DROP_DOWN_SEARCH_TIMEOUT))
+        down_search_arrive_tol = float(
+            p.get('down_search_arrive_tol', _DROP_DOWN_SEARCH_ARRIVE_TOL)
+        )
+        down_search_hold_s = float(p.get('down_search_hold_s', _DROP_DOWN_SEARCH_HOLD_S))
         servo_id = int(p.get('servo_id', 1))
         angle = float(p.get('angle_rad', self.ANGLE_DROP_BEACON))
         reset_delay = max(0.0, float(p.get('servo_reset_delay', 0.0)))
@@ -1640,24 +1812,30 @@ class TaskRunnerNode(Node):
         if align_cid >= 0:
             self.get_logger().info(
                 f'🎯 drop_beacon: downward stereo aligning to class_id={align_cid}')
-            if not self._align_to_class(align_cid, f'drop target (cid={align_cid})'):
+            aligned = self._align_to_class(align_cid, f'drop target (cid={align_cid})')
+            if not aligned and down_search_enabled and not self.stopped:
+                self.get_logger().warn(
+                    f'drop_beacon: downward align failed -> starting fallback search '
+                    f'(radius={down_search_radius:.2f}m, depth={down_search_depth})'
+                )
+                if self._downward_fallback_search(
+                    align_cid,
+                    f'drop target (cid={align_cid})',
+                    radius=down_search_radius,
+                    step=down_search_step,
+                    search_depth=down_search_depth,
+                    min_hits=down_search_min_hits,
+                    timeout_s=down_search_timeout,
+                    arrive_tol=down_search_arrive_tol,
+                    hold_s=down_search_hold_s,
+                ):
+                    aligned = self._align_to_class(
+                        align_cid, f'drop target retry (cid={align_cid})'
+                    )
+            if not aligned:
                 self.get_logger().warn(
                     'drop_beacon: downward align did not fully converge, '
                     'continuing with current pose')
-
-        if drop_depth is not None:
-            dz = float(drop_depth)
-            self.get_logger().info(f'🎯 drop_beacon: setting drop_depth -> z={dz:.2f}m')
-            ok, msg = self._send_action_goal(
-                BasicMotion.Goal.SET,
-                [self._cmd_x, self._cmd_y, dz, self._cmd_yaw],
-                'z',
-                timeout=25.0,
-            )
-            if ok:
-                self._cmd_z = dz
-            else:
-                self.get_logger().warn(f'drop_beacon: drop_depth SET failed: {msg}')
 
         if abs(drop_offset_x) > 1e-4 or abs(drop_offset_y) > 1e-4:
             self.get_logger().info(
@@ -1677,6 +1855,20 @@ class TaskRunnerNode(Node):
             else:
                 self.get_logger().warn(f'drop_beacon: BMOVE offset failed: {msg}')
 
+        if drop_depth is not None:
+            dz = float(drop_depth)
+            self.get_logger().info(f'🎯 drop_beacon: descending to drop_depth -> z={dz:.2f}m')
+            ok, msg = self._send_action_goal(
+                BasicMotion.Goal.SET,
+                [self._cmd_x, self._cmd_y, dz, self._cmd_yaw],
+                'z',
+                timeout=25.0,
+            )
+            if ok:
+                self._cmd_z = dz
+            else:
+                self.get_logger().warn(f'drop_beacon: drop_depth SET failed: {msg}')
+
         if drop_settle_s > 0.0:
             self._send_action_goal(
                 BasicMotion.Goal.STAY, [0.0, 0.0, 0.0, 0.0], '', timeout=3.0, quiet=True)
@@ -1687,13 +1879,27 @@ class TaskRunnerNode(Node):
                 return False
 
         self.set_servo(angle, 'drop beacon', servo_id)
-        self.get_logger().info('🔫 Beacon servo command sent')
+        self.get_logger().info(
+            f'🔫 Beacon servo command sent (post_open_wait={post_open_wait_s:.1f}s, '
+            f'reset_delay={reset_delay:.1f}s)'
+        )
 
-        if reset_delay > 0.0:
-            t_end = time.monotonic() + reset_delay
-            while time.monotonic() < t_end and not self.stopped:
-                time.sleep(min(0.1, max(0.01, t_end - time.monotonic())))
-            if not self.stopped:
+        total_wait = max(reset_delay, post_open_wait_s)
+        if total_wait > 0.0:
+            self._send_action_goal(
+                BasicMotion.Goal.STAY, [0.0, 0.0, 0.0, 0.0], '', timeout=3.0, quiet=True)
+            t0 = time.monotonic()
+            servo_reset_done = reset_delay <= 0.0
+            while not self.stopped:
+                elapsed = time.monotonic() - t0
+                if not servo_reset_done and elapsed >= reset_delay:
+                    self.set_servo(reset_angle, 'reset dropper servo', servo_id)
+                    servo_reset_done = True
+                if elapsed >= total_wait:
+                    break
+                next_event = total_wait if servo_reset_done else min(reset_delay, total_wait)
+                time.sleep(min(0.1, max(0.01, next_event - elapsed)))
+            if not servo_reset_done and not self.stopped:
                 self.set_servo(reset_angle, 'reset dropper servo', servo_id)
         return True
 

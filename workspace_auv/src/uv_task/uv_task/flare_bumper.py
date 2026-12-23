@@ -17,6 +17,8 @@
    随后执行 ``BMOVE x = -retreat_distance``（默认 -1.2 m）安全倒车脱离，准备前往下一目标。
 """
 
+from __future__ import annotations
+
 from collections import deque
 import math
 import threading

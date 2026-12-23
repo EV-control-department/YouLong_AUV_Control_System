@@ -860,3 +860,187 @@ def test_surfacing_zone_travels_settles_and_surfaces():
     z_goals = [g for g in node.goals if g['cmd_type'] == BasicMotion.Goal.SET and g['axes'] == 'z']
     assert z_goals[0]['target'][2] == pytest.approx(1.20)
     assert z_goals[-1]['target'][2] == pytest.approx(0.05)
+
+
+def test_drum_approacher_position_override_allows_large_prior_error():
+    """High-confidence /perception/objects overrides max_drum_offset_from_preset (e.g. 4.5m)."""
+    from uv_msgs.msg import ObjectPosition, ObjectPositionArray
+    from uv_task.drum_approacher import DrumApproacher
+
+    node = _FakeTaskRunner(x=10.0, y=0.0, z=1.2, yaw=0.0)
+    clk = _FakeClock()
+    # True drum is 4.5m off from preset (21.5, 0.0) -> (17.0, 0.0)
+    drum_pos = np.array([17.0, 0.0, 1.80])
+
+    approacher = DrumApproacher(
+        node,
+        {
+            'drum_class_id': 0,
+            'target_x': 21.5,
+            'target_y': 0.0,
+            'search_depth': 1.45,
+            'lift_depth': 1.20,
+            'lift_before_dist': 2.0,
+            'align_trigger_dist': 4.5,
+            'max_drum_offset_from_preset': 4.0,
+            'position_override_enabled': True,
+            'position_override_min_quality': 0.45,
+            'position_override_min_obs': 6,
+            'position_override_max_offset': 8.0,
+            'position_override_agree_radius': 1.5,
+            'filter_window': 6,
+            'filter_min_hits': 3,
+            'align_observations': 15,
+            'align_interval': 0.05,
+        },
+        clock=clk.now,
+        sleep=clk.sleep,
+    )
+
+    # Without /perception/objects, 4.5m offset is rejected
+    assert approacher._is_valid_drum_3d((17.0, 0.0, 1.80), 13.0, 0.0) is False
+
+    # Low-quality object must NOT override
+    low_arr = ObjectPositionArray()
+    low_obj = ObjectPosition()
+    low_obj.class_id = 0
+    low_obj.world_x, low_obj.world_y, low_obj.world_z = 17.05, -0.05, 1.80
+    low_obj.localization_quality = 0.25
+    low_obj.num_observations = 10
+    low_arr.objects = [low_obj]
+    approacher._obj_cb(low_arr)
+    assert approacher._is_valid_drum_3d((17.0, 0.0, 1.80), 13.0, 0.0) is False
+
+    # High-confidence object DOES override for agreeing stereo point, still rejects far outlier
+    hi_arr = ObjectPositionArray()
+    hi_obj = ObjectPosition()
+    hi_obj.class_id = 0
+    hi_obj.world_x, hi_obj.world_y, hi_obj.world_z = 17.05, -0.05, 1.80
+    hi_obj.localization_quality = 0.65
+    hi_obj.num_observations = 12
+    hi_arr.objects = [hi_obj]
+    approacher._obj_cb(hi_arr)
+    assert approacher._is_valid_drum_3d((17.0, 0.0, 1.80), 13.0, 0.0) is True
+    assert approacher._is_valid_drum_3d((17.0, 3.0, 1.80), 13.0, 0.0) is False
+
+    # End-to-end approach converges onto true drum (17.0, 0.0), not preset (21.5, 0.0)
+    orig_sleep = clk.sleep
+
+    def step_sleep(dt: float):
+        orig_sleep(dt)
+        pose = node._robot_pose
+        approacher._obj_cb(hi_arr)
+        l_px = _project_front(drum_pos, pose, -0.05)
+        r_px = _project_front(drum_pos, pose, +0.05)
+        approacher._det_cb('front_left', _make_array([_make_det(0, *l_px)], clk.now()))
+        approacher._det_cb('front_right', _make_array([_make_det(0, *r_px)], clk.now()))
+
+    approacher._sleep = step_sleep
+    try:
+        assert approacher.execute() is True
+    finally:
+        approacher.destroy()
+
+    wmove = [g for g in node.goals if g['cmd_type'] == BasicMotion.Goal.WMOVE][-1]
+    assert math.hypot(wmove['target'][0] - drum_pos[0], wmove['target'][1] - drum_pos[1]) < 0.35
+
+
+def test_drop_beacon_fallback_search_depth_and_post_open_wait(monkeypatch):
+    """drop_beacon runs depth-adjusted fallback search on align failure, dives deeper before drop,
+    and holds position for drop_post_open_wait_s after opening servo."""
+    from uv_task.task_runner import TaskRunnerNode
+
+    events = []
+    align_calls = [0]
+
+    class _DummyLogger:
+        def info(self, msg): pass
+        def warn(self, msg): pass
+        def error(self, msg): pass
+
+    class _MockDropRunner:
+        ANGLE_DROP_BEACON = math.pi / 2
+        ANGLE_INIT = 0.0
+        _SEARCH_DIRS = TaskRunnerNode._SEARCH_DIRS
+
+        def __init__(self):
+            self.stopped = False
+            self._cmd_x, self._cmd_y, self._cmd_z, self._cmd_yaw = 10.0, 0.0, 1.2, 0.0
+            self._robot_pose = [10.0, 0.0, 1.2, 0.0, 0.0, 0.0]
+            self._det_seen = False
+
+        def get_logger(self):
+            return _DummyLogger()
+
+        def _send_action_goal(self, cmd_type, target, axes='', timeout=10.0, quiet=False, update_only=False):
+            events.append(('goal', cmd_type, list(target), axes))
+            if cmd_type == BasicMotion.Goal.SET:
+                if 'z' in axes:
+                    self._robot_pose[2] = target[2]
+                if 'x' in axes:
+                    self._robot_pose[0] = target[0]
+                if 'y' in axes:
+                    self._robot_pose[1] = target[1]
+            elif cmd_type == BasicMotion.Goal.BMOVE:
+                self._robot_pose[0] += target[0]
+                self._robot_pose[1] += target[1]
+            return True, 'OK'
+
+        def _align_to_class(self, class_id, label):
+            align_calls[0] += 1
+            events.append(('align', align_calls[0], self._cmd_z))
+            return align_calls[0] >= 2
+
+        def _best_down_detection(self, class_id):
+            # Target becomes visible once fallback search moves to x >= 10.7
+            if self._robot_pose[0] >= 10.7:
+                return _make_det(class_id, 640.0, 480.0, 0.9)
+            return None
+
+        def set_servo(self, angle, label, servo_id):
+            events.append(('servo', round(angle, 3), label, servo_id, self._cmd_z))
+
+        _downward_fallback_search = TaskRunnerNode._downward_fallback_search
+        _task_drop_beacon = TaskRunnerNode._task_drop_beacon
+
+    t_now = [0.0]
+    monkeypatch.setattr('uv_task.task_runner.time.monotonic', lambda: t_now[0])
+    monkeypatch.setattr('uv_task.task_runner.time.sleep', lambda dt: t_now.__setitem__(0, t_now[0] + dt))
+
+    runner = _MockDropRunner()
+    ok = runner._task_drop_beacon({
+        'align_class_id': 0,
+        'align_depth': 0.65,
+        'down_search_enabled': True,
+        'down_search_radius': 1.5,
+        'down_search_step': 0.75,
+        'down_search_depth': 0.95,
+        'down_search_min_hits': 2,
+        'down_search_timeout': 10.0,
+        'down_search_hold_s': 0.1,
+        'drop_depth': 1.20,
+        'drop_offset_x': 0.30,
+        'drop_offset_y': -0.045,
+        'drop_settle_s': 0.5,
+        'drop_post_open_wait_s': 3.5,
+        'servo_id': 1,
+        'angle_rad': 1.5708,
+        'servo_reset_delay': 2.0,
+        'servo_reset_angle': 0.0,
+    })
+    assert ok is True
+    # Align called twice: initial at 0.65m (failed) -> fallback search at 0.95m -> retry align at 0.95m (succeeded)
+    assert ('align', 1, 0.65) in events
+    assert ('align', 2, 0.95) in events
+    # BMOVE happens before descending to drop_depth=1.20m, and servo opens at z=1.20m
+    bmove_idx = next(i for i, e in enumerate(events) if e[0] == 'goal' and e[1] == BasicMotion.Goal.BMOVE)
+    drop_z_idx = next(
+        i for i, e in enumerate(events)
+        if e[0] == 'goal' and e[1] == BasicMotion.Goal.SET and e[3] == 'z' and abs(e[2][2] - 1.20) < 1e-3
+    )
+    open_idx = next(i for i, e in enumerate(events) if e[0] == 'servo' and e[2] == 'drop beacon')
+    reset_idx = next(i for i, e in enumerate(events) if e[0] == 'servo' and e[2] == 'reset dropper servo')
+    assert bmove_idx < drop_z_idx < open_idx < reset_idx
+    assert events[open_idx][4] == pytest.approx(1.20)
+    # Total elapsed time includes drop_settle_s (0.5) + post_open_wait_s (3.5) >= 4.0s
+    assert t_now[0] >= 4.0

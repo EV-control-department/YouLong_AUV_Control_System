@@ -54,7 +54,11 @@ private:
 
 int main(int argc, char **argv)
 {
+#ifdef STONEFISH_ROS2_FOXY
+	rclcpp::init(argc, argv, rclcpp::InitOptions());
+#else
 	rclcpp::init(argc, argv, rclcpp::InitOptions(), rclcpp::SignalHandlerOptions::None);
+#endif
     
     //Check number of command line arguments
 	if(argc < 7)

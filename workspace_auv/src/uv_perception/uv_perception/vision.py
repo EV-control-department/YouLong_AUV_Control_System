@@ -17,6 +17,8 @@ Parameters:
     dataset_dir (str): Where to write them (default ~/.ros/auv_dataset, '~' expanded).
 """
 
+from __future__ import annotations
+
 import math
 import json
 import os
@@ -34,7 +36,7 @@ from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from geometry_msgs.msg import Vector3Stamped
-from sensor_msgs.msg import Image
+from sensor_msgs.msg import CompressedImage, Image
 from std_msgs.msg import Header, Int32MultiArray, String
 from uv_perception.gate_evidence import image_gate_evidence
 from uv_perception.segmentation_geometry import class_name, instance_geometry
@@ -571,11 +573,18 @@ class VisionNode(Node):
 
         # Image source: ROS topics (sim) or V4L2 devices (real)
         if self._sim_mode:
+            compressed_qos = QoSProfile(depth=2, reliability=ReliabilityPolicy.BEST_EFFORT)
             if self._enable_front_camera:
                 self.create_subscription(Image, '/auv/front_cam/stitched', self._front_img_cb, 10)
+                self.create_subscription(
+                    CompressedImage, '/auv/front_cam/stitched/compressed',
+                    self._front_compressed_cb, compressed_qos)
             if self._enable_down_camera:
                 self.create_subscription(Image, '/auv/down_cam/stitched', self._down_img_cb, 10)
-            self.get_logger().info('Vision node started (sim mode: ROS topics)')
+                self.create_subscription(
+                    CompressedImage, '/auv/down_cam/stitched/compressed',
+                    self._down_compressed_cb, compressed_qos)
+            self.get_logger().info('Vision node started (sim mode: ROS raw + compressed topics)')
             active_cams = []
             if self._enable_front_camera:
                 active_cams.append('front')
@@ -928,6 +937,12 @@ class VisionNode(Node):
     def _down_img_cb(self, msg: Image):
         self._submit_image(msg, 'down')
 
+    def _front_compressed_cb(self, msg: CompressedImage):
+        self._submit_work('front', ('ros_compressed', msg))
+
+    def _down_compressed_cb(self, msg: CompressedImage):
+        self._submit_work('down', ('ros_compressed', msg))
+
     def _submit_image(self, msg: Image, camera: str):
         """Queue the latest ROS image without allowing executor backlog."""
         if not self._cv_bridge_ok:
@@ -973,6 +988,24 @@ class VisionNode(Node):
 
     def _process_work(self, work, camera: str):
         source = work[0]
+        if source == 'ros_compressed':
+            msg = work[1]
+            try:
+                buf = np.frombuffer(msg.data, dtype=np.uint8)
+                cv_img = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+                if cv_img is None:
+                    raise ValueError('cv2.imdecode returned None')
+            except Exception as e:
+                self.get_logger().warn(f'Compressed image decode failed ({camera}): {e}')
+                return
+            if not self._capture_frame_logged[camera]:
+                self._capture_frame_logged[camera] = True
+                self.get_logger().info(
+                    f'{camera} camera first frame received (ros_compressed): '
+                    f'shape={cv_img.shape}, bytes={len(msg.data)}')
+            self._process_frame(msg.header, cv_img, camera)
+            return
+
         if source == 'ros_image':
             msg = work[1]
             try:
@@ -980,6 +1013,11 @@ class VisionNode(Node):
             except Exception as e:
                 self.get_logger().warn(f'Image conversion failed ({camera}): {e}')
                 return
+            if not self._capture_frame_logged[camera]:
+                self._capture_frame_logged[camera] = True
+                self.get_logger().info(
+                    f'{camera} camera first frame received (ros_image): '
+                    f'shape={cv_img.shape}')
             self._process_frame(msg.header, cv_img, camera)
             return
 
@@ -1081,14 +1119,23 @@ class VisionNode(Node):
         left_name = f'{camera}_left'
         right_name = f'{camera}_right'
 
+        # Canonical per-eye resolution expected by position.py / uv_task geometry.
+        nom_w, nom_h = (FRONT_CAMERA_RESOLUTION if camera == 'front'
+                        else DOWN_CAMERA_RESOLUTION)
+        eye_h, eye_w = left_img.shape[:2]
+        scale_x = float(nom_w) / float(eye_w) if eye_w > 0 else 1.0
+        scale_y = float(nom_h) / float(eye_h) if eye_h > 0 else 1.0
+
         # Run detection & filtering on left half
         det_left, polys_left, line_left, debug_info_left = self._detect(header, left_name, left_img)
-        self.pub_det[left_name].publish(det_left)
+        self.pub_det[left_name].publish(
+            self._scale_detection_array(det_left, scale_x, scale_y))
         self.pub_line[left_name].publish(line_left)
 
         # Run detection & filtering on right half
         det_right, polys_right, line_right, debug_info_right = self._detect(header, right_name, right_img)
-        self.pub_det[right_name].publish(det_right)
+        self.pub_det[right_name].publish(
+            self._scale_detection_array(det_right, scale_x, scale_y))
         self.pub_line[right_name].publish(line_right)
 
         # 更新该相机的 FPS 与检测统计（供 HUD 与 /status 接口使用）
@@ -1266,6 +1313,27 @@ class VisionNode(Node):
                     return payload, sequence
                 self._stream_condition.wait(timeout=0.5)
         return None
+
+    @staticmethod
+    def _scale_detection_array(det_msg: DetectionArray, sx: float, sy: float) -> DetectionArray:
+        """Scale Detection pixel coords to canonical camera resolution without mutating det_msg."""
+        if abs(sx - 1.0) < 1e-4 and abs(sy - 1.0) < 1e-4:
+            return det_msg
+        scaled = DetectionArray()
+        scaled.header = det_msg.header
+        scaled.camera_name = det_msg.camera_name
+        for d in det_msg.detections:
+            sd = Detection()
+            sd.class_id = d.class_id
+            sd.confidence = d.confidence
+            sd.pixel_x = float(d.pixel_x * sx)
+            sd.pixel_y = float(d.pixel_y * sy)
+            sd.bbox_x1 = float(d.bbox_x1 * sx)
+            sd.bbox_y1 = float(d.bbox_y1 * sy)
+            sd.bbox_x2 = float(d.bbox_x2 * sx)
+            sd.bbox_y2 = float(d.bbox_y2 * sy)
+            scaled.detections.append(sd)
+        return scaled
 
     def _detect(self, header, camera_name: str, cv_img) -> tuple:
         """运行 YOLO 并在同一模型上提取 LineState 及调试信息。"""

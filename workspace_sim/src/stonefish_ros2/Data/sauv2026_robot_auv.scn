@@ -476,31 +476,31 @@
 			<link name="Vehicle"/>
 			<!-- 适配 sauv2026 body_camera.obj (x∈[0.255,0.286], z∈[0.059,0.110])：置于镜头前方零遮挡 -->
 			<origin rpy="1.5708 0 1.5708" xyz="0.295 -0.05 0.085"/>
-			<specs resolution_x="1280" resolution_y="960" horizontal_fov="57.19"/>
+			<specs resolution_x="640" resolution_y="480" horizontal_fov="57.19"/>
 			<ros_publisher topic="/sim/front_cam/left"/>
 		</sensor>
 
 		<sensor name="front_cam_right" type="camera" rate="20.0">
 			<link name="Vehicle"/>
 			<origin rpy="1.5708 0 1.5708" xyz="0.295 0.05 0.085"/>
-			<specs resolution_x="1280" resolution_y="960" horizontal_fov="57.19"/>
+			<specs resolution_x="640" resolution_y="480" horizontal_fov="57.19"/>
 			<ros_publisher topic="/sim/front_cam/right"/>
 		</sensor>
 
-		<!-- 分辨率与实机对齐（2026-09-12 实测录像 /home/origin/recordings）：
-		     前视单目 1280x960（实机 2560x960 stitched），下视单目 1920x1080（实机 3840x1080 stitched）。
+		<!-- 单目统一 640 宽以 1:1 匹配 YOLO imgsz=640（保持宽高比与 hfov 不变，GPU 渲染/回读降 4-9 倍）：
+		     前视 640x480 (4:3)，下视 640x360 (16:9)；vision.py 发布检测时等比还原到标称 1280x960 / 1920x1080。
 		     horizontal_fov 严格作用于宽度，垂直视场由宽高比推出（Stonefish OpenGLRealCamera）。 -->
-		<sensor name="down_cam_left" type="camera" rate="30.0">
+		<sensor name="down_cam_left" type="camera" rate="20.0">
 			<link name="Vehicle"/>
 			<origin rpy="0 0 1.5708" xyz="-0.13 -0.05 0.185"/>
-			<specs resolution_x="1920" resolution_y="1080" horizontal_fov="87.19"/>
+			<specs resolution_x="640" resolution_y="360" horizontal_fov="87.19"/>
 			<ros_publisher topic="/sim/down_cam/left"/>
 		</sensor>
 
-		<sensor name="down_cam_right" type="camera" rate="30.0">
+		<sensor name="down_cam_right" type="camera" rate="20.0">
 			<link name="Vehicle"/>
 			<origin rpy="0 0 1.5708" xyz="-0.13 0.05 0.185"/>
-			<specs resolution_x="1920" resolution_y="1080" horizontal_fov="87.19"/>
+			<specs resolution_x="640" resolution_y="360" horizontal_fov="87.19"/>
 			<ros_publisher topic="/sim/down_cam/right"/>
 		</sensor>
 

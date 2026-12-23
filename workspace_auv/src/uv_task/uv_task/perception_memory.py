@@ -8,6 +8,8 @@
 零 ROS 依赖，线程安全，可直接被 ``gate_passer`` / ``drum_approacher`` / ``flare_bumper`` 复用。
 """
 
+from __future__ import annotations
+
 from collections import deque
 from dataclasses import dataclass
 import statistics

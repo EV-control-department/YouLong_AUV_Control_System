@@ -26,10 +26,13 @@ trust is the count on the publishing side (this log) or the minimum stamp interv
 
 from __future__ import annotations
 
+import array
+import cv2
 import numpy as np
 from cv_bridge import CvBridge
 from rclpy.node import Node
-from sensor_msgs.msg import Image
+from rclpy.qos import QoSProfile, ReliabilityPolicy
+from sensor_msgs.msg import CompressedImage, Image
 
 from uv_sim import runner
 
@@ -57,6 +60,27 @@ class CameraRelayNode(Node):
 
         self.declare_parameter('log_rates', False)
         self._log_rates = bool(self.get_parameter('log_rates').value)
+        # Per-eye output width in pixels for stitched images (0 = keep native size).
+        # Setting 640 produces 1280x480 (front) / 1280x360 (down), matching YOLO imgsz=640
+        # and cutting raw ROS 2 Image bandwidth by 4x (front) / 9x (down).
+        self.declare_parameter('output_eye_width', 0)
+        self._output_eye_width = max(0, int(self.get_parameter('output_eye_width').value))
+        # Rate cap for stitched outputs in Hz (0 = unlimited).
+        self.declare_parameter('max_stitched_fps', 0.0)
+        self._max_stitched_fps = max(0.0, float(self.get_parameter('max_stitched_fps').value))
+        self._last_stitched_pub: dict[str, float] = {}
+        # Whether to republish the four individual /auv/*_cam/{left,right} topics.
+        self.declare_parameter('publish_per_eye', True)
+        self._publish_per_eye = bool(self.get_parameter('publish_per_eye').value)
+        # Whether to publish uncompressed /auv/*_cam/stitched (Image).
+        self.declare_parameter('publish_raw_stitched', True)
+        self._publish_raw_stitched = bool(self.get_parameter('publish_raw_stitched').value)
+        # Whether to publish JPEG /auv/*_cam/stitched/compressed (CompressedImage).
+        # Cuts per-frame Wi-Fi payload from ~1.84 MB (1260 UDP frags) to ~60-100 KB.
+        self.declare_parameter('publish_compressed', False)
+        self._publish_compressed = bool(self.get_parameter('publish_compressed').value)
+        self.declare_parameter('jpeg_quality', 75)
+        self._jpeg_quality = max(10, min(95, int(self.get_parameter('jpeg_quality').value)))
 
         self.bridge = CvBridge()
         self._frames: dict[str, Image | None] = {
@@ -75,6 +99,11 @@ class CameraRelayNode(Node):
         self.down_rect_right_pub = self.create_publisher(Image, "/auv/down_cam/right", 10)
         self.front_rect_pub = self.create_publisher(Image, "/auv/front_cam/stitched", 10)
         self.down_rect_pub = self.create_publisher(Image, "/auv/down_cam/stitched", 10)
+        compressed_qos = QoSProfile(depth=2, reliability=ReliabilityPolicy.BEST_EFFORT)
+        self.front_compressed_pub = self.create_publisher(
+            CompressedImage, "/auv/front_cam/stitched/compressed", compressed_qos)
+        self.down_compressed_pub = self.create_publisher(
+            CompressedImage, "/auv/down_cam/stitched/compressed", compressed_qos)
 
         # Subscriptions: literal topic strings on purpose (the docs contract
         # checker matches them in the AST, so an f-string would hide them).
@@ -94,19 +123,23 @@ class CameraRelayNode(Node):
     # ── inputs ──────────────────────────────────────────────────────────────
 
     def _front_left_img_cb(self, msg: Image) -> None:
-        self._publish_image(self.front_rect_left_pub, '/auv/front_cam/left', msg)
+        if self._publish_per_eye:
+            self._publish_image(self.front_rect_left_pub, '/auv/front_cam/left', msg)
         self._note_frame('front_left', 'front', msg)
 
     def _front_right_img_cb(self, msg: Image) -> None:
-        self._publish_image(self.front_rect_right_pub, '/auv/front_cam/right', msg)
+        if self._publish_per_eye:
+            self._publish_image(self.front_rect_right_pub, '/auv/front_cam/right', msg)
         self._note_frame('front_right', 'front', msg)
 
     def _down_left_img_cb(self, msg: Image) -> None:
-        self._publish_image(self.down_rect_left_pub, '/auv/down_cam/left', msg)
+        if self._publish_per_eye:
+            self._publish_image(self.down_rect_left_pub, '/auv/down_cam/left', msg)
         self._note_frame('down_left', 'down', msg)
 
     def _down_right_img_cb(self, msg: Image) -> None:
-        self._publish_image(self.down_rect_right_pub, '/auv/down_cam/right', msg)
+        if self._publish_per_eye:
+            self._publish_image(self.down_rect_right_pub, '/auv/down_cam/right', msg)
         self._note_frame('down_right', 'down', msg)
 
     def _note_frame(self, key: str, pair: str, msg: Image) -> None:
@@ -137,19 +170,47 @@ class CameraRelayNode(Node):
                 self._fresh_eyes.discard(rkey)
                 self._stitch_pair(pair)
 
+    def _resize_eye(self, img: np.ndarray) -> np.ndarray:
+        target_w = self._output_eye_width
+        if target_w <= 0 or img.shape[1] <= target_w:
+            return img
+        h, w = img.shape[:2]
+        target_h = max(2, int(round(h * (target_w / float(w)))))
+        if target_h % 2 != 0:
+            target_h += 1
+        return cv2.resize(img, (target_w, target_h), interpolation=cv2.INTER_AREA)
+
     def _stitch_pair(self, pair: str) -> None:
         left = self._frames[f'{pair}_left']
         right = self._frames[f'{pair}_right']
         if left is None or right is None:
             return  # wait for both eyes
+        if self._max_stitched_fps > 0.0:
+            now_s = self._now_seconds()
+            min_interval = 1.0 / self._max_stitched_fps
+            last_s = self._last_stitched_pub.get(pair, -1e9)
+            if now_s - last_s < min_interval:
+                return
+            self._last_stitched_pub[pair] = now_s
         try:
-            left_array = self.bridge.imgmsg_to_cv2(left, "bgr8")
-            right_array = self.bridge.imgmsg_to_cv2(right, "bgr8")
+            left_array = self._resize_eye(self.bridge.imgmsg_to_cv2(left, "bgr8"))
+            right_array = self._resize_eye(self.bridge.imgmsg_to_cv2(right, "bgr8"))
             stitched = np.hstack((left_array, right_array))
-            out = self.bridge.cv2_to_imgmsg(stitched, "bgr8")
-            out.header = left.header
-            self._publish_image(self._stitched_publisher(pair),
-                                f'/auv/{pair}_cam/stitched', out)
+            if self._publish_raw_stitched:
+                out = self.bridge.cv2_to_imgmsg(stitched, "bgr8")
+                out.header = left.header
+                self._publish_image(self._stitched_publisher(pair),
+                                    f'/auv/{pair}_cam/stitched', out)
+            if self._publish_compressed:
+                ok, encoded = cv2.imencode(
+                    '.jpg', stitched, [int(cv2.IMWRITE_JPEG_QUALITY), self._jpeg_quality])
+                if ok:
+                    cmsg = CompressedImage()
+                    cmsg.header = left.header
+                    cmsg.format = 'jpeg'
+                    cmsg.data = array.array('B', encoded.tobytes())
+                    pub = self.front_compressed_pub if pair == 'front' else self.down_compressed_pub
+                    self._publish_image(pub, f'/auv/{pair}_cam/stitched/compressed', cmsg)
         except Exception as error:
             self.get_logger().error(f"{pair.capitalize()} stitch failed: {error}")
 

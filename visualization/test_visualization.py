@@ -195,6 +195,42 @@ def test_session_record_replay_exports_and_http_api(tmp_path):
         assert len(tl["frames"]) == 2
         png_bytes = opener.open(f"{base}/api/runs/workbench_test_run/export/png").read()
         assert png_bytes[:8] == b"\x89PNG\r\n\x1a\n"
+
+        # Guest/Admin auth checks (default password = Helium)
+        from urllib.error import HTTPError
+        from urllib.request import Request
+        st = json.loads(opener.open(f"{base}/api/auth/status").read().decode("utf-8"))
+        assert st == {"authenticated": False, "role": "guest"}
+        # Mutating endpoint blocked in guest mode with 401
+        try:
+            opener.open(Request(f"{base}/api/cmd/task_stop", data=b"{}", method="POST"))
+            raise AssertionError("expected 401 in guest mode")
+        except HTTPError as err:
+            assert err.code == 401
+        # Wrong password rejected with 403
+        try:
+            opener.open(Request(
+                f"{base}/api/auth/login",
+                data=json.dumps({"password": "wrong"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            ))
+            raise AssertionError("expected 403 on wrong password")
+        except HTTPError as err:
+            assert err.code == 403
+        # Correct password (Helium) issues session cookie & unlocks auth status
+        resp = opener.open(Request(
+            f"{base}/api/auth/login",
+            data=json.dumps({"password": "Helium"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        ))
+        cookie = resp.headers.get("Set-Cookie", "").split(";", 1)[0]
+        assert cookie.startswith("wb_session=")
+        st_admin = json.loads(opener.open(Request(
+            f"{base}/api/auth/status", headers={"Cookie": cookie}
+        )).read().decode("utf-8"))
+        assert st_admin == {"authenticated": True, "role": "admin"}
     finally:
         server.shutdown()
         server.server_close()

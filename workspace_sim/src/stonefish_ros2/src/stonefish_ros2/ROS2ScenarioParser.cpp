@@ -130,6 +130,28 @@ std::string ROS2ScenarioParser::SubstituteROSVars(const std::string& value)
         }
         else if (results[0] == "param")
         {
+#ifdef STONEFISH_ROS2_FOXY
+            if(!nh_->has_parameter(results[1]))
+                nh_->declare_parameter<std::string>(results[1], std::string());
+            try
+            {
+                auto param = nh_->get_parameter(results[1]);
+                std::string pval = param.as_string();
+                if(pval.empty())
+                {
+                    log.Print(MessageType::ERROR, "[ROS] Could not find parameter '%s'!", results[1].c_str());
+                    RCLCPP_ERROR(nh_->get_logger(), "Scenario parser: Could not find parameter '%s'!", results[1].c_str());
+                    return value;
+                }
+                replacedValue += pval;
+            }
+            catch(const std::exception&)
+            {
+                log.Print(MessageType::ERROR, "[ROS] Could not find parameter '%s'!", results[1].c_str());
+                RCLCPP_ERROR(nh_->get_logger(), "Scenario parser: Could not find parameter '%s'!", results[1].c_str());
+                return value;
+            }
+#else
             if(!nh_->has_parameter(results[1]))
                 nh_->declare_parameter(results[1], rclcpp::PARAMETER_STRING);
             try
@@ -143,6 +165,7 @@ std::string ROS2ScenarioParser::SubstituteROSVars(const std::string& value)
                 RCLCPP_ERROR(nh_->get_logger(), "Scenario parser: Could not find parameter '%s'!", results[1].c_str());
                 return value;
             }
+#endif
         }
         else //Command unsupported
         {

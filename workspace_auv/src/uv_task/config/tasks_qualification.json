@@ -1,0 +1,33 @@
+{
+  "tasks": [
+    {
+      "name": "start",
+      "params": {}
+    },
+    {
+      "name": "pass_qualification_gate",
+      "params": {
+        "gate_x": 9.5,
+        "gate_y": 0.0,
+        "pass_depth": 0.55,
+        "forward_yaw": 0.0,
+        "return_yaw": 180.0,
+        "forward_margin": 2.5,
+        "return_margin": 3.0,
+        "step_dist": 0.65,
+        "step_period": 0.12,
+        "arrive_tol": 0.25,
+        "depth_timeout": 25.0,
+        "turn_timeout": 20.0,
+        "pass_timeout": 90.0,
+        "uturn_settle_s": 0.8,
+        "visual_align_enabled": true,
+        "visual_start_dist": 8.0,
+        "visual_stop_dist": 1.6,
+        "visual_y_gain": 0.45,
+        "visual_y_ema": 0.25,
+        "max_lateral_corr": 0.65
+      }
+    }
+  ]
+}

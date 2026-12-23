@@ -14,7 +14,13 @@ if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   add_compile_options(-Wall -Wextra -Wpedantic)
 endif()
 
-set(CMAKE_CXX_STANDARD 20)
+if("$ENV{ROS_DISTRO}" STREQUAL "foxy")
+  # ROS 2 Foxy rclcpp headers (allocator_deleter.hpp) do not compile under C++20.
+  set(CMAKE_CXX_STANDARD 17)
+  add_compile_definitions(STONEFISH_ROS2_FOXY=1)
+else()
+  set(CMAKE_CXX_STANDARD 20)
+endif()
 
 # find dependencies
 find_package(ament_cmake REQUIRED)
@@ -49,7 +55,6 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "srv/Respawn.srv"
   DEPENDENCIES std_msgs std_srvs geometry_msgs
 )
-rosidl_get_typesupport_target(cpp_typesupport_target ${PROJECT_NAME} rosidl_typesupport_cpp)
 
 find_package(PCL REQUIRED) # Interferes with rosidl_generate_interfaces and thus has to be called after
 
@@ -61,7 +66,15 @@ add_library(stonefish_ros2_interface SHARED
   src/${PROJECT_NAME}/ROS2ScenarioParser.cpp
   src/${PROJECT_NAME}/ROS2Interface.cpp
 )
-target_link_libraries(stonefish_ros2_interface Stonefish::Stonefish "${cpp_typesupport_target}")
+if(COMMAND rosidl_get_typesupport_target)
+  # ROS 2 Galactic / Humble / Jazzy
+  rosidl_get_typesupport_target(cpp_typesupport_target ${PROJECT_NAME} rosidl_typesupport_cpp)
+  target_link_libraries(stonefish_ros2_interface Stonefish::Stonefish "${cpp_typesupport_target}")
+else()
+  # ROS 2 Foxy
+  target_link_libraries(stonefish_ros2_interface Stonefish::Stonefish)
+  rosidl_target_interfaces(stonefish_ros2_interface ${PROJECT_NAME} "rosidl_typesupport_cpp")
+endif()
 target_include_directories(stonefish_ros2_interface
   PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>

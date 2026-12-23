@@ -649,9 +649,16 @@ class PositionNode(Node):
                 'stamp': (int(msg.header.stamp.sec), int(msg.header.stamp.nanosec)),
             })
 
-            # Prune if too many
+            # Prune if too many (pass current consensus position so outlier rays
+            # are evicted first rather than poisoning the estimate indefinitely).
             if len(history) > self._max_history:
-                self._prune_rays(history)
+                mem_entry = self.object_memory.get(key)
+                consensus_pt = (
+                    np.asarray(mem_entry['position'], dtype=float)
+                    if mem_entry is not None and mem_entry.get('position') is not None
+                    else None
+                )
+                self._prune_rays(history, consensus_pt)
 
             # Try intersection
             if len(history) >= MIN_RAYS_FOR_INTERSECTION:
@@ -707,32 +714,50 @@ class PositionNode(Node):
                             f'quality={self.object_memory[key]["localization_quality"]:.2f}, '
                             f'effective_baseline={self.object_memory[key]["effective_baseline_m"]:.2f}m')
 
-    def _prune_rays(self, history: list):
-        """Prune redundant rays using weighted pairwise scoring.
+    @staticmethod
+    def _ray_point_residual(ray: dict, point: np.ndarray) -> float:
+        """Perpendicular distance from a 3D point to a forward ray."""
+        v = point - ray['origin']
+        t = float(np.dot(v, ray['direction']))
+        if t <= 0.0:
+            return 1e6
+        closest = ray['origin'] + t * ray['direction']
+        return float(np.linalg.norm(point - closest))
 
-        Edge rays (low pixel weight) are penalized and pruned first.
+    def _prune_rays(self, history: list, consensus_pt: np.ndarray | None = None,
+                    outlier_thresh_m: float = 0.8):
+        """Prune inconsistent outlier rays first, then geometrically redundant rays.
+
+        1. When a consensus position exists (>= 6 rays), evict the highest-residual
+           ray if it exceeds ``outlier_thresh_m`` so stale false-positive rays
+           cannot poison the estimate indefinitely.
+        2. Otherwise drop the most redundant ray WITHOUT dividing by pixel weight
+           ``wi`` so wide-baseline edge rays that supply parallax are preserved.
         """
         if len(history) <= self._max_history:
             return
+
+        if consensus_pt is not None and len(history) >= 6:
+            resids = [self._ray_point_residual(r, consensus_pt) for r in history]
+            worst_r = int(np.argmax(resids))
+            if resids[worst_r] > outlier_thresh_m:
+                history.pop(worst_r)
+                return
 
         # Score each ray by redundancy with others
         scores = []
         for i, ri in enumerate(history):
             score = 0.0
-            wi = ri.get('weight', 1.0)
             for j, rj in enumerate(history):
                 if i == j:
                     continue
                 cos_sim = abs(np.dot(ri['direction'], rj['direction']))
                 dist = np.linalg.norm(ri['origin'] - rj['origin'])
                 score += cos_sim / (dist + 1e-3)
-
-            # Edge rays (low weight) get amplified score → pruned first
-            score = score / wi
             scores.append(score)
 
         # Remove highest redundancy ray
-        worst_idx = np.argmax(scores)
+        worst_idx = int(np.argmax(scores))
         history.pop(worst_idx)
 
     def _intersect_rays_pairwise(self, rays: list) -> np.ndarray | None:
@@ -795,9 +820,14 @@ class PositionNode(Node):
 
                 w1 = rays[i].get('weight', 1.0)
                 w2 = rays[j].get('weight', 1.0)
+                # Weight by triangulation conditioning sin^2(theta) and ray agreement
+                # so low-parallax head-on pairs cannot pull an established wide-baseline
+                # estimate back along the approach trajectory.
+                sin_sq = max(0.0, 1.0 - cos_angle * cos_angle)
+                perp_factor = 1.0 / (1.0 + (perp_dist / 0.5) ** 2)
 
                 intersections.append(mid)
-                pair_weights.append(w1 * w2)
+                pair_weights.append(w1 * w2 * sin_sq * perp_factor)
 
         if len(intersections) == 0:
             return self._intersect_rays_3d(rays)
@@ -915,7 +945,20 @@ class PositionNode(Node):
             if preferred:
                 preferred_entries = [e for e in entries if e[0] == preferred]
                 if preferred_entries:
-                    entries = preferred_entries
+                    best_pref_q = max(
+                        float(e[2].get('localization_quality', 0.0))
+                        for e in preferred_entries
+                    )
+                    best_all_q = max(
+                        float(e[2].get('localization_quality', 0.0))
+                        for e in entries
+                    )
+                    # Only enforce camera preference when the preferred camera has
+                    # genuinely decent localization quality; otherwise don't let a
+                    # low-quality false positive (e.g. down q=0.15) eclipse a
+                    # high-quality track from the other camera (e.g. front q=0.62).
+                    if best_pref_q >= 0.35 or best_pref_q >= 0.5 * best_all_q:
+                        entries = preferred_entries
             if class_id in self._multi_instance_classes:
                 # The physical scene has exactly three red drums.  Cap the
                 # published instances even if the tracker accumulated more

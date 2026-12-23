@@ -72,6 +72,41 @@ def generate_launch_description():
                 'stripe thins out instead of stopping at a hard cutoff'
             )),
 
+        DeclareLaunchArgument(
+            'camera_eye_width', default_value='640',
+            description=(
+                'Per-eye output width [px] for stitched /auv/*_cam/stitched images '
+                '(640 -> 1280x480 front / 1280x360 down, matching YOLO imgsz=640; '
+                '0 keeps native Stonefish resolution)'
+            )),
+        DeclareLaunchArgument(
+            'camera_max_fps', default_value='15.0',
+            description=(
+                'Rate cap [Hz] per camera for stitched /auv/*_cam/stitched* topics '
+                '(0 = unlimited; 15.0 Hz JPEG keeps Wi-Fi load light while smooth)'
+            )),
+        DeclareLaunchArgument(
+            'camera_publish_per_eye', default_value='false',
+            description=(
+                'Republish the four unresized /auv/*_cam/{left,right} topics '
+                '(off by default; stack nodes subscribe to /auv/*_cam/stitched*)'
+            )),
+        DeclareLaunchArgument(
+            'camera_publish_raw_stitched', default_value='false',
+            description=(
+                'Publish uncompressed sensor_msgs/Image on /auv/*_cam/stitched '
+                '(off by default when compressed JPEG transport is enabled)'
+            )),
+        DeclareLaunchArgument(
+            'camera_publish_compressed', default_value='true',
+            description=(
+                'Publish JPEG sensor_msgs/CompressedImage on /auv/*_cam/stitched/compressed'
+            )),
+        DeclareLaunchArgument(
+            'camera_jpeg_quality', default_value='75',
+            description='JPEG quality (10-95) for compressed stitched topics',
+        ),
+
         Node(package='uv_sim',executable='flare_contact_sim',name='flare_contact_sim',output='screen'),
         Node(package='uv_sim',executable='indicator_sim',name='indicator_sim',output='screen'),
         Node(
@@ -126,6 +161,14 @@ def generate_launch_description():
             executable='camera_relay',
             name='camera_relay',
             output='screen',
+            parameters=[{
+                'output_eye_width': LaunchConfiguration('camera_eye_width'),
+                'max_stitched_fps': LaunchConfiguration('camera_max_fps'),
+                'publish_per_eye': LaunchConfiguration('camera_publish_per_eye'),
+                'publish_raw_stitched': LaunchConfiguration('camera_publish_raw_stitched'),
+                'publish_compressed': LaunchConfiguration('camera_publish_compressed'),
+                'jpeg_quality': LaunchConfiguration('camera_jpeg_quality'),
+            }],
         ),
         Node(
             package='uv_sim',

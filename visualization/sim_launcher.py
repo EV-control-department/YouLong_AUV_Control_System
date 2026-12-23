@@ -252,6 +252,9 @@ class SimManager:
         auto_run: bool = False,
         sim_rate: float = 240.0,
         model_path: str = "",
+        mode: str = "local",
+        remote_host: str = "192.168.10.63",
+        max_cam_fps: float = 5.0,
     ) -> dict[str, Any]:
         with self._lock:
             if self._proc is not None and self._proc.poll() is None:
@@ -268,22 +271,53 @@ class SimManager:
             spd = max(0.1, min(10.0, float(speed)))
             mdl = model_path.strip() or default_model_path()
             debug_mode = "false" if auto_run else "true"
+            run_mode = "distributed" if str(mode).strip().lower() == "distributed" else "local"
+            agx_ip = str(remote_host or "192.168.10.63").strip()
 
-            launch_args = [
-                f"scenario_desc:={scn_name}",
-                f"simulation_rate:={sim_rate}",
-                "enable_ai:=true",
-                "enable_task:=true",
-                f"debug_mode:={debug_mode}",
-            ]
-            if mdl:
-                launch_args.append(f"perception_model_path:={mdl}")
+            if run_mode == "distributed":
+                launch_args = [
+                    f"scenario_desc:={scn_name}",
+                    f"simulation_rate:={sim_rate}",
+                    "enable_mcu:=true",
+                    "enable_motion:=false",
+                    "enable_ai:=false",
+                    "enable_nav:=false",
+                    "enable_task:=false",
+                ]
+            else:
+                launch_args = [
+                    f"scenario_desc:={scn_name}",
+                    f"simulation_rate:={sim_rate}",
+                    "enable_ai:=true",
+                    "enable_task:=true",
+                    f"debug_mode:={debug_mode}",
+                ]
+                if mdl:
+                    launch_args.append(f"perception_model_path:={mdl}")
+
+            distro = os.environ.get("ROS_DISTRO", "").strip()
+            if not distro:
+                distro = "foxy" if Path("/opt/ros/foxy/setup.bash").exists() else "jazzy"
+            install_dir = "install_foxy" if (
+                distro == "foxy" and (REPO_ROOT / "workspace_auv" / "install_foxy" / "setup.bash").exists()
+            ) else "install"
+
+            bridge_prefix = ""
+            if run_mode == "distributed":
+                cam_fps = max(1.0, min(15.0, float(max_cam_fps)))
+                bridge_prefix = (
+                    f"python3 -u {REPO_ROOT}/scripts/distributed_sim_bridge.py "
+                    f"--role sim --cam-only --bind 0.0.0.0 "
+                    f"--jpeg-quality 82 --max-cam-fps {cam_fps:.1f} & "
+                    f"BRIDGE_PID=$!; trap 'kill $BRIDGE_PID 2>/dev/null || true' EXIT; "
+                )
 
             cmd_str = (
-                "source /opt/ros/jazzy/setup.bash && "
-                f"source {REPO_ROOT}/workspace_auv/install/setup.bash && "
-                f"source {REPO_ROOT}/workspace_sim/install/setup.bash && "
-                f"exec ros2 launch uv_sim_bringup sim_bringup.py {' '.join(launch_args)}"
+                f"source /opt/ros/{distro}/setup.bash && "
+                f"source {REPO_ROOT}/workspace_auv/{install_dir}/setup.bash && "
+                f"source {REPO_ROOT}/workspace_sim/{install_dir}/setup.bash && "
+                f"{bridge_prefix}"
+                f"ros2 launch uv_sim_bringup sim_bringup.py {' '.join(launch_args)}"
             )
             env = dict(os.environ)
             env.setdefault("DISPLAY", ":1")
@@ -309,6 +343,9 @@ class SimManager:
                 "speed": spd,
                 "domain": dom,
                 "auto_run": auto_run,
+                "mode": run_mode,
+                "remote_host": agx_ip if run_mode == "distributed" else "",
+                "vision_host": agx_ip if run_mode == "distributed" else "127.0.0.1",
                 "run_dir": str(run_dir),
                 "log_path": str(log_path),
                 "started_at": datetime.now().strftime("%H:%M:%S"),

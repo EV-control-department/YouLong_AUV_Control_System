@@ -300,6 +300,14 @@ header.topbar {
       <button onclick="exportCurrentCsv()">📄 CSV</button>
       <button onclick="exportReplayLogs()">📝 日志</button>
     </div>
+
+    <!-- AUTH BADGE -->
+    <div id="auth-bar" class="bar-group" style="margin-left:6px;padding-left:8px;border-left:1px solid #263244;">
+      <span class="pill" id="auth-pill" title="访客模式下仅可查看轨迹、日志与识别画面">
+        <strong id="auth-role-txt" style="color:#fbbf24;">👁 访客模式</strong>
+      </span>
+      <button id="btn-auth-toggle" class="warn" onclick="onAuthButtonClick()">🔒 解锁操作</button>
+    </div>
   </header>
 
   <!-- HOST SIMULATION LAUNCHER BAR (LIVE MODE) -->
@@ -319,6 +327,15 @@ header.topbar {
         <option value="1.0" selected>1×</option>
         <option value="2.0">2×</option>
       </select>
+    </label>
+    <label style="display:flex;align-items:center;gap:4px;">模式
+      <select id="sim-mode" onchange="onSimModeChange()">
+        <option value="local" selected>本机全栈</option>
+        <option value="distributed">分布式 (AGX)</option>
+      </select>
+    </label>
+    <label id="sim-remote-wrap" class="hidden" style="display:flex;align-items:center;gap:4px;">AGX IP
+      <input id="sim-remote-host" value="192.168.10.63" style="width:120px;" />
     </label>
     <label style="display:flex;align-items:center;gap:4px;cursor:pointer;" title="启动仿真后立即自动执行任务列表">
       <input type="checkbox" id="sim-autorun" style="margin:0;" /> 自动开跑
@@ -555,6 +572,25 @@ header.topbar {
   </div>
 </div>
 
+<!-- ADMIN AUTH MODAL -->
+<div id="auth-modal" class="modal-bg hidden" onclick="if(event.target===this)closeAuthModal()">
+  <div class="modal" style="width:min(360px,92vw);">
+    <h3>🔒 管理员登录</h3>
+    <div style="font-size:12px;color:#94a3b8;margin-bottom:10px;">
+      当前为访客模式，可正常查看实时轨迹、日志与识别画面。<br/>输入管理员密码后解锁控制与仿真操作。
+    </div>
+    <label>密码
+      <input id="auth-password-input" type="password" placeholder="请输入管理员密码"
+             onkeydown="if(event.key==='Enter')submitAuthLogin()" />
+    </label>
+    <div id="auth-msg" style="font-size:12px;margin-top:6px;min-height:16px;color:#f87171;"></div>
+    <div class="modal-actions">
+      <button onclick="closeAuthModal()">取消</button>
+      <button class="primary" onclick="submitAuthLogin()">解锁操作</button>
+    </div>
+  </div>
+</div>
+
 <div id="toast"></div>
 
 <script>
@@ -566,8 +602,128 @@ let sceneData = { arena: { x_min: 0, x_max: 25, y_min: -25, y_max: 25, z_min: 0,
 let liveState = { pose: {}, trail: [], objects: [], task: {}, zit: {}, nodes: [], mjpeg_port: 8090, recording: {} };
 let showObjects = true;
 let followAuv = false;
+let isAdmin = false;
 let camerasOpen = false;
 let initializedView = false;
+
+// ---------------------------------------------------------------------------
+// Guest / Admin Authentication
+// ---------------------------------------------------------------------------
+function applyAuthUI() {
+  const roleTxt = document.getElementById('auth-role-txt');
+  const btn = document.getElementById('btn-auth-toggle');
+  if (roleTxt) {
+    roleTxt.textContent = isAdmin ? '🔑 管理员' : '👁 访客模式';
+    roleTxt.style.color = isAdmin ? '#4ade80' : '#fbbf24';
+  }
+  if (btn) {
+    btn.textContent = isAdmin ? '退出登录' : '🔒 解锁操作';
+    btn.className = isAdmin ? '' : 'warn';
+  }
+  // Visually mark mutating controls while leaving read-only viewers fully interactive.
+  const lockedSelectors = [
+    '#btn-rec',
+    '#chk-rosbag',
+    '#live-controls button[onclick^="sendCmd"]',
+    '#live-controls button[onclick^="openExecModal"]',
+    '#btn-sim-start',
+    '#btn-sim-stop',
+    '#sim-scenario',
+    '#sim-seed',
+    '#sim-env',
+    '#sim-speed',
+    '#sim-autorun',
+    '#tasks-modal button.primary',
+    '#exec-modal button.primary',
+  ];
+  for (const sel of lockedSelectors) {
+    document.querySelectorAll(sel).forEach(el => {
+      el.style.opacity = isAdmin ? '' : '0.55';
+      if (el.tagName === 'INPUT' || el.tagName === 'SELECT') {
+        el.disabled = !isAdmin;
+      }
+    });
+  }
+}
+
+function requireAdmin() {
+  if (isAdmin) return true;
+  openAuthModal('当前为访客模式（只读），请输入密码解锁操作');
+  return false;
+}
+
+function openAuthModal(hint = '') {
+  const modal = document.getElementById('auth-modal');
+  const msg = document.getElementById('auth-msg');
+  const input = document.getElementById('auth-password-input');
+  if (msg) msg.textContent = hint;
+  if (input) input.value = '';
+  if (modal) modal.classList.remove('hidden');
+  setTimeout(() => { if (input) input.focus(); }, 30);
+}
+
+function closeAuthModal() {
+  document.getElementById('auth-modal')?.classList.add('hidden');
+}
+
+async function refreshAuthStatus() {
+  try {
+    const res = await fetch('/api/auth/status');
+    const data = await res.json();
+    isAdmin = Boolean(data.authenticated);
+  } catch (_) {
+    isAdmin = false;
+  }
+  applyAuthUI();
+}
+
+async function onAuthButtonClick() {
+  if (!isAdmin) {
+    openAuthModal();
+    return;
+  }
+  try {
+    await fetch('/api/auth/logout', { method: 'POST', body: '{}' });
+  } catch (_) {}
+  isAdmin = false;
+  applyAuthUI();
+  toast('已退出管理员模式，切换回访客只读模式');
+}
+
+async function submitAuthLogin() {
+  const input = document.getElementById('auth-password-input');
+  const msg = document.getElementById('auth-msg');
+  const password = input ? input.value : '';
+  try {
+    const res = await fetch('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password }),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      if (msg) msg.textContent = data.message || '密码错误';
+      if (input) input.select();
+      return;
+    }
+    isAdmin = true;
+    applyAuthUI();
+    closeAuthModal();
+    toast('✓ 已解锁管理员操作权限');
+  } catch (e) {
+    if (msg) msg.textContent = '登录请求失败: ' + e;
+  }
+}
+
+function _handleUnauthorized(res, data) {
+  if (res.status === 401 || (data && data.auth_required)) {
+    isAdmin = false;
+    applyAuthUI();
+    openAuthModal((data && data.message) || '请先输入管理员密码解锁操作');
+    return true;
+  }
+  return false;
+}
 
 // Map camera transform (SAUVC 2027 Rulebook Figure 5 native orientation:
 //   Horizontal axis = +X (0..50m: Qualification Arenas left, Main Arena right)
@@ -714,6 +870,7 @@ async function pollLiveState() {
 }
 
 async function sendCmd(action, payload = {}) {
+  if (!requireAdmin()) return;
   try {
     const res = await fetch(`/api/cmd/${action}`, {
       method: 'POST',
@@ -721,6 +878,7 @@ async function sendCmd(action, payload = {}) {
       body: JSON.stringify(payload),
     });
     const data = await res.json();
+    if (_handleUnauthorized(res, data)) return;
     toast(`${action}: ${data.message || (data.ok ? 'OK' : 'Failed')}`, !data.ok);
   } catch (e) {
     toast(`Command failed: ${e}`, true);
@@ -728,6 +886,7 @@ async function sendCmd(action, payload = {}) {
 }
 
 async function toggleRecord() {
+  if (!requireAdmin()) return;
   const active = liveState.recording?.active;
   const url = active ? '/api/record/stop' : '/api/record/start';
   const body = active ? {} : { rosbag: document.getElementById('chk-rosbag').checked };
@@ -738,6 +897,7 @@ async function toggleRecord() {
       body: JSON.stringify(body),
     });
     const data = await res.json();
+    if (_handleUnauthorized(res, data)) return;
     toast(data.message || 'Done', !data.ok);
     pollLiveState();
   } catch (e) {
@@ -771,6 +931,7 @@ function submitExec() {
 let visionView = 'both';       // 'both' | 'front' | 'down'
 let visionAnnotated = true;    // true=annotated bbox, false=raw
 let gortcOnline = false;
+let gortcHost = '';
 let gortcPort = 1984;
 let visionModalOpen = false;
 let visionStatusTimer = null;
@@ -780,7 +941,7 @@ function _visionStreamName(cam) {
 }
 
 function _gortcStreamUrl(cam) {
-  const host = window.location.hostname || '127.0.0.1';
+  const host = gortcHost || window.location.hostname || '127.0.0.1';
   const name = encodeURIComponent(_visionStreamName(cam));
   return `http://${host}:${gortcPort}/stream.html?src=${name}&mode=webrtc,mse,hls,mjpeg`;
 }
@@ -893,9 +1054,12 @@ async function pollVisionStatus() {
     const res = await fetch('/api/vision/status');
     const st = await res.json();
     const prevGortc = gortcOnline;
+    const prevHost = gortcHost;
     gortcOnline = !!(st && st.gortc_online);
+    gortcHost = (st && st.gortc_host) || '';
     gortcPort = (st && st.gortc_port) || 1984;
-    if (gortcOnline !== prevGortc) {
+    if (gortcOnline !== prevGortc || gortcHost !== prevHost) {
+      _applyVisionLayout();
       const ts = Date.now();
       if (camerasOpen) for (const cam of ['front', 'down']) _connectCamPane(cam, false, ts);
       if (visionModalOpen) for (const cam of ['front', 'down']) _connectCamPane(cam, true, ts);
@@ -1942,14 +2106,23 @@ async function pollSimStatus() {
   } catch (_) {}
 }
 
+function onSimModeChange() {
+  const mode = document.getElementById('sim-mode')?.value || 'local';
+  const wrap = document.getElementById('sim-remote-wrap');
+  if (wrap) wrap.classList.toggle('hidden', mode !== 'distributed');
+}
+
 async function startSimFromUI() {
+  if (!requireAdmin()) return;
   const btn = document.getElementById('btn-sim-start');
   const scenario = document.getElementById('sim-scenario').value;
   const seedRaw = document.getElementById('sim-seed').value.trim();
   const env = document.getElementById('sim-env').value;
   const speed = parseFloat(document.getElementById('sim-speed').value || '1.0');
   const auto_run = document.getElementById('sim-autorun').checked;
-  const payload = { scenario, env, speed, auto_run };
+  const mode = document.getElementById('sim-mode')?.value || 'local';
+  const remote_host = document.getElementById('sim-remote-host')?.value.trim() || '192.168.10.63';
+  const payload = { scenario, env, speed, auto_run, mode, remote_host };
   if (seedRaw !== '') payload.seed = parseInt(seedRaw, 10);
   btn.disabled = true;
   document.getElementById('sim-status-txt').textContent = 'STARTING...';
@@ -1960,6 +2133,7 @@ async function startSimFromUI() {
       body: JSON.stringify(payload),
     });
     const data = await res.json();
+    if (_handleUnauthorized(res, data)) return;
     if (!data.ok) {
       alert('启动仿真失败: ' + (data.message || 'unknown error'));
     } else {
@@ -1974,9 +2148,11 @@ async function startSimFromUI() {
 }
 
 async function stopSimFromUI() {
+  if (!requireAdmin()) return;
   try {
     const res = await fetch('/api/sim/stop', { method: 'POST', body: '{}' });
     const data = await res.json();
+    if (_handleUnauthorized(res, data)) return;
     updateSimStatusBadge(data.sim);
   } catch (e) {
     alert('停止仿真请求异常: ' + e);
@@ -2004,6 +2180,7 @@ function closeTasksModal() {
 }
 
 async function saveTasksConfig() {
+  if (!requireAdmin()) return;
   const raw = document.getElementById('tasks-editor').value;
   const msg = document.getElementById('tasks-msg');
   try {
@@ -2013,6 +2190,7 @@ async function saveTasksConfig() {
       body: JSON.stringify({ raw }),
     });
     const data = await res.json();
+    if (_handleUnauthorized(res, data)) return;
     if (!data.ok) {
       msg.textContent = '保存失败: ' + (data.message || 'JSON 格式错误');
       msg.style.color = '#f87171';
@@ -2032,6 +2210,7 @@ async function saveTasksConfig() {
 // ---------------------------------------------------------------------------
 setGrid(2);
 resizeCanvas();
+refreshAuthStatus();
 loadSimOptions();
 fetchLiveScene().then(() => {
   pollLiveState();

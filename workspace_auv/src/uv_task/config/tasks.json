@@ -158,7 +158,13 @@
         "yaw_scan_angle_deg": 40.0,
         "yaw_scan_hold_s": 1.2,
         "yaw_scan_min_hits": 2,
-        "yaw_scan_timeout": 10.0
+        "yaw_scan_timeout": 10.0,
+        "position_override_enabled": true,
+        "position_override_min_quality": 0.45,
+        "position_override_min_obs": 6,
+        "position_override_max_offset": 8.0,
+        "position_override_max_age": 5.0,
+        "position_override_agree_radius": 1.5
       }
     },
     {
@@ -166,14 +172,23 @@
       "params": {
         "align_class_id": 0,
         "align_depth": 0.65,
-        "drop_depth": 0.9,
-        "drop_offset_x": 0.30,
+        "drop_depth": 1.2,
+        "drop_offset_x": 0.3,
         "drop_offset_y": -0.045,
         "drop_settle_s": 1.0,
         "servo_id": 1,
         "angle_rad": 1.5708,
         "servo_reset_delay": 3.0,
-        "servo_reset_angle": 0.0
+        "servo_reset_angle": 0.0,
+        "down_search_enabled": true,
+        "down_search_radius": 1.5,
+        "down_search_step": 0.75,
+        "down_search_depth": 0.95,
+        "down_search_min_hits": 2,
+        "down_search_timeout": 45.0,
+        "down_search_arrive_tol": 0.25,
+        "down_search_hold_s": 0.4,
+        "drop_post_open_wait_s": 3.5
       }
     },
     {

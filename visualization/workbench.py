@@ -27,12 +27,15 @@ from __future__ import annotations
 
 import argparse
 import collections
+import hmac
 import json
 import math
 import os
 import re
+import secrets
 import sys
 import threading
+from http.cookies import SimpleCookie
 import time
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -51,9 +54,10 @@ _VALID_VISION_STREAMS = frozenset({
 })
 
 
-def _probe_gortc_status(gortc_port: int, timeout_s: float = 0.4) -> dict:
-    """Check whether local go2rtc gateway is online and list its active streams."""
-    base = f"http://127.0.0.1:{int(gortc_port)}"
+def _probe_gortc_status(gortc_port: int, timeout_s: float = 0.4, host: str = "127.0.0.1") -> dict:
+    """Check whether go2rtc gateway is online and list its active streams."""
+    clean_host = (host or "127.0.0.1").strip() or "127.0.0.1"
+    base = f"http://{clean_host}:{int(gortc_port)}"
     try:
         req = Request(f"{base}/api/streams", method="GET")
         with _LOCAL_OPENER.open(req, timeout=timeout_s) as resp:
@@ -61,22 +65,25 @@ def _probe_gortc_status(gortc_port: int, timeout_s: float = 0.4) -> dict:
         streams = sorted(payload.keys()) if isinstance(payload, dict) else []
         return {
             "gortc_online": True,
+            "gortc_host": clean_host,
             "gortc_port": int(gortc_port),
             "gortc_streams": streams,
         }
     except (HTTPError, URLError, TimeoutError, OSError, ValueError):
         return {
             "gortc_online": False,
+            "gortc_host": clean_host,
             "gortc_port": int(gortc_port),
             "gortc_streams": [],
         }
 
 
-def _fetch_vision_status(mjpeg_port: int, timeout_s: float = 0.8) -> dict:
+def _fetch_vision_status(mjpeg_port: int, timeout_s: float = 0.8, host: str = "127.0.0.1") -> dict:
     """Query vision.py /status (falling back gracefully for older vision processes)."""
+    clean_host = (host or "127.0.0.1").strip() or "127.0.0.1"
     gortc_port = int(os.environ.get("YOULONG_GORTC_HTTP_PORT", "1984"))
-    gortc_info = _probe_gortc_status(gortc_port)
-    base = f"http://127.0.0.1:{int(mjpeg_port)}"
+    gortc_info = _probe_gortc_status(gortc_port, host=clean_host)
+    base = f"http://{clean_host}:{int(mjpeg_port)}"
     try:
         req = Request(f"{base}/status", method="GET")
         with _LOCAL_OPENER.open(req, timeout=timeout_s) as resp:
@@ -84,6 +91,7 @@ def _fetch_vision_status(mjpeg_port: int, timeout_s: float = 0.8) -> dict:
         if isinstance(data, dict):
             data.setdefault("ok", True)
             data["online"] = True
+            data["mjpeg_host"] = clean_host
             data["mjpeg_port"] = int(mjpeg_port)
             data.update(gortc_info)
             return data
@@ -699,6 +707,9 @@ class WorkbenchHub:
         domain = int(raw_domain) if raw_domain not in (None, "") else int(self.ros_domain_id)
         sim_rate = float(payload.get("sim_rate") or 240.0)
         model_path = str(payload.get("model_path") or "").strip()
+        mode = str(payload.get("mode") or "local").strip()
+        remote_host = str(payload.get("remote_host") or "192.168.10.63").strip()
+        max_cam_fps = float(payload.get("max_cam_fps") or 5.0)
 
         if self._recorder is not None and self._recorder.active:
             self._recorder.stop()
@@ -715,6 +726,9 @@ class WorkbenchHub:
             auto_run=auto_run,
             sim_rate=sim_rate,
             model_path=model_path,
+            mode=mode,
+            remote_host=remote_host,
+            max_cam_fps=max_cam_fps,
         )
         scn_path = Path(meta["scenario_path"])
         try:
@@ -1064,21 +1078,14 @@ if ROS_AVAILABLE:
             )
 
         def _on_objects(self, msg: ObjectPositionArray) -> None:
-            with self.hub.lock:
-                origin = (
-                    list(self.hub.pose["origin"])
-                    if self.hub.pose and "origin" in self.hub.pose
-                    else [0.0, 0.0, 0.0, 0.0]
-                )
+            # position.py already reconstructs map coordinates before triangulation,
+            # so ObjectPosition.world_{x,y,z} is already in the map frame (do NOT apply
+            # odom_to_map() again or every object shifts/rotates by +origin!).
             items = []
             for obj in msg.objects:
-                ox = float(getattr(obj, "world_x", 0.0))
-                oy = float(getattr(obj, "world_y", 0.0))
-                oz = float(getattr(obj, "world_z", 0.0))
-                try:
-                    mx, my, mz, _ = odom_to_map([ox, oy, oz, 0.0], origin)
-                except Exception:  # noqa: BLE001
-                    mx, my, mz = ox, oy, oz
+                mx = float(getattr(obj, "world_x", 0.0))
+                my = float(getattr(obj, "world_y", 0.0))
+                mz = float(getattr(obj, "world_z", 0.0))
                 items.append(
                     {
                         "class_name": str(getattr(obj, "class_name", "")),
@@ -1197,9 +1204,33 @@ def _downsample_frames(frames: list[dict], max_frames: int = 3500) -> list[dict]
 
 
 def make_handler(hub: WorkbenchHub, html_path: Path):
+    admin_password = os.environ.get("WORKBENCH_ADMIN_PASSWORD", "Helium")
+    auth_lock = threading.Lock()
+    admin_sessions: set[str] = set()
+    cookie_name = "wb_session"
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
+
+        def _get_session_token(self) -> str:
+            raw_cookie = self.headers.get("Cookie", "")
+            if not raw_cookie:
+                return ""
+            jar = SimpleCookie()
+            try:
+                jar.load(raw_cookie)
+            except Exception:  # noqa: BLE001
+                return ""
+            morsel = jar.get(cookie_name)
+            return morsel.value if morsel else ""
+
+        def _is_authenticated(self) -> bool:
+            token = self._get_session_token()
+            if not token:
+                return False
+            with auth_lock:
+                return token in admin_sessions
 
         def _send_bytes(
             self,
@@ -1207,21 +1238,31 @@ def make_handler(hub: WorkbenchHub, html_path: Path):
             content_type: str,
             status: int = 200,
             filename: Optional[str] = None,
+            extra_headers: Optional[list[tuple[str, str]]] = None,
         ) -> None:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             if filename:
                 self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+            if extra_headers:
+                for k, v in extra_headers:
+                    self.send_header(k, v)
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
 
-        def _send_json(self, data: Any, status: int = 200) -> None:
+        def _send_json(
+            self,
+            data: Any,
+            status: int = 200,
+            extra_headers: Optional[list[tuple[str, str]]] = None,
+        ) -> None:
             self._send_bytes(
                 json.dumps(data, ensure_ascii=False).encode("utf-8"),
                 "application/json; charset=utf-8",
                 status=status,
+                extra_headers=extra_headers,
             )
 
         def _send_text(
@@ -1248,6 +1289,14 @@ def make_handler(hub: WorkbenchHub, html_path: Path):
                     self._send_text(f"UI missing: {exc}", status=500)
                 return
 
+            if path == "/api/auth/status":
+                authed = self._is_authenticated()
+                self._send_json({
+                    "authenticated": authed,
+                    "role": "admin" if authed else "guest",
+                })
+                return
+
             if path == "/api/scene":
                 self._send_json(hub.scene)
                 return
@@ -1257,7 +1306,8 @@ def make_handler(hub: WorkbenchHub, html_path: Path):
                 return
 
             if path == "/api/vision/status":
-                self._send_json(_fetch_vision_status(hub.mjpeg_port))
+                vision_host = (hub.sim.status().get("vision_host") or os.environ.get("YOULONG_VISION_HOST", "127.0.0.1")).strip()
+                self._send_json(_fetch_vision_status(hub.mjpeg_port, host=vision_host) if "host" in _fetch_vision_status.__code__.co_varnames else _fetch_vision_status(hub.mjpeg_port))
                 return
 
             if path.startswith("/api/vision/snapshot/"):
@@ -1265,7 +1315,8 @@ def make_handler(hub: WorkbenchHub, html_path: Path):
                 if stream_name not in _VALID_VISION_STREAMS:
                     self._send_json({"ok": False, "error": "invalid stream"}, status=400)
                     return
-                upstream_url = f"http://127.0.0.1:{int(hub.mjpeg_port)}/snapshot/{stream_name}"
+                vision_host = (hub.sim.status().get("vision_host") or os.environ.get("YOULONG_VISION_HOST", "127.0.0.1")).strip()
+                upstream_url = f"http://{vision_host}:{int(hub.mjpeg_port)}/snapshot/{stream_name}"
                 try:
                     req = Request(upstream_url, method="GET")
                     with _LOCAL_OPENER.open(req, timeout=2.0) as resp:
@@ -1436,6 +1487,49 @@ def make_handler(hub: WorkbenchHub, html_path: Path):
                 payload = json.loads(raw.decode("utf-8") or "{}")
             except Exception:  # noqa: BLE001
                 payload = {}
+
+            if parsed.path == "/api/auth/login":
+                pw = str(payload.get("password", ""))
+                if not hmac.compare_digest(pw.encode("utf-8"), admin_password.encode("utf-8")):
+                    self._send_json({"ok": False, "message": "密码错误"}, status=403)
+                    return
+                token = secrets.token_urlsafe(32)
+                with auth_lock:
+                    admin_sessions.add(token)
+                self._send_json(
+                    {"ok": True, "authenticated": True, "role": "admin"},
+                    extra_headers=[(
+                        "Set-Cookie",
+                        f"{cookie_name}={token}; HttpOnly; SameSite=Lax; Path=/",
+                    )],
+                )
+                return
+
+            if parsed.path == "/api/auth/logout":
+                token = self._get_session_token()
+                if token:
+                    with auth_lock:
+                        admin_sessions.discard(token)
+                self._send_json(
+                    {"ok": True, "authenticated": False, "role": "guest"},
+                    extra_headers=[(
+                        "Set-Cookie",
+                        f"{cookie_name}=; Max-Age=0; HttpOnly; SameSite=Lax; Path=/",
+                    )],
+                )
+                return
+
+            # All mutating operations below require admin authentication.
+            if not self._is_authenticated():
+                self._send_json(
+                    {
+                        "ok": False,
+                        "auth_required": True,
+                        "message": "当前为访客模式（只读），请先登录管理员密码",
+                    },
+                    status=401,
+                )
+                return
 
             if parsed.path.startswith("/api/cmd/"):
                 action = parsed.path[len("/api/cmd/"):]
