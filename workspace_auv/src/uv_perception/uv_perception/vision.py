@@ -33,6 +33,7 @@ import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from geometry_msgs.msg import Vector3Stamped
 from sensor_msgs.msg import Image
 from std_msgs.msg import Header, Int32MultiArray, String
 from uv_perception.gate_evidence import image_gate_evidence
@@ -634,6 +635,12 @@ class VisionNode(Node):
         self._publish_model_classes()
         self._undistort_maps: dict[tuple[str, int, int], tuple] = {}
         self.pub_line = {}
+        self.pub_flow = {}
+        self._flow_prev: dict[str, tuple[float, np.ndarray]] = {}
+        self._flow_hann = cv2.createHanningWindow((320, 240), cv2.CV_32F)
+        for cam in active_cams:
+            self.pub_flow[cam] = self.create_publisher(
+                Vector3Stamped, f'/perception/optical_flow/{cam}', 10)
         for ch in sorted(self._active_channels):
             self.pub_det[ch] = self.create_publisher(DetectionArray, f'/perception/detection/{ch}', 10)
             self.pub_line[ch] = self.create_publisher(LineState, f'/perception/line/{ch}', 10)
@@ -1067,6 +1074,9 @@ class VisionNode(Node):
             with self._aruco_lock:
                 if self._aruco_frames is None:
                     self._aruco_frames = (left_img.copy(), right_img.copy())
+
+        # 懒计算轻量光流（仅在 /perception/optical_flow/<cam> 有订阅者时运行，如启动自校准）
+        self._publish_optical_flow_if_needed(camera, header, left_img)
 
         left_name = f'{camera}_left'
         right_name = f'{camera}_right'
@@ -1554,10 +1564,52 @@ class VisionNode(Node):
                     f'Failed to write dataset frame {fname} (disk full or '
                     f'unwritable?); further write failures will not be logged')
 
+    def _publish_optical_flow_if_needed(self, camera: str, header: Header, bgr_img):
+        """Publish fast 320x240 phase-correlation optical flow rate when subscribed."""
+        pub = self.pub_flow.get(camera)
+        if pub is None or pub.get_subscription_count() <= 0:
+            self._flow_prev.pop(camera, None)
+            return
+        t_sec = header.stamp.sec + header.stamp.nanosec * 1e-9
+        if t_sec <= 0.0:
+            return
+        gray = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2GRAY)
+        small = cv2.resize(gray, (320, 240), interpolation=cv2.INTER_AREA).astype(np.float32)
+        prev = self._flow_prev.get(camera)
+        self._flow_prev[camera] = (t_sec, small)
+        if prev is None:
+            return
+        prev_t, prev_img = prev
+        dt = t_sec - prev_t
+        if dt <= 1e-3 or dt > 1.0:
+            return
+        (dx, dy), response = cv2.phaseCorrelate(prev_img, small, self._flow_hann)
+        # Scale displacement back to full left-eye pixel units per second.
+        # Stamp at interval midpoint 0.5*(prev_t + t_sec): phaseCorrelate measures
+        # the average velocity across [prev_t, t_sec], NOT the instantaneous velocity
+        # at t_sec (using t_sec introduces a systematic -dt/2 bias in time-sync NCC).
+        mid_t = 0.5 * (prev_t + t_sec)
+        mid_sec = int(math.floor(mid_t))
+        mid_nsec = int(round((mid_t - mid_sec) * 1e9))
+        if mid_nsec >= 1_000_000_000:
+            mid_sec += 1
+            mid_nsec -= 1_000_000_000
+        scale_x = float(bgr_img.shape[1]) / 320.0
+        scale_y = float(bgr_img.shape[0]) / 240.0
+        msg = Vector3Stamped()
+        msg.header.frame_id = header.frame_id
+        msg.header.stamp.sec = mid_sec
+        msg.header.stamp.nanosec = mid_nsec
+        msg.vector.x = float(dx * scale_x / dt)
+        msg.vector.y = float(dy * scale_y / dt)
+        msg.vector.z = float(response)
+        pub.publish(msg)
+
     def _capture_camera_loop(self, cap, camera: str):
         read_failures = 0
         while not self._capture_stop.is_set():
             ret, frame = cap.read()
+            capture_stamp = self.get_clock().now().to_msg()
             if not ret:
                 read_failures = min(read_failures + 1, 6)
                 time.sleep(min(0.5, 0.01 * (2 ** read_failures)))
@@ -1602,7 +1654,7 @@ class VisionNode(Node):
             self._submit_frame(
                 normalized,
                 camera,
-                self.get_clock().now().to_msg(),
+                capture_stamp,
                 raw_streamed=True,
             )
 

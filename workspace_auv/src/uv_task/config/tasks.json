@@ -5,9 +5,21 @@
       "params": {}
     },
     {
-      "name": "setz",
+      "name": "dive_calibrate",
       "params": {
-        "z": 1.2
+        "target_depth": 1.2,
+        "target_yaw": 0.0,
+        "dive_timeout_s": 35.0,
+        "dive_calib_enabled": true,
+        "min_dive_delta_m": 0.45,
+        "yaw_calib_enabled": true,
+        "yaw_sweep_deg": 10.0,
+        "yaw_step_timeout_s": 8.0,
+        "settle_after_dive_s": 0.3,
+        "min_corr": 0.65,
+        "min_offset_s": -0.2,
+        "max_offset_s": 0.3,
+        "default_offset_s": 0.0
       }
     },
     {

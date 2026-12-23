@@ -19,7 +19,7 @@ import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
-from std_msgs.msg import String
+from std_msgs.msg import Float64, String
 
 from uv_msgs.msg import DetectionArray, ObjectPosition, ObjectPositionArray, PoseInfo
 from uv_perception.localization_quality import localization_geometry
@@ -261,6 +261,17 @@ class PositionNode(Node):
             model_classes_qos,
         )
 
+        # Camera-to-pose timestamp offset calibration (t_pose = t_cam + offset).
+        self.declare_parameter('camera_time_offset_s', 0.0)
+        self._camera_time_offset_s = float(
+            self.get_parameter('camera_time_offset_s').value)
+        self.create_subscription(
+            Float64,
+            '/perception/camera_time_offset',
+            self._time_offset_cb,
+            model_classes_qos,
+        )
+
         # Precompute focal lengths and centers per camera
         self._cam_params = {}
         down_z = float(self.get_parameter('down_camera_offset_z').value)
@@ -339,6 +350,13 @@ class PositionNode(Node):
                 f"Synced model classes from vision ({payload.get('model', '?')}): "
                 f"{self._class_names}; multi={sorted(self._multi_instance_classes)}")
 
+    def _time_offset_cb(self, msg: Float64):
+        val = float(msg.data)
+        if math.isfinite(val) and -1.0 <= val <= 1.0:
+            self._camera_time_offset_s = val
+            self.get_logger().info(
+                f'Updated camera_time_offset_s -> {val * 1000.0:+.1f} ms')
+
     def _pose_cb(self, msg: PoseInfo):
         # Append to time-aligned buffer
         t = msg.stamp.sec + msg.stamp.nanosec * 1e-9
@@ -401,32 +419,49 @@ class PositionNode(Node):
 
         self._process_detection(msg, camera)
 
+    @staticmethod
+    def _lerp_angle_deg(a0: float, a1: float, frac: float) -> float:
+        diff = (a1 - a0 + 180.0) % 360.0 - 180.0
+        return (a0 + frac * diff + 180.0) % 360.0 - 180.0
+
     def _lookup_pose(self, stamp) -> tuple:
-        """Find pose closest in time to the given stamp using binary search.
+        """Find time-aligned pose via linear interpolation + camera_time_offset_s.
 
         Args:
             stamp: builtin_interfaces/Time with sec, nanosec fields.
 
         Returns:
-            (pos_array, roll, pitch, yaw) — time-aligned pose,
+            (pos_array, roll, pitch, yaw) — interpolated pose,
             or latest pose if buffer is empty.
         """
         if not self._pose_buffer:
             return self.robot_pos, self.robot_roll, self.robot_pitch, self.robot_yaw
 
-        t_target = stamp.sec + stamp.nanosec * 1e-9
-        timestamps = [e[0] for e in self._pose_buffer]
+        t_target = (
+            stamp.sec + stamp.nanosec * 1e-9 + getattr(self, '_camera_time_offset_s', 0.0)
+        )
+        buf = self._pose_buffer
+        n = len(buf)
+        if n == 1 or t_target <= buf[0][0]:
+            e = buf[0]
+            return e[1], e[2], e[3], e[4]
+        if t_target >= buf[-1][0]:
+            e = buf[-1]
+            return e[1], e[2], e[3], e[4]
+
+        timestamps = [e[0] for e in buf]
         idx = bisect.bisect_left(timestamps, t_target)
-
-        # Check idx-1 and idx for closest match
-        candidates = []
-        if idx > 0:
-            candidates.append(self._pose_buffer[idx - 1])
-        if idx < len(self._pose_buffer):
-            candidates.append(self._pose_buffer[idx])
-
-        best = min(candidates, key=lambda e: abs(e[0] - t_target))
-        return best[1], best[2], best[3], best[4]
+        e0 = buf[idx - 1]
+        e1 = buf[idx]
+        dt = e1[0] - e0[0]
+        if dt <= 1e-9:
+            return e0[1], e0[2], e0[3], e0[4]
+        frac = (t_target - e0[0]) / dt
+        pos = e0[1] + frac * (e1[1] - e0[1])
+        roll = self._lerp_angle_deg(e0[2], e1[2], frac)
+        pitch = self._lerp_angle_deg(e0[3], e1[3], frac)
+        yaw = self._lerp_angle_deg(e0[4], e1[4], frac)
+        return pos, roll, pitch, yaw
 
     def _associate_ray(self, class_id: int, camera_pair: str,
                        ray_origin: np.ndarray, v_world: np.ndarray) -> int | None:

@@ -42,6 +42,7 @@ from uv_task.surfacing_zone import SurfacingZone
 from uv_task.gate_passer import GatePasser
 from uv_task.line_follower import LineFollower, _apply_body_delta
 from uv_task.orange_flare_avoider import OrangeFlareAvoider
+from uv_task.time_sync_calibrator import TimeSyncCalibrator
 
 
 def _cmd_type_names() -> dict:
@@ -145,6 +146,7 @@ AGENT_DENIED_TASKS = frozenset({
     'follow_line', 'arrow_surface', 'drop_beacon', 'take_water_sample',
     'get_sample', 'release_sampler',
     'avoid_orange_flare', 'pass_gate', 'approach_blue_drum', 'bump_flare',
+    'dive_calibrate',
     'surface_in_square',
 })
 
@@ -238,6 +240,9 @@ class TaskRunnerNode(Node):
         # _align_to_class 对准的 EMA 平滑系数 (1.0=无滤波, 0.1=强平滑)
         self.declare_parameter('align_ema_alpha', 0.08)
         self.declare_parameter('align_camera_offset_z',0.185)
+        self.declare_parameter('camera_time_offset_s', 0.0)
+        self._camera_time_offset_s = float(
+            self.get_parameter('camera_time_offset_s').value)
 
         # Task map (shared by _execute_task and _exec_task_cb)
         self.task_map = {
@@ -288,6 +293,7 @@ class TaskRunnerNode(Node):
             'get_sample': self._task_get_sample,
             'release_sampler': self._task_release_sampler,
             'avoid_orange_flare': self._task_avoid_orange_flare,
+            'dive_calibrate': self._task_dive_calibrate,
             'pass_gate': self._task_pass_gate,
             'approach_blue_drum': self._task_approach_blue_drum,
             'bump_flare': self._task_bump_flare,
@@ -381,31 +387,47 @@ class TaskRunnerNode(Node):
             # 最新位姿（兼容旧逻辑 / fallback）
             self._robot_pose = entry[1:]
 
+    @staticmethod
+    def _lerp_angle_deg(a0: float, a1: float, frac: float) -> float:
+        diff = (a1 - a0 + 180.0) % 360.0 - 180.0
+        return (a0 + frac * diff + 180.0) % 360.0 - 180.0
+
     def _lookup_pose(self, t_target: float) -> tuple:
-        """按检测帧时间戳二分查最近位姿，消除视觉链路延迟误差。
+        """按检测帧时间戳 + camera_time_offset_s 线性插值查位姿，消除视觉链路延迟误差。
 
         Args:
             t_target: 检测帧的 header.stamp 秒数（epoch 秒）。
 
         Returns:
-            (x, y, z, roll_deg, pitch_deg, yaw_deg) — 时间对齐的位姿；
+            (x, y, z, roll_deg, pitch_deg, yaw_deg) — 时间对齐的插值位姿；
             buffer 为空或 t_target<=0（无效时间戳）时返回最新位姿。
         """
         with self._perception_lock:
             buffer = list(self._pose_buffer)
         if not buffer or t_target <= 0:
             return self._robot_pose
-        timestamps = [e[0] for e in buffer]
-        idx = bisect.bisect_left(timestamps, t_target)
+        t_query = float(t_target) + float(getattr(self, '_camera_time_offset_s', 0.0))
+        if len(buffer) == 1 or t_query <= buffer[0][0]:
+            return buffer[0][1:]
+        if t_query >= buffer[-1][0]:
+            return buffer[-1][1:]
 
-        # 取 idx-1 与 idx 中更近者
-        candidates = []
-        if idx > 0:
-            candidates.append(buffer[idx - 1])
-        if idx < len(buffer):
-            candidates.append(buffer[idx])
-        best = min(candidates, key=lambda e: abs(e[0] - t_target))
-        return best[1:]
+        timestamps = [e[0] for e in buffer]
+        idx = bisect.bisect_left(timestamps, t_query)
+        e0 = buffer[idx - 1]
+        e1 = buffer[idx]
+        dt = e1[0] - e0[0]
+        if dt <= 1e-9:
+            return e0[1:]
+        frac = (t_query - e0[0]) / dt
+        return (
+            e0[1] + frac * (e1[1] - e0[1]),
+            e0[2] + frac * (e1[2] - e0[2]),
+            e0[3] + frac * (e1[3] - e0[3]),
+            self._lerp_angle_deg(e0[4], e1[4], frac),
+            self._lerp_angle_deg(e0[5], e1[5], frac),
+            self._lerp_angle_deg(e0[6], e1[6], frac),
+        )
 
     def _sync_cmd_from_pose(self, max_age: float = 0.5) -> bool:
         """用**最新一帧 PoseInfo** 覆盖本地命令位姿跟踪 ``_cmd_*``。
@@ -1542,6 +1564,14 @@ class TaskRunnerNode(Node):
             return avoider.execute()
         finally:
             avoider.destroy()
+
+    def _task_dive_calibrate(self, p: dict) -> bool:
+        """执行出发下沉 + 微摆头时间戳自校准子任务（严格不超出 target_depth）。"""
+        cal = TimeSyncCalibrator(self, p)
+        try:
+            return cal.execute()
+        finally:
+            cal.destroy()
 
     def _task_pass_gate(self, p: dict) -> bool:
         """执行 SAUVC 找门+对准+穿门任务 — 创建 GatePasser 子对象并运行。"""
