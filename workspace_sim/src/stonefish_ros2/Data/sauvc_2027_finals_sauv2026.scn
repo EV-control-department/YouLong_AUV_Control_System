@@ -42,7 +42,7 @@
     </friction_table>
     <material name="Concrete" density="2400.0" restitution="0.3" />
     <material name="SAUVFoamPhys" density="160.0" restitution="0.2" />
-    <material name="SAUVLowerHull" density="1330.0" restitution="0.2" />
+    <material name="SAUVLowerHull" density="1360.0" restitution="0.2" />
     <material name="SAUVBody" density="998.0" restitution="0.2" />
     <material name="SAUVLink" density="1000.0" restitution="0.2" />
     <material name="SAUVBallast" density="1050.0" restitution="0.2" />
@@ -373,19 +373,31 @@
     <look name="sauvc_palette" />
     <world_transform xyz="25 -10 1.997" rpy="0 0 0" />
   </static>
-  <static name="flare_blue" type="model">
-    <physical>
-      <mesh filename="sauvc_2027/meshes/flare_blue_collision.obj" scale="1" convex="false" />
+  <dynamic name="flare_blue" type="compound" physics="submerged">
+    <external_part name="flare_blue_base" type="cylinder" physics="submerged" buoyant="true">
+      <dimensions radius="0.14" height="0.03" />
       <origin xyz="0 0 0" rpy="0 0 0" />
-    </physical>
-    <visual>
-      <mesh filename="sauvc_2027/meshes/flare_blue_visual.obj" scale="1" />
-      <origin xyz="0 0 0" rpy="0 0 0" />
-    </visual>
-    <material name="sauvc_PVC" />
-    <look name="sauvc_palette" />
+      <mass value="3.6" />
+      <material name="sauvc_Concrete" />
+      <look name="sauvc_white" />
+      <compound_transform xyz="0 0 -0.015" rpy="0 0 0" />
+    </external_part>
+    <external_part name="flare_blue_pole" type="model" physics="submerged" buoyant="true">
+      <physical>
+        <mesh filename="sauvc_2027/meshes/flare_blue_collision.obj" scale="1" convex="true" />
+        <origin xyz="0 0 0" rpy="0 0 0" />
+      </physical>
+      <visual>
+        <mesh filename="sauvc_2027/meshes/flare_blue_visual.obj" scale="1" />
+        <origin xyz="0 0 0" rpy="0 0 0" />
+      </visual>
+      <mass value="7.1" />
+      <material name="sauvc_PVC" />
+      <look name="sauvc_palette" />
+      <compound_transform xyz="0 0 0" rpy="0 0 0" />
+    </external_part>
     <world_transform xyz="44 -2 2" rpy="0 0 0" />
-  </static>
+  </dynamic>
   <dynamic name="golf_ball_blue" type="sphere" physics="submerged" buoyant="true">
     <dimensions radius="0.02135" />
     <origin xyz="0 0 0" rpy="0 0 0" />
@@ -394,19 +406,31 @@
     <look name="sauvc_white" />
     <world_transform xyz="32.0513 11.9575 0.08" rpy="0 0 0" />
   </dynamic>
-  <static name="flare_red" type="model">
-    <physical>
-      <mesh filename="sauvc_2027/meshes/flare_red_collision.obj" scale="1" convex="false" />
+  <dynamic name="flare_red" type="compound" physics="submerged">
+    <external_part name="flare_red_base" type="cylinder" physics="submerged" buoyant="true">
+      <dimensions radius="0.14" height="0.03" />
       <origin xyz="0 0 0" rpy="0 0 0" />
-    </physical>
-    <visual>
-      <mesh filename="sauvc_2027/meshes/flare_red_visual.obj" scale="1" />
-      <origin xyz="0 0 0" rpy="0 0 0" />
-    </visual>
-    <material name="sauvc_PVC" />
-    <look name="sauvc_palette" />
+      <mass value="3.6" />
+      <material name="sauvc_Concrete" />
+      <look name="sauvc_white" />
+      <compound_transform xyz="0 0 -0.015" rpy="0 0 0" />
+    </external_part>
+    <external_part name="flare_red_pole" type="model" physics="submerged" buoyant="true">
+      <physical>
+        <mesh filename="sauvc_2027/meshes/flare_red_collision.obj" scale="1" convex="true" />
+        <origin xyz="0 0 0" rpy="0 0 0" />
+      </physical>
+      <visual>
+        <mesh filename="sauvc_2027/meshes/flare_red_visual.obj" scale="1" />
+        <origin xyz="0 0 0" rpy="0 0 0" />
+      </visual>
+      <mass value="7.1" />
+      <material name="sauvc_PVC" />
+      <look name="sauvc_palette" />
+      <compound_transform xyz="0 0 0" rpy="0 0 0" />
+    </external_part>
     <world_transform xyz="36 -5 2" rpy="0 0 0" />
-  </static>
+  </dynamic>
   <dynamic name="golf_ball_red" type="sphere" physics="submerged" buoyant="true">
     <dimensions radius="0.02135" />
     <origin xyz="0 0 0" rpy="0 0 0" />
@@ -415,19 +439,31 @@
     <look name="sauvc_white" />
     <world_transform xyz="32.0513 11.9575 0.08" rpy="0 0 0" />
   </dynamic>
-  <static name="flare_yellow" type="model">
-    <physical>
-      <mesh filename="sauvc_2027/meshes/flare_yellow_collision.obj" scale="1" convex="false" />
+  <dynamic name="flare_yellow" type="compound" physics="submerged">
+    <external_part name="flare_yellow_base" type="cylinder" physics="submerged" buoyant="true">
+      <dimensions radius="0.14" height="0.03" />
       <origin xyz="0 0 0" rpy="0 0 0" />
-    </physical>
-    <visual>
-      <mesh filename="sauvc_2027/meshes/flare_yellow_visual.obj" scale="1" />
-      <origin xyz="0 0 0" rpy="0 0 0" />
-    </visual>
-    <material name="sauvc_PVC" />
-    <look name="sauvc_palette" />
+      <mass value="3.6" />
+      <material name="sauvc_Concrete" />
+      <look name="sauvc_white" />
+      <compound_transform xyz="0 0 -0.015" rpy="0 0 0" />
+    </external_part>
+    <external_part name="flare_yellow_pole" type="model" physics="submerged" buoyant="true">
+      <physical>
+        <mesh filename="sauvc_2027/meshes/flare_yellow_collision.obj" scale="1" convex="true" />
+        <origin xyz="0 0 0" rpy="0 0 0" />
+      </physical>
+      <visual>
+        <mesh filename="sauvc_2027/meshes/flare_yellow_visual.obj" scale="1" />
+        <origin xyz="0 0 0" rpy="0 0 0" />
+      </visual>
+      <mass value="7.1" />
+      <material name="sauvc_PVC" />
+      <look name="sauvc_palette" />
+      <compound_transform xyz="0 0 0" rpy="0 0 0" />
+    </external_part>
     <world_transform xyz="23 -4 2" rpy="0 0 0" />
-  </static>
+  </dynamic>
   <dynamic name="golf_ball_yellow" type="sphere" physics="submerged" buoyant="true">
     <dimensions radius="0.02135" />
     <origin xyz="0 0 0" rpy="0 0 0" />
@@ -587,7 +623,7 @@
     <look name="sauvc_white" />
     <world_transform xyz="32.0513 11.9575 0.326" rpy="0 0 0" />
   </dynamic>
-  <include file="sauv2026_robot_auv.scn">
+  <include file="sauv2026_robot_auv_id20261224.scn">
     <arg name="robot_name" value="GIRONA500" />
     <arg name="robot_position" value="32 11.7 0.25" />
     <arg name="robot_orientation" value="0 0 -1.5707963" />

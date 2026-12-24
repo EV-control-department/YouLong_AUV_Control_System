@@ -19,6 +19,7 @@ import time
 from typing import TYPE_CHECKING
 
 from uv_msgs.action import BasicMotion
+from .field_navigator import FieldNavigator
 
 if TYPE_CHECKING:
     from .task_runner import TaskRunnerNode
@@ -33,6 +34,8 @@ _PRE_SURFACE_SETTLE_S = 1.0     # 上浮前在框下原地停稳时长 (s)
 _SURFACE_HOLD_S = 3.0           # 浮出水面后在框内保持时长 (s)
 _DEPTH_TIMEOUT = 35.0           # 调深/上浮超时 (s)
 _TRANSIT_TIMEOUT = 150.0        # 跨池航渡至上浮区超时 (s)
+_USE_FIELD_NAV = False          # 跨池返航上浮阶段是否启用调和势场(HPF)绕障航渡
+_FIELD_ARRIVE_TOL_M = 0.45      # 势场返航到达上浮框中心的距离容差 (m)
 
 
 def _wrap_deg(angle: float) -> float:
@@ -69,6 +72,11 @@ class SurfacingZone:
         )
         self._depth_timeout = float(self._params.get('depth_timeout', _DEPTH_TIMEOUT))
         self._transit_timeout = float(self._params.get('transit_timeout', _TRANSIT_TIMEOUT))
+        self._use_field_nav = bool(self._params.get('use_field_nav', _USE_FIELD_NAV))
+        self._field_arrive_tol_m = max(
+            0.15, float(self._params.get('field_arrive_tol_m', _FIELD_ARRIVE_TOL_M))
+        )
+        self._active_nav: FieldNavigator | None = None
 
         self._logger.info(
             f'SurfacingZone created: target=({self._target_x:.2f}, {self._target_y:.2f}), '
@@ -111,29 +119,64 @@ class SurfacingZone:
         if self._is_cancelled():
             return False
 
-        # 2. 转向并航渡至上浮框正下方 (WTRAVEL xyz)
+        # 2. 航渡至上浮框正下方（HPF 避障或直线 WTRAVEL）
         cur_x, cur_y, _, _ = self._current_pose_xyzyaw()
         dx = self._target_x - cur_x
         dy = self._target_y - cur_y
         dist = math.hypot(dx, dy)
         heading = _wrap_deg(math.degrees(math.atan2(dy, dx))) if dist > 0.2 else cur_yaw
-        self._logger.info(
-            f'SurfacingZone: travelling to square ({self._target_x:.2f}, {self._target_y:.2f}, '
-            f'z={self._transit_depth:.2f}m) dist={dist:.2f}m yaw={heading:.1f}°'
-        )
-        ok, msg = self._node._send_action_goal(
-            BasicMotion.Goal.WTRAVEL,
-            [self._target_x, self._target_y, self._transit_depth, 0.0],
-            'xyz',
-            timeout=self._transit_timeout,
-        )
-        if not ok:
-            self._logger.error(f'SurfacingZone: travel to surfacing square failed: {msg}')
-            return False
-        self._node._cmd_x = self._target_x
-        self._node._cmd_y = self._target_y
-        self._node._cmd_z = self._transit_depth
-        self._node._cmd_yaw = heading
+        if self._use_field_nav:
+            self._logger.info(
+                f'SurfacingZone: HPF navigating to square ({self._target_x:.2f}, {self._target_y:.2f}, '
+                f'z={self._transit_depth:.2f}m) dist={dist:.2f}m'
+            )
+            nav_params = {
+                'target_x': self._target_x,
+                'target_y': self._target_y,
+                'target_z': self._transit_depth,
+                'arrive_tol_m': self._field_arrive_tol_m,
+                'timeout_s': self._transit_timeout,
+                'yaw_mode': self._params.get('field_yaw_mode', 'tangent'),
+                'win_size_m': self._params.get('field_win_size_m', 16.0),
+                'resolution_m': self._params.get('field_resolution_m', 0.25),
+                'robot_radius_m': self._params.get('field_robot_radius_m', 0.45),
+                'adaptive_inflation': self._params.get('field_adaptive_inflation', True),
+                'k_sigma': self._params.get('field_k_sigma', 1.8),
+                'max_extra_inflate_m': self._params.get('field_max_extra_inflate_m', 0.90),
+                'step_dist_m': self._params.get('field_step_dist_m', 0.65),
+                'replan_period_s': self._params.get('field_replan_period_s', 0.35),
+                'min_obstacle_conf': self._params.get('field_min_obstacle_conf', 0.35),
+                'min_obstacle_quality': self._params.get('field_min_obstacle_quality', 0.15),
+                'ignore_class_ids': self._params.get('field_ignore_class_ids', [0, 4]),
+            }
+            nav = FieldNavigator(self._node, nav_params, clock=self._clock, sleep=self._sleep)
+            self._active_nav = nav
+            try:
+                ok = nav.execute()
+            finally:
+                nav.destroy()
+                self._active_nav = None
+            if not ok:
+                self._logger.error('SurfacingZone: HPF travel to surfacing square failed')
+                return False
+        else:
+            self._logger.info(
+                f'SurfacingZone: travelling to square ({self._target_x:.2f}, {self._target_y:.2f}, '
+                f'z={self._transit_depth:.2f}m) dist={dist:.2f}m yaw={heading:.1f}°'
+            )
+            ok, msg = self._node._send_action_goal(
+                BasicMotion.Goal.WTRAVEL,
+                [self._target_x, self._target_y, self._transit_depth, 0.0],
+                'xyz',
+                timeout=self._transit_timeout,
+            )
+            if not ok:
+                self._logger.error(f'SurfacingZone: travel to surfacing square failed: {msg}')
+                return False
+            self._node._cmd_x = self._target_x
+            self._node._cmd_y = self._target_y
+            self._node._cmd_z = self._transit_depth
+            self._node._cmd_yaw = heading
 
         if self._is_cancelled():
             return False
@@ -178,6 +221,8 @@ class SurfacingZone:
 
     def stop(self) -> None:
         self._stopped = True
+        if self._active_nav is not None:
+            self._active_nav.stop()
 
     def destroy(self) -> None:
         self._logger.info('SurfacingZone destroyed')

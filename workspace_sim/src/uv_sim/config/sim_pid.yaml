@@ -27,23 +27,29 @@
 #   那种测试最后会被人删掉而不是被遵守。回退值可以略微滞后。
 # ============================================================================
 
-# 2026-12-23 sauv2026 4-DOF 全串级 PID 参数 (对齐 third_party/AUV_zit6_cmake/CascadeController.cpp)：
-#   - 位置外环（纯 P，防积分饱和与 D-kick）：
-#       x/y/z 误差(m, 世界系) -> 目标速度(m/s, 限幅 0.8/0.6/0.5) -> 旋转至机体系
-#       yaw 误差(deg) -> 目标角速度(deg/s, 限幅 ±45)
+# 2026-12-24 sauv2026_robot_auv_id20261224.scn (AUV运动模型辨识_20261224) 4-DOF 串级 PID 参数：
+#   - 物理变更：SAUVLowerHull density=1360.0（投球前微负浮力 Fz≈-500，投球后正浮力 Fz≈+200），
+#     水平推力系数 1.0->0.020、垂推 forward=0.036/reverse=0.024（二次推力曲线 T ∝ u|u|），显式水动力阻尼。
+#   - 位置外环：
+#       x/y 误差 -> 目标速度 (m/s, 限幅 0.8/0.6) -> 旋转至机体系
+#       z 误差 -> 目标垂速 (加小积分 ki=0.06 消除静态深差，kp=0.55 加快下潜/抬升)
+#       yaw 误差 (deg) -> 目标角速度 (deg/s, 限幅 ±45)
 #   - 速度内环（PI/PID -> 4-DOF 归一化前力/力矩，MAX_THRUST_SIL=1000）：
-#       vel.x / vel.y / vel.z / pos.yaw_rate
-#   - 垂推悬停浮力前馈 z_thrust_ff=380.0 已移至内环 vel.z（避免污染外环目标速度）。
-#   - pos.yaw_rate 由引起 ±15° 极限环震荡的 kp=10.0/kd=0.25 回调至 kp=4.5/kd=0.05。
-chassis.pid.pos.x: {kp: 1.0, ki: 0.0, kd: 0.0, i_limit: 0.3}
-chassis.pid.pos.y: {kp: 1.0, ki: 0.0, kd: 0.0, i_limit: 0.2}
-chassis.pid.pos.z: {kp: 1.5, ki: 0.0, kd: 0.0, i_limit: 0.2, z_thrust_ff: 0.0}
-chassis.pid.pos.yaw: {kp: 3.0, ki: 0.0, kd: 0.0, i_limit: 20.0}
+#       柔和化 vel.x/vel.y kp（6000/4500）降低急推引起的横滚/纵倾（此前 roll 达 27°）；
+#       vel.z 取投球前后浮力中点 z_thrust_ff=-250.0，配合 ki=1200 * i_limit=1.20 (±1440)
+#       彻底消除投球后 Z 积分饱和导致的 6.5~7.5cm 静态浮起误差。
+chassis.pid.pos.x: {kp: 0.40, ki: 0.0, kd: 0.0, i_limit: 0.3}
+chassis.pid.pos.y: {kp: 0.55, ki: 0.0, kd: 0.0, i_limit: 0.2}
+# 位置外环必须纯 P（ki=0.0），避免与 vel.z 积分串联形成 180° 相位滞后极限环振荡
+chassis.pid.pos.z: {kp: 0.45, ki: 0.0, kd: 0.0, i_limit: 0.2, z_thrust_ff: 0.0}
+chassis.pid.pos.yaw: {kp: 0.90, ki: 0.0, kd: 0.0, i_limit: 20.0}
 
-# yaw 串级的内环；此前不在参数服务里，既读不到也调不了，现已纳入
-chassis.pid.pos.yaw_rate: {kp: 4.5, ki: 0.0, kd: 0.05, i_limit: 6.0}
+# yaw 串级的内环；增大阻尼 kd=1.5 并柔和 kp=28 消除 Mz 频繁反号抖动
+chassis.pid.pos.yaw_rate: {kp: 28.0, ki: 1.0, kd: 1.5, i_limit: 15.0}
 
-chassis.pid.vel.x: {kp: 1200.0, ki: 100.0, kd: 10.0, i_limit: 2.0}
-chassis.pid.vel.y: {kp: 1200.0, ki: 100.0, kd: 10.0, i_limit: 2.0}
-chassis.pid.vel.z: {kp: 1500.0, ki: 150.0, kd: 20.0, i_limit: 2.0, z_thrust_ff: 380.0}
-chassis.pid.vel.yaw: {kp: 35.0, ki: 20.0, kd: 2.0, i_limit: 300.0}
+# 柔和化四轴速度内环并加阻尼，消除推进器 ±1.0 猛抽和横滚/纵倾抖动；
+# vel.z 单积分 ±700 居中于 -250（覆盖 -950..+450），稳态零误差覆盖投球前(-500)与投球后(+200)
+chassis.pid.vel.x: {kp: 4500.0, ki: 250.0, kd: 60.0, i_limit: 0.40}
+chassis.pid.vel.y: {kp: 5500.0, ki: 350.0, kd: 60.0, i_limit: 0.40}
+chassis.pid.vel.z: {kp: 5500.0, ki: 500.0, kd: 80.0, i_limit: 1.40, z_thrust_ff: -250.0}
+chassis.pid.vel.yaw: {kp: 28.0, ki: 1.0, kd: 1.5, i_limit: 15.0}

@@ -11,6 +11,7 @@ import bisect
 import json
 import math
 import os
+import time
 from collections import deque
 
 import numpy as np
@@ -131,7 +132,18 @@ class PositionNode(Node):
     def __init__(self):
         super().__init__('position')
 
-        self.declare_parameter('max_history', 30)
+        # Larger ray buffer per hypothesis so wide-baseline + close-range stereo
+        # evidence can coexist while candidate clustering isolates misclassifications.
+        self.declare_parameter('max_history', 60)
+        # Keep multiple candidate hypotheses even for single-instance classes so
+        # transient YOLO color misclassifications (e.g. red vs yellow flare) form
+        # separate weak clusters instead of polluting the real object's ray bundle.
+        self.declare_parameter('max_candidates_single', 3)
+        self._max_candidates_single = max(
+            1, int(self.get_parameter('max_candidates_single').get_parameter_value().integer_value))
+        self.declare_parameter('max_candidates_multi', 6)
+        self._max_candidates_multi = max(
+            3, int(self.get_parameter('max_candidates_multi').get_parameter_value().integer_value))
         # Hardware/default extrinsics remain unchanged. The simulation's
         # underside-clearance camera variant supplies its actual lens depth.
         self.declare_parameter('down_camera_offset_z', 0.0645)
@@ -165,6 +177,80 @@ class PositionNode(Node):
         self.declare_parameter('min_parallax_deg', MIN_PARALLAX_DEG)
         self._min_parallax_deg = float(
             self.get_parameter('min_parallax_deg').get_parameter_value().double_value)
+        # Pool depth & XY sanity bounds (map NED meters): reject ghost
+        # triangulations floating above water, buried below the pool floor, or
+        # far outside the 50m x 25m arena walls.
+        self.declare_parameter('min_world_z', -0.3)
+        self.declare_parameter('max_world_z', 2.8)
+        self.declare_parameter('min_world_x', -2.0)
+        self.declare_parameter('max_world_x', 52.0)
+        self.declare_parameter('min_world_y', -14.5)
+        self.declare_parameter('max_world_y', 14.5)
+        self._min_world_z = float(
+            self.get_parameter('min_world_z').get_parameter_value().double_value)
+        self._max_world_z = float(
+            self.get_parameter('max_world_z').get_parameter_value().double_value)
+        self._min_world_x = float(
+            self.get_parameter('min_world_x').get_parameter_value().double_value)
+        self._max_world_x = float(
+            self.get_parameter('max_world_x').get_parameter_value().double_value)
+        self._min_world_y = float(
+            self.get_parameter('min_world_y').get_parameter_value().double_value)
+        self._max_world_y = float(
+            self.get_parameter('max_world_y').get_parameter_value().double_value)
+        # Bayesian Gaussian prior multiplier on localization_quality:
+        #   P_prior(d) = prior_min_factor + (1 - prior_min_factor) * exp(-d^2 / (2 * sigma^2))
+        # Soft floor (>0) preserves visual-only discovery while strongly
+        # suppressing cross-class misclassifications far from the prior region.
+        self.declare_parameter('prior_min_factor', 0.08)
+        self.declare_parameter('prior_default_sigma_m', 3.5)
+        self._prior_min_factor = float(np.clip(
+            self.get_parameter('prior_min_factor').get_parameter_value().double_value,
+            0.01, 1.0,
+        ))
+        self._prior_default_sigma_m = max(
+            0.5,
+            float(self.get_parameter('prior_default_sigma_m').get_parameter_value().double_value),
+        )
+        # Per-class competition-rule odom_x bounds (meters along pool axis from
+        # START origin). Rejects physically impossible cross-class hallucinations
+        # (e.g. a blue drum triangulated next to the gate at odom_x=10.8m).
+        self.declare_parameter(
+            'class_odom_x_bounds_json',
+            json.dumps({
+                '0': [18.0, 26.0],   # blue_drump (rule: X > 18m)
+                '4': [18.0, 26.0],   # red_drump (rule: X > 18m)
+                '2': [10.0, 14.0],   # gate_green_stick (rule: ~12m ±2m)
+                '3': [10.0, 14.0],   # gate_red_stick (rule: ~12m ±2m)
+                '6': [4.0, 8.0],     # yellow_flag / orange obstacle (rule: 4~8m)
+                '1': [8.0, 22.0],    # blue_stick
+                '5': [8.0, 22.0],    # red_stick
+                '7': [8.0, 22.0],    # yellow_stick
+            }),
+        )
+        self._class_odom_x_bounds: dict[int, tuple[float, float]] = {}
+        try:
+            raw_bounds = json.loads(
+                self.get_parameter('class_odom_x_bounds_json').get_parameter_value().string_value
+            )
+            for k, v in raw_bounds.items():
+                if isinstance(v, (list, tuple)) and len(v) == 2:
+                    lo, hi = float(v[0]), float(v[1])
+                    if lo < hi:
+                        self._class_odom_x_bounds[int(k)] = (lo, hi)
+        except Exception as exc:
+            self.get_logger().warning(f'Bad class_odom_x_bounds_json: {exc}')
+        self._rejected_rule_bounds = 0
+        self._class_priors_odom: dict[int, tuple[float, float, float]] = {}
+        self._origin_xyyaw: tuple[float, float, float] | None = None
+        # Recycle stale backup candidate hypotheses after this many seconds of
+        # silence so early false positives (e.g. near start_frame) cannot
+        # permanently fill all candidate slots and drop rays from real targets.
+        self.declare_parameter('stale_evict_s', 12.0)
+        self._stale_evict_s = max(
+            1.0,
+            float(self.get_parameter('stale_evict_s').get_parameter_value().double_value),
+        )
         self._pair_rejected_parallax = 0
         self._pair_rejected_baseline = 0
         # For vertical poles/flares the front camera is the meaningful view;
@@ -197,6 +283,9 @@ class PositionNode(Node):
 
         # Object memory: (class_id, camera_pair, instance_id) -> position info
         self.object_memory: dict[tuple, dict] = {}
+
+        # Last-seen timestamp (seconds) per (class_id, camera_pair, instance_id)
+        self._cluster_last_seen: dict[tuple, float] = {}
 
         # Instance ID counter per (class_id, camera_pair)
         self._next_instance_id: dict[tuple, int] = {}
@@ -269,6 +358,12 @@ class PositionNode(Node):
             Float64,
             '/perception/camera_time_offset',
             self._time_offset_cb,
+            model_classes_qos,
+        )
+        self.create_subscription(
+            String,
+            '/perception/class_priors',
+            self._class_priors_cb,
             model_classes_qos,
         )
 
@@ -357,11 +452,77 @@ class PositionNode(Node):
             self.get_logger().info(
                 f'Updated camera_time_offset_s -> {val * 1000.0:+.1f} ms')
 
+    def _class_priors_cb(self, msg: String):
+        """Receive odom-frame class priors from task_runner (/perception/class_priors)."""
+        raw = (msg.data or '').strip()
+        if not raw:
+            return
+        try:
+            parsed = json.loads(raw)
+        except Exception as exc:  # noqa: BLE001
+            self.get_logger().warning(f'Bad /perception/class_priors JSON: {exc}')
+            return
+        priors: dict[int, tuple[float, float, float]] = {}
+        for k, v in parsed.items():
+            if not isinstance(v, dict):
+                continue
+            try:
+                cid = int(k)
+                ox = float(v['odom_x'])
+                oy = float(v['odom_y'])
+                sigma = max(0.5, float(v.get('sigma_m', self._prior_default_sigma_m)))
+                if math.isfinite(ox) and math.isfinite(oy) and math.isfinite(sigma):
+                    priors[cid] = (ox, oy, sigma)
+            except (KeyError, TypeError, ValueError):
+                continue
+        if priors:
+            self._class_priors_odom = priors
+            self.get_logger().info(
+                f'Loaded {len(priors)} class priors for Bayesian quality weighting: '
+                f'{sorted(priors.keys())}'
+            )
+
+    def _prior_factor(self, class_id: int, world_pos) -> float:
+        """Gaussian exponential prior multiplier P_prior(d) in [prior_min_factor, 1.0]."""
+        prior = self._class_priors_odom.get(class_id)
+        if prior is None or self._origin_xyyaw is None or world_pos is None:
+            return 1.0
+        ox, oy, sigma = prior
+        orig_x, orig_y, orig_yaw_deg = self._origin_xyyaw
+        rad = math.radians(orig_yaw_deg)
+        cy, sy = math.cos(rad), math.sin(rad)
+        prior_map_x = orig_x + cy * ox - sy * oy
+        prior_map_y = orig_y + sy * ox + cy * oy
+        d = math.hypot(float(world_pos[0]) - prior_map_x, float(world_pos[1]) - prior_map_y)
+        return float(
+            self._prior_min_factor
+            + (1.0 - self._prior_min_factor) * math.exp(-0.5 * (d / sigma) ** 2)
+        )
+
+    def _within_class_odom_bounds(self, class_id: int, world_pos) -> bool:
+        """Enforce competition-rule odom_x bounds per class when origin is known."""
+        bounds = self._class_odom_x_bounds.get(int(class_id))
+        if bounds is None or self._origin_xyyaw is None or world_pos is None:
+            return True
+        orig_x, orig_y, orig_yaw_deg = self._origin_xyyaw
+        rad = math.radians(orig_yaw_deg)
+        cy, sy = math.cos(rad), math.sin(rad)
+        dx = float(world_pos[0]) - orig_x
+        dy = float(world_pos[1]) - orig_y
+        odom_x = cy * dx + sy * dy
+        return bounds[0] <= odom_x <= bounds[1]
+
+    def _effective_quality(self, class_id: int, data: dict) -> float:
+        """Geometry quality multiplied by Bayesian spatial prior factor."""
+        base_q = float(data.get('localization_quality', 0.0))
+        return base_q * self._prior_factor(class_id, data.get('position'))
+
     def _pose_cb(self, msg: PoseInfo):
         # Append to time-aligned buffer
         t = msg.stamp.sec + msg.stamp.nanosec * 1e-9
         # PoseInfo.robot_* is odom; ObjectPosition.world_* is map.
         # Reconstruct map before triangulation so START cannot shift the rays.
+        self._origin_xyyaw = (float(msg.origin_x), float(msg.origin_y), float(msg.origin_yaw))
         origin_yaw = math.radians(msg.origin_yaw)
         cy, sy = math.cos(origin_yaw), math.sin(origin_yaw)
         pos = np.array([
@@ -464,7 +625,8 @@ class PositionNode(Node):
         return pos, roll, pitch, yaw
 
     def _associate_ray(self, class_id: int, camera_pair: str,
-                       ray_origin: np.ndarray, v_world: np.ndarray) -> int | None:
+                       ray_origin: np.ndarray, v_world: np.ndarray,
+                       now_s: float | None = None) -> int | None:
         """Assign a ray to an existing instance or create a new one.
 
         Single-instance classes always use instance 0.
@@ -486,9 +648,10 @@ class PositionNode(Node):
             hypothesis — the caller must drop it (better no ray than a wrong
             bundle).
         """
-        if class_id not in self._multi_instance_classes:
-            return 0
-
+        # Candidate-hypothesis association runs for ALL classes (not just
+        # multi-instance classes) so transient YOLO misclassifications form
+        # separate low-confidence clusters instead of corrupting the real one.
+        # _publish_objects() then emits the top-1 (single) or top-3 (red_drump).
         pair_key = (class_id, camera_pair)
         threshold_rad = math.radians(self._angle_match_threshold)
         cos_threshold = math.cos(threshold_rad)
@@ -504,8 +667,9 @@ class PositionNode(Node):
             if cid == class_id and cp == camera_pair:
                 all_instance_ids.add(iid)
 
-        # Phase 1: no instances at all → start from 0
+        # Phase 1: no instances at all → start from 0 (and advance counter to 1)
         if not all_instance_ids:
+            self._next_instance_id[pair_key] = 1
             return 0
 
         # Phase 2: match against known 3D positions
@@ -554,19 +718,68 @@ class PositionNode(Node):
             # dropped, instead of corrupting a bundle.
             # (fall through)
 
-        # Phase 4: all existing instances have positions but none matched
-        # PATCH(4): create a new instance only below the scene cardinality;
-        # when the cap is reached, keep the best (closest-angle) hypothesis
-        # instead of growing without bound.  Returning None drops the ray.
-        cap = self._max_instances_per_class.get(class_id)
-        if cap is None or len(all_instance_ids) < cap:
-            new_id = self._next_instance_id.get(pair_key, 0)
-            self._next_instance_id[pair_key] = new_id + 1
+        # Phase 4: all existing candidates have positions but none matched.
+        # Allow up to max_candidates_single (default 3) for single-instance classes
+        # and max_candidates_multi (default 6) for multi-instance classes so a
+        # misclassified flare spawns its own isolated hypothesis rather than
+        # merging into the true flare's bundle.
+        if class_id in self._multi_instance_classes:
+            cap = max(self._max_candidates_multi,
+                      int(self._max_instances_per_class.get(class_id, 3)))
+        else:
+            cap = self._max_candidates_single
+        if len(all_instance_ids) < cap:
+            new_id = max(all_instance_ids) + 1
+            self._next_instance_id[pair_key] = max(
+                self._next_instance_id.get(pair_key, 0), new_id + 1)
             return new_id
-        if best_pos_match is not None:
-            return best_pos_match
-        if incomplete:
-            return min(incomplete.keys(), key=lambda i: len(incomplete[i]))
+
+        # At candidate cap: recycle the weakest stale candidate slot rather than
+        # letting early start-zone false positives permanently lock out real
+        # targets later in the mission.
+        if now_s is not None and cap >= 2:
+            # Protect the highest-quality active track for single-instance
+            # classes (or up to 1 active high-quality track) when other slots
+            # are stale; if multiple slots are stale, evict the weakest one.
+            scored_stale = []
+            best_iid = None
+            best_q = -1.0
+            for iid in all_instance_ids:
+                k = (class_id, camera_pair, iid)
+                mem = self.object_memory.get(k)
+                q = self._effective_quality(class_id, mem) if mem is not None else -1.0
+                if q > best_q:
+                    best_q = q
+                    best_iid = iid
+            for iid in all_instance_ids:
+                k = (class_id, camera_pair, iid)
+                last_t = self._cluster_last_seen.get(k, 0.0)
+                age = now_s - last_t
+                if age < self._stale_evict_s:
+                    continue
+                mem = self.object_memory.get(k)
+                has_pos = 1 if mem is not None else 0
+                q = self._effective_quality(class_id, mem) if mem is not None else 0.0
+                n_rays = len(self.ray_history.get(k, []))
+                # Never evict the sole top-ranked high-quality track if another
+                # stale slot exists; even if it is the only stale slot, protect
+                # it unless it is very old (> 2 * stale_evict_s) or weak.
+                is_best = 1 if (iid == best_iid and has_pos and q >= 0.45) else 0
+                if is_best and age < 2.0 * self._stale_evict_s:
+                    continue
+                # Sort key: prefer evicting non-best, incomplete (no 3D pos),
+                # lowest quality, fewest rays, oldest.
+                scored_stale.append((is_best, has_pos, q, n_rays, -age, iid))
+            if scored_stale:
+                scored_stale.sort()
+                evict_iid = scored_stale[0][-1]
+                evict_key = (class_id, camera_pair, evict_iid)
+                self.ray_history.pop(evict_key, None)
+                self.object_memory.pop(evict_key, None)
+                self._cluster_last_seen.pop(evict_key, None)
+                return evict_iid
+
+        # All slots actively receiving rays: drop unmatched ray.
         return None
 
     def _process_detection(self, msg: DetectionArray, camera: str):
@@ -589,6 +802,9 @@ class PositionNode(Node):
 
         # Look up pose at detection time (time-aligned, not latest)
         det_pos, det_roll, det_pitch, det_yaw = self._lookup_pose(msg.header.stamp)
+        det_t = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        if det_t <= 0.0:
+            det_t = time.monotonic()
 
         # Robot rotation matrix (world NED) — full 6-DOF attitude
         R_robot = _euler_to_rotation_matrix(det_roll, det_pitch, det_yaw)
@@ -623,13 +839,14 @@ class PositionNode(Node):
             # Manage ray history — keyed by (class_id, camera_pair, instance_id)
             class_id = det.class_id
             instance_id = self._associate_ray(
-                class_id, camera_pair, ray_origin, v_world)
+                class_id, camera_pair, ray_origin, v_world, now_s=det_t)
             # PATCH(4b): the association may refuse the ray (bounded instance
             # count).  Drop it rather than growing a new hypothesis.
             if instance_id is None:
                 self._ray_dropped_unassociated += 1
                 continue
             key = (class_id, camera_pair, instance_id)
+            self._cluster_last_seen[key] = det_t
             history = self.ray_history.setdefault(key, [])
 
             # Check baseline distance
@@ -640,12 +857,13 @@ class PositionNode(Node):
                     self._ray_skipped_baseline += 1
                     continue  # Too close to last ray
 
-            # Add ray
+            # Add ray (persist YOLO detection confidence alongside geometry)
             self._ray_added_total += 1
             history.append({
                 'origin': ray_origin,
                 'direction': v_world,
                 'weight': weight,
+                'det_conf': float(np.clip(det.confidence, 0.0, 1.0)),
                 'stamp': (int(msg.header.stamp.sec), int(msg.header.stamp.nanosec)),
             })
 
@@ -676,6 +894,20 @@ class PositionNode(Node):
                     if not (0.0 < t_fwd < MAX_DISTANCE):
                         self._intersect_fails += 1
                         continue
+                    # Reject triangulations outside the pool arena or above/below
+                    # water (e.g. near-parallel false positives outside pool walls).
+                    if not (
+                        self._min_world_x <= float(position[0]) <= self._max_world_x
+                        and self._min_world_y <= float(position[1]) <= self._max_world_y
+                        and self._min_world_z <= float(position[2]) <= self._max_world_z
+                    ):
+                        self._intersect_fails += 1
+                        continue
+                    # Enforce competition-rule per-class odom_x zones.
+                    if not self._within_class_odom_bounds(det.class_id, position):
+                        self._rejected_rule_bounds += 1
+                        self._intersect_fails += 1
+                        continue
                     alpha = 0.3  # EMA smoothing factor
                     is_new = (key not in self.object_memory)
                     if is_new:
@@ -692,9 +924,21 @@ class PositionNode(Node):
                         # the current range.
                         old_range = float(np.linalg.norm(old_pos - det_pos))
                         jump = float(np.linalg.norm(position - old_pos))
+                        # Close-range stereo override: if the old estimate was far
+                        # (> 4 m) and we now have a fresh close-range fix (< 2.5 m)
+                        # with solid geometry, do not let the innovation gate lock
+                        # us onto the stale far-field estimate.
+                        close_override = False
                         if jump > 1.0 + 0.25 * old_range:
-                            continue
-                        smoothed_pos = old_pos * (1.0 - alpha) + position * alpha
+                            if old_range > 4.0 and t_fwd < 2.5:
+                                cand_geom = localization_geometry(history, position)
+                                if (cand_geom['parallax_deg'] >= 10.0
+                                        and cand_geom['support_ratio'] >= 0.5):
+                                    close_override = True
+                            if not close_override:
+                                continue
+                        eff_alpha = 0.7 if close_override else alpha
+                        smoothed_pos = old_pos * (1.0 - eff_alpha) + position * eff_alpha
                         self.object_memory[key] = {
                             'position': smoothed_pos,
                             'confidence': det.confidence,
@@ -702,8 +946,11 @@ class PositionNode(Node):
                         }
                     # Evaluate the point actually published (including EMA),
                     # not a candidate rejected by the innovation gate above.
-                    self.object_memory[key].update(localization_geometry(
-                        history, self.object_memory[key]['position']))
+                    geom = localization_geometry(
+                        history, self.object_memory[key]['position'])
+                    self.object_memory[key].update(geom)
+                    self.object_memory[key]['confidence'] = float(
+                        geom.get('det_confidence', det.confidence))
                     if is_new:
                         cls_name = self._class_names.get(class_id, str(class_id))
                         self.get_logger().info(
@@ -813,13 +1060,22 @@ class PositionNode(Node):
                 mid2 = p2 + t2 * d2
                 mid = (mid1 + mid2) / 2.0
 
-                # Check perpendicular distance
+                mean_t = 0.5 * (t1 + t2)
+                # Check perpendicular distance (tighter at short range so skewed
+                # near-field ray noise cannot produce bogus close crossings)
                 perp_dist = np.linalg.norm(mid1 - mid2)
-                if perp_dist > 5.0:
+                if perp_dist > min(3.0, 0.35 * mean_t + 0.15):
                     continue
 
                 w1 = rays[i].get('weight', 1.0)
                 w2 = rays[j].get('weight', 1.0)
+                c1 = max(0.05, float(rays[i].get('det_conf', 1.0)))
+                c2 = max(0.05, float(rays[j].get('det_conf', 1.0)))
+                conf_factor = math.sqrt(c1 * c2)
+                # Gentle range preference (6 m half-weight) so close-range stereo
+                # improves accuracy without letting noisy straight-line approach
+                # crossings pull an established wide-baseline estimate backward.
+                range_factor = 1.0 / (1.0 + (mean_t / 6.0) ** 2)
                 # Weight by triangulation conditioning sin^2(theta) and ray agreement
                 # so low-parallax head-on pairs cannot pull an established wide-baseline
                 # estimate back along the approach trajectory.
@@ -827,7 +1083,8 @@ class PositionNode(Node):
                 perp_factor = 1.0 / (1.0 + (perp_dist / 0.5) ** 2)
 
                 intersections.append(mid)
-                pair_weights.append(w1 * w2 * sin_sq * perp_factor)
+                pair_weights.append(
+                    w1 * w2 * sin_sq * perp_factor * conf_factor * range_factor)
 
         if len(intersections) == 0:
             return self._intersect_rays_3d(rays)
@@ -946,18 +1203,21 @@ class PositionNode(Node):
                 preferred_entries = [e for e in entries if e[0] == preferred]
                 if preferred_entries:
                     best_pref_q = max(
-                        float(e[2].get('localization_quality', 0.0))
+                        self._effective_quality(class_id, e[2])
                         for e in preferred_entries
                     )
                     best_all_q = max(
-                        float(e[2].get('localization_quality', 0.0))
+                        self._effective_quality(class_id, e[2])
                         for e in entries
                     )
                     # Only enforce camera preference when the preferred camera has
                     # genuinely decent localization quality; otherwise don't let a
-                    # low-quality false positive (e.g. down q=0.15) eclipse a
-                    # high-quality track from the other camera (e.g. front q=0.62).
-                    if best_pref_q >= 0.35 or best_pref_q >= 0.5 * best_all_q:
+                    # low-quality false positive (e.g. down q=0.10) eclipse a
+                    # high-quality track from the other camera.  Down-looking drum
+                    # passes directly overhead have smaller travel baseline than
+                    # long front-camera sweeps but much higher 2D (x, y) accuracy.
+                    pref_q_floor = 0.22 if preferred == 'down' else 0.35
+                    if best_pref_q >= pref_q_floor or best_pref_q >= 0.5 * best_all_q:
                         entries = preferred_entries
             if class_id in self._multi_instance_classes:
                 # The physical scene has exactly three red drums.  Cap the
@@ -966,7 +1226,7 @@ class PositionNode(Node):
                 if name in RED_DRUM_NAMES and len(entries) > 3:
                     entries = sorted(
                         entries,
-                        key=lambda e: (float(e[2].get('localization_quality', 0.0)),
+                        key=lambda e: (self._effective_quality(class_id, e[2]),
                                        e[2].get('last_observed_stamp', (0, 0))),
                         reverse=True)[:3]
                 for camera_pair, instance_id, data in entries:
@@ -980,12 +1240,13 @@ class PositionNode(Node):
                     obj.confidence = float(data['confidence'])
                     obj.num_observations = int(data['observations'])
                     self._fill_geometry_fields(obj, data)
+                    obj.localization_quality = float(self._effective_quality(class_id, data))
                     msg.objects.append(obj)
             else:
                 # Keep each estimate and its evidence together. An average of
                 # unrelated front/down hypotheses has no matching geometry.
                 _, _, data = max(entries, key=lambda e: (
-                    float(e[2].get('localization_quality', 0.0)),
+                    self._effective_quality(class_id, e[2]),
                     e[2].get('last_observed_stamp', (0, 0))))
                 obj = ObjectPosition()
                 obj.class_id = class_id
@@ -998,6 +1259,7 @@ class PositionNode(Node):
                 obj.confidence = float(data['confidence'])
                 obj.num_observations = int(data['observations'])
                 self._fill_geometry_fields(obj, data)
+                obj.localization_quality = float(self._effective_quality(class_id, data))
                 msg.objects.append(obj)
 
         self.pub_objects.publish(msg)

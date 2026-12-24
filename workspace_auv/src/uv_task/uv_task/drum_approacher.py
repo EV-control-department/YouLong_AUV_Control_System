@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING
 from uv_msgs.action import BasicMotion
 from uv_msgs.msg import DetectionArray, ObjectPosition, ObjectPositionArray
 
+from .field_navigator import ObstacleFieldTracker
 from .stereo_alignment import triangulate_front
 
 if TYPE_CHECKING:
@@ -54,11 +55,16 @@ _MAX_RAY_GAP = 0.60             # 双目射线最大允许间隙 (m)
 # ── 预设目标与深度策略默认参数 ───────────────────────────────────────────────
 _TARGET_X = 21.7                # 预设蓝桶 odom X (m) — Mac Blender 默认 (22,-10) 相对起点 (32,11.7)
 _TARGET_Y = -10.0               # 预设蓝桶 odom Y (m)
-_SEARCH_DEPTH = 1.45            # 搜桶下潜深度 (m)；池底 2.0m，1.45m 视野佳且船底留足余量
-_LIFT_DEPTH = 1.20              # 过桶抬升深度 (m)；桶顶 1.69m，1.20m 船底距桶顶留 ~0.24m 余量
+_SEARCH_DEPTH = 0.85            # 搜桶巡航深度 (odom m)；map z≈1.14m, DVL alt≈0.72m (>0.4m安全区且越过桶沿)
+_LIFT_DEPTH = 0.80              # 过桶抬升深度 (odom m)；map z≈1.09m, DVL alt≈0.77m
 _LIFT_BEFORE_DIST = 2.0         # 未看到桶时，距预设目标多远开始抬升 (m)
-_ALIGN_TRIGGER_DIST = 4.5       # 进入多近距离后停船做 60 次精密 Yaw 对准 (m)；远于此距离时边走边微调航向
+_ALIGN_TRIGGER_DIST = 2.8       # 进入多近距离后停船做 60 次精密 Yaw 对准 (m)；远于此距离时边走边微调航向
 _STOP_BEFORE_DRUM = 0.0         # 看到桶后，相对桶中心提前停下的距离 (m, 0=停在正上方)
+_FORWARD_WATCH_DOWN = True      # Yaw 对准抬升后锁死航向正向直推，下视一看到蓝桶立刻刹车（不盲信远距双目测距）
+_DOWN_CONFIRM_HITS = 2          # 下视连续命中蓝桶帧数阈值，达到即刻刹车交给 drop_beacon
+_FORWARD_OVERSHOOT_M = 2.0      # 锁 Yaw 直推允许超出估计/先验距离的最大裕量 (m)，超出则判定越界并退回定位点
+_FORWARD_MAX_DIST_M = 9.5       # 锁 Yaw 直推硬上限距离 (m)
+_FORWARD_LOOKAHEAD_M = 0.85     # 锁 Yaw 直推前瞻步长 (m；约 0.2~0.3m/s 掠过蓝桶确保下视稳抓且不拖沓)
 _CRUISE_YAW_EMA = 0.20          # 远距接近阶段边走边对准的 Yaw EMA 系数
 _MAX_YAW_STEP_DEG = 8.0         # 单次精密对准观测允许的最大跳变角 (deg)，抑制偶发单目误跳
 _MAX_DRUM_OFFSET_FROM_PRESET = 4.0  # 双目 3D 估计相对预设蓝桶坐标的最大允许偏差 (m)，过滤远距误匹配跳点
@@ -88,7 +94,7 @@ _ALIGN_INTERVAL = 0.05          # 每次观测间隔 (s)
 _ALIGN_EMA_ALPHA = 0.25         # 对准目标 yaw 的 EMA 平滑系数
 _ALIGN_MAX_MISSING_S = 2.5      # 对准期间允许连续丢失蓝桶的最长时长 (s)
 _ALIGN_TIMEOUT = 30.0           # 对准阶段超时 (s)
-_FINAL_MOVE_TIMEOUT = 60.0      # 对准抬升后最后直行到桶上方超时 (s)
+_FINAL_MOVE_TIMEOUT = 120.0     # 对准抬升后最后直行到桶上方超时 (s)
 
 # ── 浑水/漏检近距左右张望兜底参数 ────────────────────────────────────────────
 _YAW_SCAN_ENABLED = True        # 距预设蓝桶 <= scan_trigger_dist 仍未看到时是否左右张望
@@ -97,6 +103,7 @@ _YAW_SCAN_ANGLE_DEG = 40.0      # 左右张望偏航角幅度 (deg)
 _YAW_SCAN_HOLD_S = 1.2          # 每个张望角度停留观察时长 (s)
 _YAW_SCAN_MIN_HITS = 2          # 张望期确认看到蓝桶的最少命中次数
 _YAW_SCAN_TIMEOUT = 10.0        # 单次张望转向超时 (s)
+_USE_FIELD_NAV = False          # 长距趋近蓝桶阶段是否启用调和势场(HPF)绕开中途障碍/立标
 
 
 def _wrap_deg(angle: float) -> float:
@@ -244,14 +251,41 @@ class DrumApproacher:
         self._align_max_missing_s = max(
             0.2, float(self._params.get('align_max_missing_s', _ALIGN_MAX_MISSING_S))
         )
+        self._use_field_nav = bool(self._params.get('use_field_nav', _USE_FIELD_NAV))
+        self._field_tracker = (
+            ObstacleFieldTracker(
+                node,
+                self._params,
+                default_ignore_class_ids=(self._drum_cid, 4),
+                clock=clock,
+            )
+            if self._use_field_nav
+            else None
+        )
         self._align_timeout = float(self._params.get('align_timeout', _ALIGN_TIMEOUT))
         self._final_move_timeout = float(
             self._params.get('final_move_timeout', _FINAL_MOVE_TIMEOUT)
+        )
+        self._forward_watch_down = bool(
+            self._params.get('forward_watch_down', _FORWARD_WATCH_DOWN)
+        )
+        self._down_confirm_hits = max(
+            1, int(self._params.get('down_confirm_hits', _DOWN_CONFIRM_HITS))
+        )
+        self._forward_overshoot_m = max(
+            0.5, float(self._params.get('forward_overshoot_m', _FORWARD_OVERSHOOT_M))
+        )
+        self._forward_max_dist_m = max(
+            2.0, float(self._params.get('forward_max_dist_m', _FORWARD_MAX_DIST_M))
+        )
+        self._forward_lookahead_m = max(
+            0.4, float(self._params.get('forward_lookahead_m', _FORWARD_LOOKAHEAD_M))
         )
 
         # ── 感知订阅（任务开始建立，结束销毁）──────────────────────────────
         self._lock = threading.Lock()
         self._front_detections: dict[str, tuple[float, DetectionArray]] = {}
+        self._down_detections: dict[str, tuple[float, DetectionArray]] = {}
         self._tracked_objects: tuple[float, list[ObjectPosition]] | None = None
         self._detect_windows: dict[str, deque] = {
             'front_left': deque(maxlen=self._filter_window),
@@ -263,6 +297,14 @@ class DrumApproacher:
                 DetectionArray,
                 f'/perception/detection/{cam}',
                 lambda msg, c=cam: self._det_cb(c, msg),
+                10,
+            )
+            self._subs.append(sub)
+        for cam in ('down_left', 'down_right'):
+            sub = node.create_subscription(
+                DetectionArray,
+                f'/perception/detection/{cam}',
+                lambda msg, c=cam: self._down_det_cb(c, msg),
                 10,
             )
             self._subs.append(sub)
@@ -289,6 +331,26 @@ class DrumApproacher:
             self._front_detections[camera_name] = (self._clock(), msg)
             if camera_name in self._detect_windows:
                 self._detect_windows[camera_name].append(1 if has_drum else 0)
+
+    def _down_det_cb(self, camera_name: str, msg: DetectionArray) -> None:
+        with self._lock:
+            self._down_detections[camera_name] = (self._clock(), msg)
+
+    def _has_down_drum(self) -> bool:
+        """任一下视摄像头在有效窗口内看到蓝桶则返回 True。"""
+        now = self._clock()
+        with self._lock:
+            snap = dict(self._down_detections)
+        for cam in ('down_left', 'down_right'):
+            entry = snap.get(cam)
+            if entry is None:
+                continue
+            ts, msg = entry
+            if (now - ts) > self._perception_max_age:
+                continue
+            if self._best_in_frame(msg) is not None:
+                return True
+        return False
 
     def _obj_cb(self, msg: ObjectPositionArray) -> None:
         with self._lock:
@@ -667,6 +729,7 @@ class DrumApproacher:
         ever_spotted = False
         scanned = False
         consecutive_set_failures = 0
+        close_trigger_hits = 0
 
         while self._clock() < deadline and not self._is_cancelled():
             tick = self._clock()
@@ -695,10 +758,14 @@ class DrumApproacher:
                         f'est_dist={drum_dist:.2f}m (trigger={self._align_trigger_dist:.2f}m)'
                     )
                 if drum_dist <= self._align_trigger_dist:
+                    close_trigger_hits += 1
+                else:
+                    close_trigger_hits = 0
+                if close_trigger_hits >= 3:
                     spotted = True
                     self._logger.info(
                         f'DrumApproacher: within align_trigger_dist ({drum_dist:.2f}m <= '
-                        f'{self._align_trigger_dist:.2f}m) -> starting 60x precision yaw align'
+                        f'{self._align_trigger_dist:.2f}m, hits={close_trigger_hits}) -> starting 60x precision yaw align'
                     )
                     break
                 # 远距阶段：边走边连续微调航向对准蓝桶
@@ -732,7 +799,15 @@ class DrumApproacher:
 
             step = min(rem_dist - self._lift_before_dist + self._arrive_tol, self._advance_step)
             step = max(0.15, min(rem_dist, step))
-            if ever_spotted and meas_now is not None:
+            if self._field_tracker is not None and (not ever_spotted or rem_dist > self._align_trigger_dist):
+                field_step = max(step, float(self._params.get('field_step_dist_m', 1.25)))
+                tx, ty, tangent_yaw, n_obs = self._field_tracker.plan_step(
+                    (cur_x, cur_y), (self._target_x, self._target_y), min(rem_dist, field_step)
+                )
+                delta = _angle_diff_deg(tangent_yaw, heading)
+                delta = max(-self._max_yaw_step_deg, min(self._max_yaw_step_deg, delta))
+                heading = _wrap_deg(heading + (0.45 if n_obs > 0 else 0.25) * delta)
+            elif ever_spotted and meas_now is not None:
                 # 远距已看到蓝桶：沿当前视觉修正后的 heading 向前推进
                 rad = math.radians(heading)
                 tx = cur_x + step * math.cos(rad)
@@ -770,11 +845,28 @@ class DrumApproacher:
         if self._is_cancelled():
             return False
 
-        # 4A. 若识别到蓝桶 -> 60×0.05s Yaw 对准 -> 抬升 -> 直行至桶上方
+        # 4A. 若识别到蓝桶 -> (HPF 绕障后先回正朝向) -> 60×0.05s Yaw 对准 -> 抬升 -> 直行至桶上方
         if spotted:
             if callable(set_ind):
                 set_ind('aligning')
-            cur_x, cur_y, _, _ = self._current_pose_xyzyaw()
+            cur_x, cur_y, _, cur_yaw = self._current_pose_xyzyaw()
+            preset_yaw = _wrap_deg(
+                math.degrees(math.atan2(self._target_y - cur_y, self._target_x - cur_x))
+            ) if math.hypot(self._target_x - cur_x, self._target_y - cur_y) > 0.2 else heading
+            if self._use_field_nav and abs(_angle_diff_deg(preset_yaw, cur_yaw)) > 8.0:
+                if self._measure_drum_bearing_and_pos() is None:
+                    self._logger.info(
+                        f'DrumApproacher: re-centering yaw after HPF detour '
+                        f'{cur_yaw:.1f}° -> {preset_yaw:.1f}° before visual align'
+                    )
+                    self._node._send_action_goal(
+                        BasicMotion.Goal.SET,
+                        [cur_x, cur_y, self._search_depth, preset_yaw],
+                        'rz',
+                        timeout=self._yaw_turn_timeout,
+                    )
+                    self._node._cmd_yaw = preset_yaw
+                    heading = preset_yaw
             aligned_ok, aligned_yaw, est_xy = self._align_yaw_to_drum(
                 cur_x, cur_y, self._search_depth
             )
@@ -784,14 +876,110 @@ class DrumApproacher:
                 return False
 
             cur_x, cur_y, _, _ = self._current_pose_xyzyaw()
-            if aligned_ok and est_xy is None:
-                conf_obj = self._get_confident_drum_object()
-                if conf_obj is not None:
-                    est_xy = (conf_obj[0], conf_obj[1])
-                    self._logger.info(
-                        f'DrumApproacher: using high-confidence position.py override '
-                        f'({est_xy[0]:.2f}, {est_xy[1]:.2f}, q={conf_obj[3]:.2f}, n={conf_obj[4]})'
+            # 构造最佳蓝桶定位点用于计算越界上限和越界回退锚点
+            conf_obj = self._get_confident_drum_object() if aligned_ok else None
+            best_xy: tuple[float, float] = (self._target_x, self._target_y)
+            cand_dists: list[float] = [
+                math.hypot(self._target_x - cur_x, self._target_y - cur_y)
+            ]
+            if est_xy is not None:
+                best_xy = est_xy
+                cand_dists.append(math.hypot(est_xy[0] - cur_x, est_xy[1] - cur_y))
+            if conf_obj is not None:
+                best_xy = (conf_obj[0], conf_obj[1])
+                cand_dists.append(math.hypot(conf_obj[0] - cur_x, conf_obj[1] - cur_y))
+                self._logger.info(
+                    f'DrumApproacher: high-confidence position.py reference '
+                    f'({conf_obj[0]:.2f}, {conf_obj[1]:.2f}, q={conf_obj[3]:.2f}, n={conf_obj[4]})'
+                )
+
+            if aligned_ok and self._forward_watch_down:
+                # 锁 Yaw 正向直推 + 下视截停：和穿门一致，不依赖远距双目测距提前停车
+                max_fwd = min(
+                    self._forward_max_dist_m,
+                    max(2.5, max(cand_dists) + self._forward_overshoot_m),
+                )
+                rad = math.radians(aligned_yaw)
+                start_x, start_y = cur_x, cur_y
+                deadline_fwd = self._clock() + self._final_move_timeout
+                down_hits = 0
+                found_down = False
+                self._logger.info(
+                    f'DrumApproacher: locked-yaw forward cruise yaw={aligned_yaw:.1f}° '
+                    f'at z={self._lift_depth:.2f}m (watching down cam, max_dist={max_fwd:.2f}m)'
+                )
+                while self._clock() < deadline_fwd and not self._is_cancelled():
+                    tick = self._clock()
+                    rx, ry, _, _ = self._current_pose_xyzyaw()
+                    if self._has_down_drum():
+                        down_hits += 1
+                        if down_hits >= self._down_confirm_hits:
+                            found_down = True
+                            self._node._send_action_goal(
+                                BasicMotion.Goal.STAY,
+                                [0.0, 0.0, 0.0, 0.0],
+                                '',
+                                timeout=2.0,
+                                quiet=True,
+                            )
+                            self._node._cmd_x, self._node._cmd_y = rx, ry
+                            self._node._cmd_z, self._node._cmd_yaw = self._lift_depth, aligned_yaw
+                            self._logger.info(
+                                f'DrumApproacher: down camera spotted blue drum at '
+                                f'({rx:.2f}, {ry:.2f}, z={self._lift_depth:.2f}m, hits={down_hits}) -> braking!'
+                            )
+                            return True
+                    else:
+                        down_hits = 0
+
+                    # 沿锁死航向的投影推进距离
+                    proj = (rx - start_x) * math.cos(rad) + (ry - start_y) * math.sin(rad)
+                    if proj >= max_fwd:
+                        self._logger.warn(
+                            f'DrumApproacher: exceeded forward bound ({proj:.2f}m >= {max_fwd:.2f}m) '
+                            f'without down-cam hit -> falling back to best anchor ({best_xy[0]:.2f}, {best_xy[1]:.2f})'
+                        )
+                        break
+
+                    rem_fwd = max(0.2, max_fwd - proj)
+                    look = min(rem_fwd, self._forward_lookahead_m)
+                    tx = start_x + (proj + look) * math.cos(rad)
+                    ty = start_y + (proj + look) * math.sin(rad)
+                    self._node._send_action_goal(
+                        BasicMotion.Goal.SET,
+                        [tx, ty, self._lift_depth, aligned_yaw],
+                        'xyzrz',
+                        timeout=2.0,
+                        quiet=True,
+                        update_only=True,
                     )
+                    self._node._cmd_x, self._node._cmd_y = tx, ty
+                    self._node._cmd_z, self._node._cmd_yaw = self._lift_depth, aligned_yaw
+                    dt = self._clock() - tick
+                    if dt < self._step_period:
+                        self._sleep(self._step_period - dt)
+
+                if self._is_cancelled():
+                    return False
+                if not found_down:
+                    # 越界降级：回到最佳定位锚点，交给 drop_beacon 升高并切向螺旋下视搜桶
+                    back_yaw = _wrap_deg(math.degrees(math.atan2(best_xy[1] - cur_y, best_xy[0] - cur_x)))
+                    rx, ry, _, _ = self._current_pose_xyzyaw()
+                    back_yaw = _wrap_deg(math.degrees(math.atan2(best_xy[1] - ry, best_xy[0] - rx)))
+                    self._logger.info(
+                        f'DrumApproacher: returning to anchor ({best_xy[0]:.2f}, {best_xy[1]:.2f}) '
+                        f'for elevated downward search (yaw={back_yaw:.1f}°)'
+                    )
+                    self._node._send_action_goal(
+                        BasicMotion.Goal.WMOVE,
+                        [best_xy[0], best_xy[1], self._lift_depth, back_yaw],
+                        'xyzrz',
+                        timeout=self._final_move_timeout,
+                    )
+                    self._node._cmd_x, self._node._cmd_y = best_xy[0], best_xy[1]
+                    self._node._cmd_z, self._node._cmd_yaw = self._lift_depth, back_yaw
+                    return True
+
             if aligned_ok and est_xy is not None:
                 dx = est_xy[0] - cur_x
                 dy = est_xy[1] - cur_y
@@ -875,6 +1063,12 @@ class DrumApproacher:
         self._stopped = True
 
     def destroy(self) -> None:
+        if self._field_tracker is not None:
+            try:
+                self._field_tracker.destroy()
+            except Exception:
+                pass
+            self._field_tracker = None
         for sub in self._subs:
             try:
                 self._node.destroy_subscription(sub)

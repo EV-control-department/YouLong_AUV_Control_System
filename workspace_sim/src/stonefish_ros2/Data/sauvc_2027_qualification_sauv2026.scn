@@ -24,7 +24,7 @@
     <material name="sauvc_GolfBall" density="1127" restitution="0.2" />
     <material name="Concrete" density="2400.0" restitution="0.3" />
     <material name="SAUVFoamPhys" density="160.0" restitution="0.2" />
-    <material name="SAUVLowerHull" density="1330.0" restitution="0.2" />
+    <material name="SAUVLowerHull" density="1360.0" restitution="0.2" />
     <material name="SAUVBody" density="998.0" restitution="0.2" />
     <material name="SAUVLink" density="1000.0" restitution="0.2" />
     <material name="SAUVBallast" density="1050.0" restitution="0.2" />
@@ -376,7 +376,7 @@
     <look name="sauvc_palette" />
     <world_transform xyz="0 -10 0.12" rpy="0 0 0" />
   </static>
-  <include file="sauv2026_robot_auv.scn">
+  <include file="sauv2026_robot_auv_id20261224.scn">
     <arg name="robot_name" value="GIRONA500" />
     <arg name="robot_position" value="0.5 0.0 0.25" />
     <arg name="robot_orientation" value="0 0 0" />

@@ -201,10 +201,10 @@ def fuse_target_axes(axes: str, value, previous) -> tuple:
 # ═════════════════════════════════════════════════════════════════════════════
 # 默认容差
 # ═════════════════════════════════════════════════════════════════════════════
-TOL_X = 0.1     # X 轴容差 (米)
-TOL_Y = 0.1     # Y 轴容差 (米)
-TOL_Z = 0.025   # Depth must converge within 2.5cm before a shallow-view goal succeeds.
-TOL_RZ = 5.0    # Yaw 轴容差 (度)
+TOL_X = 0.20    # X 轴容差 (米)
+TOL_Y = 0.20    # Y 轴容差 (米)
+TOL_Z = 0.06    # Z 轴容差 (米；适配实机慢动力学与投球后浮力变化，6cm 内判定到位)
+TOL_RZ = 7.0    # Yaw 轴容差 (度)
 
 # ═════════════════════════════════════════════════════════════════════════════
 # 步进控制参数
@@ -829,7 +829,8 @@ class BasicMotionNode(Node):
             time.sleep(0.05)
         return False
 
-    def _cmd_and_wait(self, target_x, target_y, target_z, target_yaw_degree, timeout):
+    def _cmd_and_wait(self, target_x, target_y, target_z, target_yaw_degree,
+                      timeout, axes: str = 'xyzrz'):
         """完成步进移动的最后一步，等待到达目标位置。"""
         p, _, _ = self.get_state()
         dist = math.sqrt((target_x-p.x)**2 + (target_y-p.y)**2 + (target_z-p.z)**2)
@@ -838,16 +839,22 @@ class BasicMotionNode(Node):
             f'当前位置=({p.x:.2f}, {p.y:.2f}, {p.z:.2f}, {p.rz:.1f}°), '
             f'距离={dist:.2f}m')
         self.set_world(target_x, target_y, target_z, target_yaw_degree)
-        return self._wait_reached(timeout=timeout)
+        return self._wait_reached(timeout=timeout, axes=axes)
     
     
     def _wait_reached(self,
                       tol_x: float = TOL_X, tol_y: float = TOL_Y,
                       tol_z: float = TOL_Z, tol_rz: float = TOL_RZ,
-                      timeout: float = 60.0) -> bool:
-        """阻塞等待 AUV 到达目标位置。"""
+                      timeout: float = 60.0,
+                      axes: str = 'xyzrz') -> bool:
+        """阻塞等待 AUV 到达目标位置（仅校验 axes 指定的受控轴）。"""
         start = time.monotonic()
         self._wait_count = 0
+        ax = axes or 'xyzrz'
+        check_x = 'x' in ax
+        check_y = 'y' in ax
+        check_rz = 'rz' in ax
+        check_z = 'z' in ax.replace('rz', '')
 
         while rclpy.ok():
             if self._is_interrupted():
@@ -866,20 +873,20 @@ class BasicMotionNode(Node):
             err_yaw = abs(wrap_deg(body_target.rz))
 
             reached = True
-            if err_x > tol_x:
+            if check_x and err_x > tol_x:
                 reached = False
-            if err_y > tol_y:
+            if check_y and err_y > tol_y:
                 reached = False
-            if err_z > tol_z:
+            if check_z and err_z > tol_z:
                 reached = False
-            if err_yaw > tol_rz:
+            if check_rz and err_yaw > tol_rz:
                 reached = False
 
             # 每秒打印一次误差
             self._wait_count += 1
             if self._wait_count % 10 == 0:
                 self.get_logger().info(
-                    f'等待到达: err=({err_x:.3f}, {err_y:.3f}, {err_z:.3f}, {err_yaw:.2f}°), '
+                    f'等待到达[{ax}]: err=({err_x:.3f}, {err_y:.3f}, {err_z:.3f}, {err_yaw:.2f}°), '
                     f'容差=({tol_x}, {tol_y}, {tol_z}, {tol_rz}), '
                     f'已用{elapsed:.0f}s/{timeout:.0f}s')
 
@@ -1055,47 +1062,47 @@ class BasicMotionNode(Node):
     # --- SET 系列 (绝对定位) ------------------------------------------------
 
     def setxyzrz(self, x: float, y: float, z: float, rz: float,
-                 timeout: float = 60.0) -> bool:
+                 timeout: float = 60.0, axes: str = 'xyzrz') -> bool:
         """odom 系绝对位置 + 偏航。rz 单位为度。"""
         return self._cmd_and_wait(x, y, z, rz,
-                                  timeout=timeout)
+                                  timeout=timeout, axes=axes)
 
     def setxyz(self, x: float, y: float, z: float,
                timeout: float = 60.0) -> bool:
         """odom 系绝对位置（不改变偏航）。"""
         p, _, _ = self.get_state()
         return self._cmd_and_wait(x, y, z, p.rz,
-                                  timeout=timeout)
+                                  timeout=timeout, axes='xyz')
 
     def setxy(self, x: float, y: float, timeout: float = 60.0) -> bool:
         p, _, _ = self.get_state()
         return self._cmd_and_wait(x, y, p.z, p.rz,
-                                  timeout=timeout)
+                                  timeout=timeout, axes='xy')
 
     def setxyrz(self, x: float, y: float, rz: float,
                 timeout: float = 60.0) -> bool:
         p, _, _ = self.get_state()
         return self._cmd_and_wait(x, y, p.z, rz,
-                                  timeout=timeout)
+                                  timeout=timeout, axes='xyrz')
 
     def setz(self, z: float, timeout: float = 60.0) -> bool:
         p, _, _ = self.get_state()
         return self._cmd_and_wait(p.x, p.y, z, p.rz,
-                                  timeout=timeout)
+                                  timeout=timeout, axes='z')
 
     def setrz(self, rz: float, timeout: float = 60.0) -> bool:
         p, _, _ = self.get_state()
         return self._cmd_and_wait(p.x, p.y, p.z, rz,
-                                  timeout=timeout)
+                                  timeout=timeout, axes='rz')
 
     def setx(self, x: float, timeout: float = 60.0) -> bool:
         p, _, _ = self.get_state()
         return self._cmd_and_wait(x, p.y, p.z, p.rz,
-                                  timeout=timeout)
+                                  timeout=timeout, axes='x')
 
     def sety(self, y: float, timeout: float = 60.0) -> bool:
         p, _, _ = self.get_state()
-        return self._cmd_and_wait(p.x, y, p.z, p.rz, timeout=timeout)
+        return self._cmd_and_wait(p.x, y, p.z, p.rz, timeout=timeout, axes='y')
 
     # --- WMOVE 系列 (世界系步进) --------------------------------------------
 
@@ -1449,7 +1456,7 @@ class BasicMotionNode(Node):
                 self.set_world(tx,ty,tz,tyaw)
                 success=True
             else:
-                success = self.setxyzrz(tx, ty, tz, tyaw, timeout=timeout)
+                success = self.setxyzrz(tx, ty, tz, tyaw, timeout=timeout, axes=req.axes)
 
         elif req.cmd_type == BasicMotion.Goal.WMOVE:
             tx, ty, tz, trz = fuse_target_axes(

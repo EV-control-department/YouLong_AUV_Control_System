@@ -745,16 +745,20 @@ def _load_rosbag2_session(bag_dir: Path, scene_override: Optional[Path] = None) 
                 }
             )
         elif topic == "/perception/objects":
+            # position.py already reconstructs map coordinates before
+            # triangulation, so ObjectPosition.world_{x,y,z} is already in
+            # the map frame (do NOT apply odom_to_map() again or every object
+            # shifts/rotates by +origin!).
             items = []
             for obj in msg.objects:
-                ox = float(getattr(obj, "world_x", 0.0))
-                oy = float(getattr(obj, "world_y", 0.0))
-                oz = float(getattr(obj, "world_z", 0.0))
-                mx, my, mz, _ = odom_to_map([ox, oy, oz, 0.0], cur_origin)
+                mx = float(getattr(obj, "world_x", 0.0))
+                my = float(getattr(obj, "world_y", 0.0))
+                mz = float(getattr(obj, "world_z", 0.0))
                 items.append(
                     {
                         "class_name": str(getattr(obj, "class_name", "")),
                         "class_id": int(getattr(obj, "class_id", -1)),
+                        "instance_id": int(getattr(obj, "instance_id", -1)),
                         "confidence": round(float(getattr(obj, "confidence", 0.0)), 3),
                         "x": round(mx, 3),
                         "y": round(my, 3),

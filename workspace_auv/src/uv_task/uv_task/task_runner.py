@@ -24,9 +24,9 @@ from ament_index_python.packages import get_package_share_directory
 from rclpy.action import ActionClient, ActionServer, CancelResponse, GoalResponse
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
-from std_msgs.msg import UInt8
+from std_msgs.msg import String, UInt8
 from sensor_msgs.msg import Image
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from uv_task.alignment import align_down
 from uv_task.stereo_alignment import triangulate,single_eye_target
 from std_srvs.srv import Trigger
@@ -34,7 +34,7 @@ from std_srvs.srv import Trigger
 from zit6_interfaces.msg import ZitPushrod, ZitStatus, ZitServo, ZitServoState
 
 from uv_msgs.action import BasicMotion, ExecuteSkill
-from uv_msgs.msg import DetectionArray, PoseInfo, TaskStatus
+from uv_msgs.msg import DetectionArray, ObjectPositionArray, PoseInfo, TaskStatus
 from uv_msgs.srv import ExecTask, RunTask
 
 from uv_task.arrow_surfacer import ArrowSurfacer
@@ -45,6 +45,7 @@ from uv_task.surfacing_zone import SurfacingZone
 from uv_task.gate_passer import GatePasser
 from uv_task.line_follower import LineFollower, _apply_body_delta
 from uv_task.orange_flare_avoider import OrangeFlareAvoider
+from uv_task.field_navigator import FieldNavigator
 from uv_task.time_sync_calibrator import TimeSyncCalibrator
 
 
@@ -148,7 +149,7 @@ AGENT_DENIED_TASKS = frozenset({
     'bforce', 'wforce', 'bvelocity', 'wvelocity',
     'follow_line', 'arrow_surface', 'drop_beacon', 'take_water_sample',
     'get_sample', 'release_sampler',
-    'avoid_orange_flare', 'pass_gate', 'approach_blue_drum', 'bump_flare',
+    'avoid_orange_flare', 'field_navigate', 'pass_gate', 'approach_blue_drum', 'bump_flare',
     'dive_calibrate',
     'pass_qualification_gate',
     'surface_in_square',
@@ -308,6 +309,7 @@ class TaskRunnerNode(Node):
             'get_sample': self._task_get_sample,
             'release_sampler': self._task_release_sampler,
             'avoid_orange_flare': self._task_avoid_orange_flare,
+            'field_navigate': self._task_field_navigate,
             'dive_calibrate': self._task_dive_calibrate,
             'pass_gate': self._task_pass_gate,
             'approach_blue_drum': self._task_approach_blue_drum,
@@ -328,6 +330,10 @@ class TaskRunnerNode(Node):
                 lambda msg, c=cam: self._det_cb(c, msg), 10)
         self.create_subscription(
             PoseInfo, '/basic_motion/pose_info', self._pose_cb, 10)
+        self._tracked_objects_lock = threading.Lock()
+        self._tracked_objects: tuple[float, list] | None = None
+        self.create_subscription(
+            ObjectPositionArray, '/perception/objects', self._objects_cb, 10)
 
         self._alignment_image_size=None
         self.create_subscription(Image,'/auv/down_cam/stitched',self._alignment_image_cb,qos_profile_sensor_data)
@@ -341,6 +347,13 @@ class TaskRunnerNode(Node):
         # Publishers
         self.pub_status = self.create_publisher(TaskStatus, '/task/status', 10)
         self.pub_light = self.create_publisher(UInt8, '/indicator/task_light', 10)
+        priors_qos = QoSProfile(
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
+        self.pub_class_priors = self.create_publisher(
+            String, '/perception/class_priors', priors_qos)
         self.pub_servo = self.create_publisher(ZitServo, '/zit6/cmd/servo', 10)
         self.servo_targets = None
         self.create_subscription(ZitServoState, '/zit6/state/servo',
@@ -762,12 +775,16 @@ class TaskRunnerNode(Node):
             ok,_=self._send_action_goal(BasicMotion.Goal.STAY,[0.0,0.0,0.0,0.0],timeout=2.0)
             return ok
         previous=self._indicator_state
+        self._last_align_target_xy=None
         self.set_indicator(INDICATOR_ALIGNING)
         try:
             result=align_down(target,pose,move,hold,cancelled=lambda:self.stopped,
                               timeout_s=60.,updates=200,depth=self._cmd_z,
                               max_age_s=1.5,max_missing_s=3.5,
                               alpha=float(self.get_parameter('align_ema_alpha').value))
+            ft=result.get('filtered_target_xy')
+            if ft and len(ft)==2:
+                self._last_align_target_xy=(float(ft[0]),float(ft[1]))
             self.get_logger().info(f'Align [{label}]: {result}')
             return result['success']
         finally:self.set_indicator(previous)
@@ -859,7 +876,59 @@ class TaskRunnerNode(Node):
             return []
 
         self.get_logger().info(f'Loaded {len(tasks)} tasks from {path} (validated)')
+        self._publish_class_priors(tasks)
         return tasks
+
+    def _publish_class_priors(self, tasks: list[dict]) -> None:
+        """Broadcast odom-frame spatial priors from tasks.json to position.py."""
+        priors: dict[str, dict[str, float]] = {}
+        for t in tasks:
+            name = t.get('name', '')
+            p = t.get('params', {}) or {}
+            if name == 'approach_blue_drum':
+                tx = p.get('target_x')
+                ty = p.get('target_y')
+                if tx is not None and ty is not None:
+                    cid = int(p.get('drum_class_id', 0))
+                    priors[str(cid)] = {
+                        'odom_x': float(tx),
+                        'odom_y': float(ty),
+                        'sigma_m': float(p.get('prior_sigma_m', 3.5)),
+                    }
+                    # Red drums share the same 8×2m target line as the blue drum.
+                    priors['4'] = {
+                        'odom_x': float(tx),
+                        'odom_y': float(ty),
+                        'sigma_m': float(p.get('red_drum_prior_sigma_m', 6.5)),
+                    }
+            elif name == 'bump_flare':
+                tx = p.get('target_x')
+                ty = p.get('target_y')
+                cid = p.get('flare_class_id')
+                if tx is not None and ty is not None and cid is not None:
+                    priors[str(int(cid))] = {
+                        'odom_x': float(tx),
+                        'odom_y': float(ty),
+                        'sigma_m': float(p.get('prior_sigma_m', 3.5)),
+                    }
+            elif name == 'avoid_orange_flare':
+                ox = p.get('obstacle_x')
+                oy = p.get('obstacle_y')
+                if ox is not None and oy is not None:
+                    priors['6'] = {
+                        'odom_x': float(ox),
+                        'odom_y': float(oy),
+                        'sigma_m': 3.0,
+                    }
+        if not priors:
+            return
+        msg = String()
+        msg.data = json.dumps(priors)
+        self.pub_class_priors.publish(msg)
+        self.get_logger().info(
+            f'Published {len(priors)} class priors to /perception/class_priors: '
+            f'{sorted(int(k) for k in priors)}'
+        )
 
     # ========================================================================
     # Task execution
@@ -1616,6 +1685,14 @@ class TaskRunnerNode(Node):
         finally:
             cal.destroy()
 
+    def _task_field_navigate(self, p: dict) -> bool:
+        """执行调和势场法（HPF）滚动窗口避障导航任务 — 创建 FieldNavigator 并运行。"""
+        nav = FieldNavigator(self, p)
+        try:
+            return nav.execute()
+        finally:
+            nav.destroy()
+
     def _task_pass_gate(self, p: dict) -> bool:
         """执行 SAUVC 找门+对准+穿门任务 — 创建 GatePasser 子对象并运行。"""
         passer = GatePasser(self, p)
@@ -1697,23 +1774,28 @@ class TaskRunnerNode(Node):
         else:
             ox, oy, oyaw = float(self._cmd_x), float(self._cmd_y), float(self._cmd_yaw)
 
-        radius = max(0.2, float(radius))
-        step = max(0.2, min(radius, float(step)))
-        rings: list[float] = []
-        r = step
-        while r < radius - 1e-3:
-            rings.append(r)
-            r += step
-        rings.append(radius)
-
+        radius = max(0.3, float(radius))
+        step = max(0.3, min(radius, float(step)))
+        # 生成平滑切向阿基米德螺旋：r(θ) = b * θ，每圈半径增量为 step，
+        # 按等弧长 (~0.55m) 采样航点，全程车头朝向切线方向正向推进，彻底避免慢速横移。
+        b = step / (2.0 * math.pi)
+        theta_max = radius / b
+        arc_step = 0.55
         waypoints: list[tuple[float, float]] = []
-        for ring_r in rings:
-            for dx, dy in self._SEARCH_DIRS:
-                waypoints.append((ox + ring_r * dx, oy + ring_r * dy))
+        theta = 0.5  # 从小半径起步
+        while theta <= theta_max:
+            r = b * theta
+            waypoints.append((ox + r * math.cos(theta), oy + r * math.sin(theta)))
+            # ds = sqrt(r^2 + b^2) dtheta
+            dtheta = arc_step / max(0.25, math.hypot(r, b))
+            theta += min(0.75, dtheta)
+        if not waypoints or math.hypot(waypoints[-1][0] - ox, waypoints[-1][1] - oy) < radius - 0.15:
+            waypoints.append((ox + radius * math.cos(theta_max), oy + radius * math.sin(theta_max)))
 
         self.get_logger().info(
-            f'🔍 Fallback search [{label}]: origin=({ox:.2f}, {oy:.2f}, z={self._cmd_z:.2f}m), '
-            f'radius={radius:.2f}m, step={step:.2f}m, waypoints={len(waypoints)}'
+            f'🔍 Fallback search [{label}]: tangent-yaw Archimedes spiral '
+            f'origin=({ox:.2f}, {oy:.2f}, z={self._cmd_z:.2f}m), '
+            f'radius={radius:.2f}m, pitch={step:.2f}m, waypoints={len(waypoints)}'
         )
 
         deadline = time.monotonic() + max(1.0, float(timeout_s))
@@ -1743,20 +1825,33 @@ class TaskRunnerNode(Node):
             while not self.stopped and time.monotonic() < deadline:
                 if _check_found():
                     return True
+                cur = self._robot_pose
+                if cur is not None:
+                    dx = wx - float(cur[0])
+                    dy = wy - float(cur[1])
+                    dist = math.hypot(dx, dy)
+                    cmd_yaw = (
+                        (math.degrees(math.atan2(dy, dx)) + 180.0) % 360.0 - 180.0
+                        if dist > 0.15 else oyaw
+                    )
+                else:
+                    dist = 0.0
+                    cmd_yaw = oyaw
                 ok, _ = self._send_action_goal(
                     BasicMotion.Goal.SET,
-                    [wx, wy, self._cmd_z, oyaw],
+                    [wx, wy, self._cmd_z, cmd_yaw],
                     'xyzrz',
                     timeout=2.0,
                     quiet=True,
                     update_only=True,
                 )
                 if ok:
-                    self._cmd_x, self._cmd_y, self._cmd_yaw = wx, wy, oyaw
-                cur = self._robot_pose
+                    self._cmd_x, self._cmd_y, self._cmd_yaw = wx, wy, cmd_yaw
+                    oyaw = cmd_yaw
                 if cur is not None:
-                    dist = math.hypot(wx - float(cur[0]), wy - float(cur[1]))
                     if dist <= arrive_tol:
+                        if hold_s <= 0.0:
+                            break
                         if arrived_at is None:
                             arrived_at = time.monotonic()
                         elif (time.monotonic() - arrived_at) >= hold_s:
@@ -1766,6 +1861,164 @@ class TaskRunnerNode(Node):
                 time.sleep(0.10)
 
         self.get_logger().warn(f'🔍 Fallback search [{label}]: target not found within {radius:.2f}m')
+        return False
+
+    def _objects_cb(self, msg: ObjectPositionArray):
+        with self._tracked_objects_lock:
+            self._tracked_objects = (time.monotonic(), list(msg.objects))
+
+    def _best_tracked_object_odom(
+        self,
+        class_id: int,
+        *,
+        min_quality: float = 0.35,
+        max_age_s: float = 60.0,
+    ) -> tuple[float, float, float, float] | None:
+        """返回 /perception/objects 中指定类别质量最高的目标 odom 坐标 (x, y, z, quality)。"""
+        with self._tracked_objects_lock:
+            snap = self._tracked_objects
+        if snap is None:
+            return None
+        ts, objs = snap
+        if max_age_s > 0.0 and (time.monotonic() - ts) > max_age_s:
+            return None
+        best = None
+        best_q = -1.0
+        for obj in objs:
+            if int(getattr(obj, 'class_id', -1)) != int(class_id):
+                continue
+            q = float(getattr(obj, 'localization_quality', 0.0))
+            if q < min_quality:
+                continue
+            if q > best_q:
+                best_q = q
+                best = obj
+        if best is None:
+            return None
+        ox, oy, oz = self.map_to_odom(
+            float(best.world_x), float(best.world_y), float(best.world_z)
+        )
+        return (ox, oy, oz, best_q)
+
+    def _drum_line_y_scan(
+        self,
+        *,
+        target_cid: int,
+        ref_cid: int = 4,
+        min_quality: float = 0.30,
+        span_m: float = 7.0,
+        search_depth: float | None = 0.5,
+        min_hits: int = 2,
+        timeout_s: float = 55.0,
+    ) -> bool:
+        """SAUVC 规则利用：蓝桶与 3 个红桶共线（odom 系 x 相同，仅 y 不同）。
+
+        若下视当前看到红桶或 /perception/objects 有高置信度红桶定位，
+        先对准该红桶并锁定其 x 坐标，仅移动 y 坐标沿桶列直线扫找蓝桶。
+        """
+        if ref_cid < 0 or ref_cid == target_cid:
+            return False
+        # 优先使用已定位的红桶作为桶列锚点；若当前下视正对着红桶则直接用当前位姿
+        anchor = self._best_tracked_object_odom(
+            ref_cid, min_quality=min_quality, max_age_s=120.0
+        )
+        cur = self._robot_pose
+        if cur is None:
+            return False
+        cx, cy = float(cur[0]), float(cur[1])
+        down_red = self._best_down_detection(ref_cid) is not None
+        if anchor is None and not down_red:
+            return False
+
+        sz = float(search_depth) if search_depth is not None else float(self._cmd_z)
+        if abs(sz - self._cmd_z) > 0.03:
+            ok_z, _ = self._send_action_goal(
+                BasicMotion.Goal.SET,
+                [self._cmd_x, self._cmd_y, sz, self._cmd_yaw],
+                'z',
+                timeout=25.0,
+            )
+            if ok_z:
+                self._cmd_z = sz
+
+        if anchor is not None:
+            ax, ay, _, aq = anchor
+            self.get_logger().info(
+                f'🎯 Drum-line scan: WTRAVEL to red drum anchor '
+                f'odom=({ax:.2f}, {ay:.2f}, q={aq:.2f}) at z={self._cmd_z:.2f}m'
+            )
+            ayaw = (math.degrees(math.atan2(ay - cy, ax - cx)) + 180.0) % 360.0 - 180.0
+            ok_a, _ = self._send_action_goal(
+                BasicMotion.Goal.WTRAVEL,
+                [ax, ay, self._cmd_z, ayaw],
+                'xyzrz',
+                timeout=35.0,
+            )
+            if ok_a:
+                self._cmd_x, self._cmd_y, self._cmd_yaw = ax, ay, ayaw
+        else:
+            ax, ay = cx, cy
+
+        # 若下视正看到红桶，先精细对中到红桶正上方以锁定最准的桶列 x 坐标
+        if self._best_down_detection(ref_cid) is not None:
+            self._align_to_class(ref_cid, f'drum-line red anchor (cid={ref_cid})')
+            cur2 = self._robot_pose
+            if cur2 is not None:
+                ax, ay = float(cur2[0]), float(cur2[1])
+
+        # 决定先往哪个 y 方向扫：优先朝蓝桶预测坐标所在一侧
+        blue_ref = self._best_tracked_object_odom(target_cid, min_quality=0.05, max_age_s=180.0)
+        if blue_ref is not None:
+            first_sign = -1.0 if blue_ref[1] < ay else 1.0
+        else:
+            first_sign = -1.0
+
+        targets_y = [ay + first_sign * span_m, ay - first_sign * span_m]
+        deadline = time.monotonic() + max(5.0, float(timeout_s))
+        hits = 0
+        min_hits = max(1, int(min_hits))
+        self.get_logger().info(
+            f'🔍 Drum-line Y-scan: holding x={ax:.2f}m, z={self._cmd_z:.2f}m, '
+            f'y: {ay:.2f} -> {targets_y[0]:.2f} -> {targets_y[1]:.2f}'
+        )
+
+        for ty in targets_y:
+            if self.stopped or time.monotonic() >= deadline:
+                return False
+            scan_yaw = 90.0 if ty > ay else -90.0
+            while not self.stopped and time.monotonic() < deadline:
+                if self._best_down_detection(target_cid) is not None:
+                    hits += 1
+                    if hits >= min_hits:
+                        self._send_action_goal(
+                            BasicMotion.Goal.STAY, [0.0, 0.0, 0.0, 0.0], '', timeout=2.0, quiet=True
+                        )
+                        self.get_logger().info(
+                            f'🎯 Drum-line Y-scan: blue drum spotted (hits={hits})!'
+                        )
+                        return True
+                else:
+                    hits = 0
+                p = self._robot_pose
+                if p is None:
+                    break
+                cur_y = float(p[1])
+                if abs(ty - cur_y) <= 0.35:
+                    break
+                # 仅沿 y 轴前进，车头顺方向 (±90°) 以获得最大速度
+                step_y = max(-1.1, min(1.1, ty - cur_y))
+                cmd_y = cur_y + step_y
+                ok, _ = self._send_action_goal(
+                    BasicMotion.Goal.SET,
+                    [ax, cmd_y, self._cmd_z, scan_yaw],
+                    'xyzrz',
+                    timeout=2.0,
+                    quiet=True,
+                    update_only=True,
+                )
+                if ok:
+                    self._cmd_x, self._cmd_y, self._cmd_yaw = ax, cmd_y, scan_yaw
+                time.sleep(0.10)
         return False
 
     def _task_drop_beacon(self, p: dict) -> bool:
@@ -1790,6 +2043,15 @@ class TaskRunnerNode(Node):
             p.get('down_search_arrive_tol', _DROP_DOWN_SEARCH_ARRIVE_TOL)
         )
         down_search_hold_s = float(p.get('down_search_hold_s', _DROP_DOWN_SEARCH_HOLD_S))
+        # 规则先验：蓝桶与 3 个红桶排成同一条直线（SAUVC odom 系中 x 相同、仅 y 变化）。
+        # 下视没直接看到蓝桶时，若定位到红桶，可先对准红桶再沿 y 轴直线扫桶。
+        drum_line_scan_enabled = bool(p.get('drum_line_scan_enabled', True))
+        drum_line_scan_span_m = max(1.0, float(p.get('drum_line_scan_span_m', 7.0)))
+        drum_line_scan_timeout_s = max(5.0, float(p.get('drum_line_scan_timeout_s', 55.0)))
+        # 终极降级：若蓝桶经直线扫桶与螺旋搜桶仍找不到，但 /perception/objects 中有确定定位的红桶，
+        # 自动飞往该红桶做下视对准并投球（SAUVC 红桶仍可得基础分）
+        fallback_cid = int(p.get('fallback_align_class_id', 4))
+        fallback_min_q = float(p.get('fallback_min_quality', 0.35))
         servo_id = int(p.get('servo_id', 1))
         angle = float(p.get('angle_rad', self.ANGLE_DROP_BEACON))
         reset_delay = max(0.0, float(p.get('servo_reset_delay', 0.0)))
@@ -1813,6 +2075,61 @@ class TaskRunnerNode(Node):
             self.get_logger().info(
                 f'🎯 drop_beacon: downward stereo aligning to class_id={align_cid}')
             aligned = self._align_to_class(align_cid, f'drop target (cid={align_cid})')
+            # 优先直奔已定位的蓝桶本身（规则边界已过滤掉门边误检），红桶锚点扫线降级为兜底
+            if not aligned and not self.stopped:
+                blue_tracked = self._best_tracked_object_odom(
+                    align_cid, min_quality=0.15, max_age_s=120.0
+                )
+                if blue_tracked is not None:
+                    bx, by, _, bq = blue_tracked
+                    cur = self._robot_pose
+                    cx = float(cur[0]) if cur is not None else float(self._cmd_x)
+                    cy = float(cur[1]) if cur is not None else float(self._cmd_y)
+                    bdist = math.hypot(bx - cx, by - cy)
+                    if bdist > 0.35 and bdist <= 8.0:
+                        bz = float(down_search_depth) if down_search_depth is not None else float(self._cmd_z)
+                        byaw = (math.degrees(math.atan2(by - cy, bx - cx)) + 180.0) % 360.0 - 180.0
+                        self.get_logger().info(
+                            f'🎯 drop_beacon: direct WTRAVEL to tracked blue drum '
+                            f'odom=({bx:.2f}, {by:.2f}, q={bq:.2f}, dist={bdist:.2f}m) at z={bz:.2f}m'
+                        )
+                        if abs(bz - self._cmd_z) > 0.03:
+                            ok_z, _ = self._send_action_goal(
+                                BasicMotion.Goal.SET,
+                                [self._cmd_x, self._cmd_y, bz, self._cmd_yaw],
+                                'z',
+                                timeout=25.0,
+                            )
+                            if ok_z:
+                                self._cmd_z = bz
+                        ok_b, msg_b = self._send_action_goal(
+                            BasicMotion.Goal.WTRAVEL,
+                            [bx, by, self._cmd_z, byaw],
+                            'xyzrz',
+                            timeout=35.0,
+                        )
+                        if ok_b:
+                            self._cmd_x, self._cmd_y, self._cmd_yaw = bx, by, byaw
+                        else:
+                            self.get_logger().warn(
+                                f'drop_beacon: direct WTRAVEL to tracked blue drum failed: {msg_b}'
+                            )
+                        aligned = self._align_to_class(
+                            align_cid, f'drop target direct tracked blue (cid={align_cid})'
+                        )
+            if not aligned and drum_line_scan_enabled and not self.stopped:
+                if self._drum_line_y_scan(
+                    target_cid=align_cid,
+                    ref_cid=fallback_cid,
+                    min_quality=min(0.30, fallback_min_q),
+                    span_m=drum_line_scan_span_m,
+                    search_depth=down_search_depth,
+                    min_hits=down_search_min_hits,
+                    timeout_s=drum_line_scan_timeout_s,
+                ):
+                    aligned = self._align_to_class(
+                        align_cid, f'drop target after drum-line scan (cid={align_cid})'
+                    )
             if not aligned and down_search_enabled and not self.stopped:
                 self.get_logger().warn(
                     f'drop_beacon: downward align failed -> starting fallback search '
@@ -1832,12 +2149,71 @@ class TaskRunnerNode(Node):
                     aligned = self._align_to_class(
                         align_cid, f'drop target retry (cid={align_cid})'
                     )
+            if not aligned and fallback_cid >= 0 and fallback_cid != align_cid and not self.stopped:
+                fb = self._best_tracked_object_odom(
+                    fallback_cid, min_quality=fallback_min_q, max_age_s=120.0
+                )
+                if fb is not None:
+                    fx, fy, _, fq = fb
+                    cur = self._robot_pose
+                    cx = float(cur[0]) if cur is not None else float(self._cmd_x)
+                    cy = float(cur[1]) if cur is not None else float(self._cmd_y)
+                    fyaw = (math.degrees(math.atan2(fy - cy, fx - cx)) + 180.0) % 360.0 - 180.0
+                    fz = float(align_depth) if align_depth is not None else float(self._cmd_z)
+                    self.get_logger().warn(
+                        f'🎯 drop_beacon: blue drum not found -> ultimate fallback to '
+                        f'red drum cid={fallback_cid} at odom=({fx:.2f}, {fy:.2f}, q={fq:.2f})'
+                    )
+                    ok_fb, msg_fb = self._send_action_goal(
+                        BasicMotion.Goal.WMOVE,
+                        [fx, fy, fz, fyaw],
+                        'xyzrz',
+                        timeout=60.0,
+                    )
+                    if ok_fb:
+                        self._cmd_x, self._cmd_y, self._cmd_z, self._cmd_yaw = fx, fy, fz, fyaw
+                    else:
+                        self.get_logger().warn(
+                            f'drop_beacon: fallback move to red drum failed: {msg_fb}'
+                        )
+                    aligned = self._align_to_class(
+                        fallback_cid, f'fallback red drum (cid={fallback_cid})'
+                    )
             if not aligned:
                 self.get_logger().warn(
                     'drop_beacon: downward align did not fully converge, '
                     'continuing with current pose')
 
-        if abs(drop_offset_x) > 1e-4 or abs(drop_offset_y) > 1e-4:
+        align_target_xy = getattr(self, '_last_align_target_xy', None)
+        if align_target_xy is not None:
+            yaw_rad = math.radians(self._cmd_yaw)
+            drop_tx = (
+                align_target_xy[0]
+                + drop_offset_x * math.cos(yaw_rad)
+                - drop_offset_y * math.sin(yaw_rad)
+            )
+            drop_ty = (
+                align_target_xy[1]
+                + drop_offset_x * math.sin(yaw_rad)
+                + drop_offset_y * math.cos(yaw_rad)
+            )
+            self.get_logger().info(
+                f'🎯 drop_beacon: SET exact drop pose from align target '
+                f'({align_target_xy[0]:.2f}, {align_target_xy[1]:.2f}) '
+                f'+ offset ({drop_offset_x:+.3f}, {drop_offset_y:+.3f}) '
+                f'-> odom=({drop_tx:.2f}, {drop_ty:.2f}, z={self._cmd_z:.2f}, yaw={self._cmd_yaw:.1f}°)'
+            )
+            ok, msg = self._send_action_goal(
+                BasicMotion.Goal.SET,
+                [drop_tx, drop_ty, self._cmd_z, self._cmd_yaw],
+                'xyzrz',
+                timeout=25.0,
+            )
+            if ok:
+                self._cmd_x, self._cmd_y = drop_tx, drop_ty
+            else:
+                self.get_logger().warn(f'drop_beacon: exact drop SET failed: {msg}')
+        elif abs(drop_offset_x) > 1e-4 or abs(drop_offset_y) > 1e-4:
             self.get_logger().info(
                 f'🎯 drop_beacon: BMOVE drop offset '
                 f'(dx={drop_offset_x:+.3f}m, dy={drop_offset_y:+.3f}m)')

@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING
 from uv_msgs.action import BasicMotion
 from uv_msgs.msg import DetectionArray
 
+from .field_navigator import ObstacleFieldTracker
 from .stereo_alignment import triangulate_front
 
 if TYPE_CHECKING:
@@ -59,14 +60,28 @@ _MAX_RAY_GAP = 0.60             # 双目射线最大允许间隙 (m)
 # ── 预设目标、深度与撞击默认参数 ─────────────────────────────────────────────
 _TARGET_X = 16.7                # 预设立标 odom X (m) — 默认 flare_red (36,-5) 相对起点 (32,11.7)
 _TARGET_Y = 4.0                 # 预设立标 odom Y (m)
-_TRANSIT_DEPTH = 1.15           # 远距巡航深度 (m)：高于桶顶 1.69m，防止离开蓝桶区时刮挂桶沿
-_BUMP_DEPTH = 1.45              # 撞标工作深度 (m)；立标顶 1.20m、底 2.00m，1.45m 稳撞中上部
-_ALIGN_TRIGGER_DIST = 4.5       # 进入多近距离后停船下潜做 60 次精密 Yaw 对准 (m)
-_SCAN_TRIGGER_DIST = 3.5        # 距预设点多近仍未见标杆时触发原地左右扫视 (m)
+_TRANSIT_DEPTH = 0.85           # 远距巡航深度 (odom m)：map z≈1.14m, DVL alt≈0.72m (>0.4m安全区且高于桶顶)
+_BUMP_DEPTH = 1.15              # 撞标工作深度 (odom m)：map z≈1.44m, DVL alt≈0.42m (避开0.11m盲区且稳撞1.20~2.00m标杆上部)
+_ALIGN_TRIGGER_DIST = 2.8       # 进入多近距离后停船下潜做 60 次精密 Yaw 对准 (m)
+_SCAN_TRIGGER_DIST = 2.6        # 距预设点多近仍未见标杆时触发原地左右扫视 (m)
 _MAX_FLARE_OFFSET_FROM_PRESET = 4.5  # 双目 3D 估计相对预设坐标的最大允许偏差 (m)
 _CRUISE_YAW_EMA = 0.20          # 远距接近阶段边走边对准的 Yaw EMA 系数
 _MAX_YAW_STEP_DEG = 8.0         # 单次观测允许的最大航向跳变角 (deg)
 _BUMP_OVERSHOOT = 0.45          # 撞击穿透余量 (m)：在测距距离上多前冲该距离确保实撞
+_UNSEEN_CONFIRM_ENABLED = True  # 实机撞杆判据：一直前进直至前视连续 unseen_confirm_dist_m 看不到该标杆
+_UNSEEN_CONFIRM_DIST_M = 1.0    # 前视连续丢失标杆的前进确认距离 (m，实机杆会被撞倒)
+_UNSEEN_CENTER_NORM_X = 0.35    # 消失时 |px-cx|/(w/2) <= 此值视为从正中消失（撞倒/正撞），否则疑似侧偏漏撞
+_BUMP_SERVO_ENABLED = True      # 撞击途中保留弱闭环视觉锁中，减少侧偏擦过
+_BUMP_SERVO_GAIN = 0.20         # 撞击途中微调 yaw 的 EMA 系数
+_STALL_CONFIRM_ENABLED = True   # 仿真刚性杆兜底判据：贴近后受阻停滞即判定实撞成功
+_STALL_MIN_ADVANCE_M = 0.40     # 起冲后至少推进该距离才允许判定物理停滞，避免起步惯性误触发
+_JERK_CONFIRM_ENABLED = True    # 动力学撞击判据：前向速度导数 |dv/dt| 超过过去 1s 平均值 jerk_ratio_thresh 倍且速度骤降达标即判撞上
+_JERK_RATIO_THRESH = 8.0        # |dv/dt| / mean_1s(|dv/dt|) 触发阈值（用户指定 8.0）
+_JERK_WINDOW_S = 1.0            # 过去基线平均窗口时长 (s)
+_JERK_MIN_DECEL = 0.18          # 最小负向减速度下限 (m/s^2)，过滤悬停/噪声抖动
+_JERK_MIN_PREV_SPEED = 0.08     # 触发前须处于前进运动状态 (m/s)，避免原地转向误报
+_JERK_MIN_SPEED_DROP = 0.06     # 最小真实速度骤降下限 (prev_vf - vf, m/s)，过滤小幅噪声波动
+_JERK_MIN_BASELINE = 0.02       # 基线平均值下限 (m/s^2)，防止除零
 _MAX_BUMP_DISTANCE = 9.0        # 单次直撞允许的最大前冲距离安全上限 (m)
 _CONTACT_DETECT_DIST = 0.90     # 距立标该距离内若船体受阻停滞，判定为物理撞击成功 (m)
 _CONTACT_STALL_S = 1.2          # 受阻停滞确认时长 (s)
@@ -106,6 +121,7 @@ _ALIGN_MAX_MISSING_S = 3.0      # 对准期间允许连续丢失标杆的最长�
 _ALIGN_TIMEOUT = 30.0           # 对准阶段超时 (s)
 _BUMP_TIMEOUT = 45.0            # 直行撞击 bmovex 超时 (s)
 _RETREAT_TIMEOUT = 25.0         # 倒车脱离 bmovex 超时 (s)
+_USE_FIELD_NAV = False          # 长距转场去撞标时是否启用调和势场(HPF)绕开中途障碍/其他立标
 
 
 def _wrap_deg(angle: float) -> float:
@@ -190,6 +206,45 @@ class FlareBumper:
         self._bump_overshoot = max(
             0.0, float(self._params.get('bump_overshoot', _BUMP_OVERSHOOT))
         )
+        self._unseen_confirm_enabled = bool(
+            self._params.get('unseen_confirm_enabled', _UNSEEN_CONFIRM_ENABLED)
+        )
+        self._unseen_confirm_dist_m = max(
+            0.2, float(self._params.get('unseen_confirm_dist_m', _UNSEEN_CONFIRM_DIST_M))
+        )
+        self._unseen_center_norm_x = max(
+            0.1, min(1.0, float(self._params.get('unseen_center_norm_x', _UNSEEN_CENTER_NORM_X)))
+        )
+        self._bump_servo_enabled = bool(
+            self._params.get('bump_servo_enabled', _BUMP_SERVO_ENABLED)
+        )
+        self._bump_servo_gain = max(
+            0.05, min(0.8, float(self._params.get('bump_servo_gain', _BUMP_SERVO_GAIN)))
+        )
+        self._stall_confirm_enabled = bool(
+            self._params.get('stall_confirm_enabled', _STALL_CONFIRM_ENABLED)
+        )
+        self._stall_min_advance_m = max(
+            0.1, float(self._params.get('stall_min_advance_m', _STALL_MIN_ADVANCE_M))
+        )
+        self._jerk_confirm_enabled = bool(
+            self._params.get('jerk_confirm_enabled', _JERK_CONFIRM_ENABLED)
+        )
+        self._jerk_ratio_thresh = max(
+            1.5, float(self._params.get('jerk_ratio_thresh', _JERK_RATIO_THRESH))
+        )
+        self._jerk_window_s = max(
+            0.3, float(self._params.get('jerk_window_s', _JERK_WINDOW_S))
+        )
+        self._jerk_min_decel = max(
+            0.05, float(self._params.get('jerk_min_decel', _JERK_MIN_DECEL))
+        )
+        self._jerk_min_prev_speed = max(
+            0.0, float(self._params.get('jerk_min_prev_speed', _JERK_MIN_PREV_SPEED))
+        )
+        self._jerk_min_speed_drop = max(
+            0.0, float(self._params.get('jerk_min_speed_drop', _JERK_MIN_SPEED_DROP))
+        )
         self._max_bump_dist = max(
             1.0, float(self._params.get('max_bump_distance', _MAX_BUMP_DISTANCE))
         )
@@ -252,6 +307,19 @@ class FlareBumper:
         )
         self._yaw_scan_min_hits = max(
             1, int(self._params.get('yaw_scan_min_hits', _YAW_SCAN_MIN_HITS))
+        )
+        self._use_field_nav = bool(self._params.get('use_field_nav', _USE_FIELD_NAV))
+        # Ignore target flare + floor drums (transit_depth=1.15m clears drum tops at 1.69m);
+        # avoid all other flares, gate posts, and the orange obstacle flare!
+        self._field_tracker = (
+            ObstacleFieldTracker(
+                node,
+                self._params,
+                default_ignore_class_ids=(self._flare_cid, 0, 4),
+                clock=clock,
+            )
+            if self._use_field_nav
+            else None
         )
 
         # ── 60 次 Yaw 对准与撞击参数 ───────────────────────────────────────
@@ -346,6 +414,24 @@ class FlareBumper:
             if (now - ts) <= self._perception_max_age and self._best_in_frame(msg) is not None:
                 return True
         return False
+
+    def _best_visible_norm_x(self) -> float | None:
+        """Return normalized horizontal offset |px - cx| / (w/2) in [0, 1] if visible."""
+        now = self._clock()
+        w = max(1.0, float(self._front_size[0]))
+        cx = w / 2.0
+        best_det = None
+        with self._lock:
+            entries = list(self._front_detections.values())
+        for ts, msg in entries:
+            if (now - ts) > self._perception_max_age:
+                continue
+            det = self._best_in_frame(msg)
+            if det is not None and (best_det is None or det.confidence > best_det.confidence):
+                best_det = det
+        if best_det is None:
+            return None
+        return abs(float(best_det.pixel_x) - cx) / cx
 
     def _current_pose_xyzyaw(self) -> tuple[float, float, float, float]:
         pose = getattr(self._node, '_robot_pose', None)
@@ -604,6 +690,110 @@ class FlareBumper:
             est_xy = (tri_xs[mid], tri_ys[mid])
         return True, filtered_yaw, est_xy
 
+    def _retreat_with_impact_detect(
+        self, dist_m: float, yaw_deg: float, depth_m: float, timeout_s: float
+    ) -> tuple[bool, bool]:
+        """倒退指定距离并同步启用动力学速度突变检测（防倒车时误撞/擦撞立标漏判）。
+
+        Returns:
+            (completed_retreat, impact_detected)
+        """
+        start_x, start_y, _, _ = self._current_pose_xyzyaw()
+        rad = math.radians(yaw_deg)
+        goal_x = start_x - dist_m * math.cos(rad)
+        goal_y = start_y - dist_m * math.sin(rad)
+        deadline = self._clock() + max(5.0, float(timeout_s))
+
+        prev_sample: tuple[float, float, float] | None = None
+        vel_hist: deque[tuple[float, float]] = deque(maxlen=40)
+        dvdt_hist: deque[tuple[float, float]] = deque(maxlen=60)
+
+        while self._clock() < deadline and not self._is_cancelled():
+            tick = self._clock()
+            cx, cy, _, _ = self._current_pose_xyzyaw()
+            rem = math.hypot(goal_x - cx, goal_y - cy)
+            traveled = math.hypot(cx - start_x, cy - start_y)
+            if traveled >= dist_m - 0.15 or rem <= 0.15:
+                self._node._cmd_x, self._node._cmd_y = cx, cy
+                return True, False
+
+            if self._jerk_confirm_enabled:
+                if prev_sample is None:
+                    prev_sample = (tick, cx, cy)
+                else:
+                    dt_s = tick - prev_sample[0]
+                    if dt_s >= 0.08:
+                        # 后退方向的速度分量 vb > 0（沿 -heading 方向）
+                        vb_raw = -(
+                            ((cx - prev_sample[1]) / dt_s) * math.cos(rad)
+                            + ((cy - prev_sample[2]) / dt_s) * math.sin(rad)
+                        )
+                        prev_sample = (tick, cx, cy)
+                        vb = 0.5 * (vb_raw + vel_hist[-1][1]) if vel_hist else vb_raw
+                        if vel_hist:
+                            dt_v = tick - vel_hist[-1][0]
+                            if dt_v >= 0.05:
+                                prev_vb = vel_hist[-1][1]
+                                dvdt = (vb - prev_vb) / dt_v
+                                base_vals = [
+                                    abs(a) for (ta, a) in dvdt_hist
+                                    if (tick - self._jerk_window_s - 0.15) <= ta <= (tick - 0.15)
+                                ]
+                                dvdt_hist.append((tick, dvdt))
+                                speed_drop = prev_vb - vb
+                                if (
+                                    traveled >= min(self._stall_min_advance_m, 0.35)
+                                    and prev_vb >= self._jerk_min_prev_speed
+                                    and speed_drop >= self._jerk_min_speed_drop
+                                    and dvdt <= -self._jerk_min_decel
+                                    and len(base_vals) >= 3
+                                ):
+                                    avg_base = max(_JERK_MIN_BASELINE, sum(base_vals) / len(base_vals))
+                                    ratio = abs(dvdt) / avg_base
+                                    if ratio >= self._jerk_ratio_thresh:
+                                        self._node._send_action_goal(
+                                            BasicMotion.Goal.STAY,
+                                            [0.0, 0.0, 0.0, 0.0],
+                                            timeout=2.0,
+                                            quiet=True,
+                                        )
+                                        self._node._cmd_x, self._node._cmd_y = cx, cy
+                                        self._logger.info(
+                                            f'FlareBumper[{self._flare_color}]: DYN IMPACT detected during RETREAT! '
+                                            f'(dv/dt={dvdt:+.3f}, avg1s={avg_base:.3f}, ratio={ratio:.1f}x >= '
+                                            f'{self._jerk_ratio_thresh:.1f}x, vb={prev_vb:.2f}->{vb:.2f}m/s, '
+                                            f'drop={speed_drop:.2f}m/s>={self._jerk_min_speed_drop:.2f}m/s, '
+                                            f'traveled={traveled:.2f}m)'
+                                        )
+                                        return False, True
+                        vel_hist.append((tick, vb))
+
+            step = max(0.20, min(rem, self._advance_step))
+            tx = cx - step * math.cos(rad)
+            ty = cy - step * math.sin(rad)
+            ok, msg = self._node._send_action_goal(
+                BasicMotion.Goal.SET,
+                [tx, ty, depth_m, yaw_deg],
+                'xyzrz',
+                timeout=2.0,
+                quiet=True,
+                update_only=True,
+            )
+            if ok:
+                self._node._cmd_x, self._node._cmd_y, self._node._cmd_yaw = tx, ty, yaw_deg
+            elif 'waiting for valid odom' not in str(msg).lower():
+                self._logger.warn(f'FlareBumper[{self._flare_color}]: retreat SET failed: {msg}')
+                return False, False
+
+            elapsed = self._clock() - tick
+            if elapsed < self._step_period:
+                self._sleep(self._step_period - elapsed)
+
+        cx, cy, _, _ = self._current_pose_xyzyaw()
+        self._node._cmd_x, self._node._cmd_y = cx, cy
+        self._logger.warn(f'FlareBumper[{self._flare_color}]: retreat timed out at traveled={math.hypot(cx - start_x, cy - start_y):.2f}m')
+        return False, False
+
     def execute(self) -> bool:
         """执行完整单色立标撞击流程。"""
         set_ind = getattr(self._node, 'set_indicator', None)
@@ -698,7 +888,15 @@ class FlareBumper:
                 break
 
             step = max(0.15, min(rem_dist, self._advance_step))
-            if ever_spotted and meas_now is not None:
+            if self._field_tracker is not None and rem_dist > self._align_trigger_dist:
+                field_step = max(step, float(self._params.get('field_step_dist_m', 1.25)))
+                tx, ty, tangent_yaw, n_obs = self._field_tracker.plan_step(
+                    (cur_x, cur_y), (self._target_x, self._target_y), min(rem_dist, field_step)
+                )
+                delta = _angle_diff_deg(tangent_yaw, heading)
+                delta = max(-self._max_yaw_step_deg, min(self._max_yaw_step_deg, delta))
+                heading = _wrap_deg(heading + (0.45 if n_obs > 0 else 0.25) * delta)
+            elif ever_spotted and meas_now is not None:
                 rad = math.radians(heading)
                 tx = cur_x + step * math.cos(rad)
                 ty = cur_y + step * math.sin(rad)
@@ -709,7 +907,7 @@ class FlareBumper:
             ok, msg = self._node._send_action_goal(
                 BasicMotion.Goal.SET,
                 [tx, ty, cruise_z, heading],
-                'xyrz',
+                'xyzrz',
                 timeout=2.0,
                 quiet=True,
                 update_only=True,
@@ -736,100 +934,282 @@ class FlareBumper:
             if not self._set_depth(self._bump_depth):
                 return False
 
-        # 4. 60×0.05s 精密 Yaw 对准与双目测距
-        aligned_yaw = heading
-        est_xy = None
-        if spotted:
-            if callable(set_ind):
-                set_ind('aligning')
-            cur_x, cur_y, _, _ = self._current_pose_xyzyaw()
-            aligned_ok, aligned_yaw, est_xy = self._align_yaw_to_flare(
-                cur_x, cur_y, self._bump_depth
-            )
-            if not aligned_ok:
-                self._logger.warn(
-                    f'FlareBumper[{self._flare_color}]: align incomplete, '
-                    f'falling back to heading={heading:.1f}°'
-                )
-                aligned_yaw = heading
-                est_xy = None
-
-        # 5. 计算撞击终点并执行带接触检测的直行实撞（兼容刚性静态杆与水池柔性浮标）
-        if callable(set_ind):
-            set_ind('working')
-        cur_x, cur_y, _, _ = self._current_pose_xyzyaw()
-        if est_xy is not None:
-            flare_xy = est_xy
-            raw_dist = math.hypot(est_xy[0] - cur_x, est_xy[1] - cur_y)
-        else:
-            flare_xy = (self._target_x, self._target_y)
-            raw_dist = math.hypot(self._target_x - cur_x, self._target_y - cur_y)
-        bump_dist = min(self._max_bump_dist, max(0.3, raw_dist + self._bump_overshoot))
-        rad = math.radians(aligned_yaw)
-        bump_goal_x = cur_x + bump_dist * math.cos(rad)
-        bump_goal_y = cur_y + bump_dist * math.sin(rad)
-
-        self._logger.info(
-            f'FlareBumper[{self._flare_color}]: bumping flare -> ({bump_goal_x:.2f}, {bump_goal_y:.2f}) '
-            f'dist={bump_dist:.2f}m (raw={raw_dist:.2f}m + overshoot={self._bump_overshoot:.2f}m) '
-            f'at z={self._bump_depth:.2f}m yaw={aligned_yaw:.1f}°'
-        )
-        bump_deadline = self._clock() + self._bump_timeout
-        stall_anchor = None
-        stall_since = None
+        # 4. 60×0.05s 精密 Yaw 对准 + 带接触检测直行实撞（未确认实撞则后退重试一次重新对准）
+        max_bump_attempts = max(1, int(self._params.get('max_bump_attempts', 2)))
+        retry_retreat_dist = max(1.0, float(self._params.get('retry_retreat_dist', 2.5)))
         bumped_ok = False
         contact_confirmed = False
-        while self._clock() < bump_deadline and not self._is_cancelled():
-            tick = self._clock()
-            cx, cy, _, _ = self._current_pose_xyzyaw()
-            rem_goal = math.hypot(bump_goal_x - cx, bump_goal_y - cy)
-            dist_flare = math.hypot(flare_xy[0] - cx, flare_xy[1] - cy)
+        retreat_impact_hit = False
+        flare_xy = (self._target_x, self._target_y)
+        rad = math.radians(heading)
 
-            if rem_goal <= self._arrive_tol:
-                bumped_ok = True
-                self._logger.info(
-                    f'FlareBumper[{self._flare_color}]: passed through flare target '
-                    f'(dist_flare={dist_flare:.2f}m)'
+        for attempt in range(1, max_bump_attempts + 1):
+            if self._is_cancelled():
+                return False
+            cur_x, cur_y, _, cur_yaw = self._current_pose_xyzyaw()
+            preset_yaw = _wrap_deg(
+                math.degrees(math.atan2(self._target_y - cur_y, self._target_x - cur_x))
+            ) if math.hypot(self._target_x - cur_x, self._target_y - cur_y) > 0.2 else heading
+            # HPF 绕障交接回正：绕开中途障碍时车头可能偏离目标切线角，进对准前先回正朝向预设标杆
+            if (self._use_field_nav or attempt > 1) and abs(_angle_diff_deg(preset_yaw, cur_yaw)) > 8.0:
+                if self._measure_flare_bearing_and_pos() is None:
+                    self._logger.info(
+                        f'FlareBumper[{self._flare_color}]: attempt {attempt}/{max_bump_attempts} '
+                        f're-centering yaw {cur_yaw:.1f}° -> {preset_yaw:.1f}° before visual align'
+                    )
+                    self._node._send_action_goal(
+                        BasicMotion.Goal.SET,
+                        [cur_x, cur_y, self._bump_depth, preset_yaw],
+                        'rz',
+                        timeout=self._yaw_turn_timeout,
+                    )
+                    self._node._cmd_yaw = preset_yaw
+                    heading = preset_yaw
+
+            aligned_yaw = preset_yaw if self._use_field_nav else heading
+            est_xy = None
+            if spotted or attempt > 1:
+                if callable(set_ind):
+                    set_ind('aligning')
+                cur_x, cur_y, _, _ = self._current_pose_xyzyaw()
+                aligned_ok, aligned_yaw, est_xy = self._align_yaw_to_flare(
+                    cur_x, cur_y, self._bump_depth
                 )
-                break
+                if not aligned_ok and (not did_yaw_scan or attempt > 1) and self._yaw_scan_enabled and not self._is_cancelled():
+                    did_yaw_scan = True
+                    self._logger.warn(
+                        f'FlareBumper[{self._flare_color}]: attempt {attempt} align lost target -> running fallback yaw scan'
+                    )
+                    scan_res = self._yaw_scan_for_flare(preset_yaw, deadline)
+                    if scan_res is not None:
+                        cur_x, cur_y, _, _ = self._current_pose_xyzyaw()
+                        aligned_ok, aligned_yaw, est_xy = self._align_yaw_to_flare(
+                            cur_x, cur_y, self._bump_depth
+                        )
+                if not aligned_ok:
+                    fallback_yaw = preset_yaw if self._use_field_nav else heading
+                    self._logger.warn(
+                        f'FlareBumper[{self._flare_color}]: attempt {attempt} align incomplete, '
+                        f'falling back to heading={fallback_yaw:.1f}°'
+                    )
+                    aligned_yaw = fallback_yaw
+                    est_xy = None
 
-            # 物理撞击停滞检测：贴近立标后若船体被刚性杆顶住不动，即确认实撞成功
-            if dist_flare <= self._contact_detect_dist:
-                if stall_anchor is None or math.hypot(cx - stall_anchor[0], cy - stall_anchor[1]) >= self._contact_stall_move:
-                    stall_anchor = (cx, cy)
-                    stall_since = tick
-                elif (tick - stall_since) >= self._contact_stall_s:
+            # 5. 计算撞击终点并执行带接触检测的直行实撞（兼容刚性静态杆与水池柔性浮标）
+            if callable(set_ind):
+                set_ind('working')
+            cur_x, cur_y, _, _ = self._current_pose_xyzyaw()
+            if est_xy is not None:
+                flare_xy = est_xy
+                raw_dist = math.hypot(est_xy[0] - cur_x, est_xy[1] - cur_y)
+            else:
+                flare_xy = (self._target_x, self._target_y)
+                raw_dist = math.hypot(self._target_x - cur_x, self._target_y - cur_y)
+            # 实机撞杆会被撞倒，开启 unseen_confirm 时预留足够前冲裕量以便完成连续 1m 无检确认
+            eff_overshoot = (
+                max(self._bump_overshoot, self._unseen_confirm_dist_m + 0.15)
+                if self._unseen_confirm_enabled
+                else self._bump_overshoot
+            )
+            bump_dist = min(self._max_bump_dist, max(0.3, raw_dist + eff_overshoot))
+            rad = math.radians(aligned_yaw)
+            bump_goal_x = cur_x + bump_dist * math.cos(rad)
+            bump_goal_y = cur_y + bump_dist * math.sin(rad)
+
+            self._logger.info(
+                f'FlareBumper[{self._flare_color}]: attempt {attempt}/{max_bump_attempts} '
+                f'bumping flare -> ({bump_goal_x:.2f}, {bump_goal_y:.2f}) '
+                f'dist={bump_dist:.2f}m (raw={raw_dist:.2f}m + overshoot={eff_overshoot:.2f}m, '
+                f'unseen_confirm={self._unseen_confirm_dist_m:.2f}m) '
+                f'at z={self._bump_depth:.2f}m yaw={aligned_yaw:.1f}°'
+            )
+            bump_deadline = self._clock() + self._bump_timeout
+            stall_anchor = None
+            stall_since = None
+            vel_hist: deque[tuple[float, float]] = deque(maxlen=40)
+            dvdt_hist: deque[tuple[float, float]] = deque(maxlen=60)
+            saw_flare_in_bump = bool(aligned_ok)
+            last_seen_norm_x: float | None = 0.0 if aligned_ok else None
+            unseen_anchor = None
+            unseen_miss_logged = False
+            bumped_ok = False
+            contact_confirmed = False
+            start_bump_x, start_bump_y = cur_x, cur_y
+            prev_sample: tuple[float, float, float] | None = None
+            while self._clock() < bump_deadline and not self._is_cancelled():
+                tick = self._clock()
+                cx, cy, _, _ = self._current_pose_xyzyaw()
+                rem_goal = math.hypot(bump_goal_x - cx, bump_goal_y - cy)
+                dist_flare = math.hypot(flare_xy[0] - cx, flare_xy[1] - cy)
+                traveled = math.hypot(cx - start_bump_x, cy - start_bump_y)
+
+                # 动力学撞击检测：比较前向速度导数 |dv/dt| 与过去 1s 的平均导数
+                if self._jerk_confirm_enabled:
+                    if prev_sample is None:
+                        prev_sample = (tick, cx, cy)
+                    else:
+                        dt_s = tick - prev_sample[0]
+                        if dt_s >= 0.08:
+                            vf_raw = (
+                                ((cx - prev_sample[1]) / dt_s) * math.cos(rad)
+                                + ((cy - prev_sample[2]) / dt_s) * math.sin(rad)
+                            )
+                            prev_sample = (tick, cx, cy)
+                            # 轻度 2 点平滑，降低 DVL 瞬时噪声
+                            vf = 0.5 * (vf_raw + vel_hist[-1][1]) if vel_hist else vf_raw
+                            if vel_hist:
+                                dt_v = tick - vel_hist[-1][0]
+                                if dt_v >= 0.05:
+                                    prev_vf = vel_hist[-1][1]
+                                    dvdt = (vf - prev_vf) / dt_v
+                                    # 取 [tick - window - 0.15, tick - 0.15] 作为撞前基线
+                                    base_vals = [
+                                        abs(a) for (ta, a) in dvdt_hist
+                                        if (tick - self._jerk_window_s - 0.15) <= ta <= (tick - 0.15)
+                                    ]
+                                    dvdt_hist.append((tick, dvdt))
+                                    speed_drop = prev_vf - vf
+                                    if (
+                                        traveled >= self._stall_min_advance_m
+                                        and prev_vf >= self._jerk_min_prev_speed
+                                        and speed_drop >= self._jerk_min_speed_drop
+                                        and dvdt <= -self._jerk_min_decel
+                                        and len(base_vals) >= 3
+                                    ):
+                                        avg_base = max(_JERK_MIN_BASELINE, sum(base_vals) / len(base_vals))
+                                        ratio = abs(dvdt) / avg_base
+                                        if ratio >= self._jerk_ratio_thresh:
+                                            bumped_ok = True
+                                            contact_confirmed = True
+                                            self._logger.info(
+                                                f'FlareBumper[{self._flare_color}]: DYN IMPACT detected on attempt {attempt}! '
+                                                f'(dv/dt={dvdt:+.3f}, avg1s={avg_base:.3f}, ratio={ratio:.1f}x >= '
+                                                f'{self._jerk_ratio_thresh:.1f}x, vf={prev_vf:.2f}->{vf:.2f}m/s, '
+                                                f'drop={speed_drop:.2f}m/s>={self._jerk_min_speed_drop:.2f}m/s, '
+                                                f'traveled={traveled:.2f}m)'
+                                            )
+                                            break
+                            vel_hist.append((tick, vf))
+
+                # 途中弱闭环锁中：仍能看到标杆时微调 yaw，避免死锁航向导致侧偏擦过
+                vis_norm_x = self._best_visible_norm_x()
+                if vis_norm_x is not None:
+                    saw_flare_in_bump = True
+                    last_seen_norm_x = vis_norm_x
+                    unseen_anchor = None
+                    unseen_miss_logged = False
+                    if self._bump_servo_enabled and rem_goal > 0.6:
+                        meas_now = self._measure_flare_bearing_and_pos()
+                        if meas_now is not None:
+                            delta_y = _angle_diff_deg(meas_now[0], aligned_yaw)
+                            delta_y = max(-self._max_yaw_step_deg, min(self._max_yaw_step_deg, delta_y))
+                            aligned_yaw = _wrap_deg(aligned_yaw + self._bump_servo_gain * delta_y)
+                            rad = math.radians(aligned_yaw)
+                elif self._unseen_confirm_enabled and saw_flare_in_bump:
+                    if unseen_anchor is None:
+                        unseen_anchor = (cx, cy)
+                    unseen_dist = (
+                        (cx - unseen_anchor[0]) * math.cos(rad)
+                        + (cy - unseen_anchor[1]) * math.sin(rad)
+                    )
+                    if unseen_dist >= self._unseen_confirm_dist_m:
+                        # 区分正撞/撞倒 vs 侧偏滑出视野：仅从画面中央消失才判命中
+                        if last_seen_norm_x is not None and last_seen_norm_x <= self._unseen_center_norm_x:
+                            bumped_ok = True
+                            contact_confirmed = True
+                            self._logger.info(
+                                f'FlareBumper[{self._flare_color}]: flare vanished at CENTER '
+                                f'(norm_x={last_seen_norm_x:.2f} <= {self._unseen_center_norm_x:.2f}) '
+                                f'and unseen for {unseen_dist:.2f}m on attempt {attempt} -> confirmed hit/knockdown!'
+                            )
+                            break
+                        elif not unseen_miss_logged:
+                            unseen_miss_logged = True
+                            self._logger.warn(
+                                f'FlareBumper[{self._flare_color}]: flare exited OFF-CENTER '
+                                f'(norm_x={last_seen_norm_x if last_seen_norm_x is not None else -1:.2f} > '
+                                f'{self._unseen_center_norm_x:.2f}) after {unseen_dist:.2f}m -> likely MISSED, NOT confirming hit!'
+                            )
+                            bumped_ok = True
+                            break
+
+                # 若仍能看到标杆且已走到预留终点，则继续沿当前航向往前推（受 max_bump_dist 保护）
+                if rem_goal <= self._arrive_tol:
+                    if (
+                        self._unseen_confirm_enabled
+                        and vis_norm_x is not None
+                        and traveled < self._max_bump_dist
+                    ):
+                        ext = min(self._advance_step, self._max_bump_dist - traveled)
+                        bump_goal_x = cx + ext * math.cos(rad)
+                        bump_goal_y = cy + ext * math.sin(rad)
+                        rem_goal = ext
+                    else:
+                        bumped_ok = True
+                        self._logger.info(
+                            f'FlareBumper[{self._flare_color}]: attempt {attempt} passed through flare target '
+                            f'(dist_flare={dist_flare:.2f}m, last_norm_x={last_seen_norm_x})'
+                        )
+                        break
+
+                # 物理撞击停滞检测（仿真刚性杆兜底）：去掉对不准 est_xy 的 0.9m 硬门限，
+                # 推进 >= stall_min_advance_m 后若船体被刚性杆顶住不动即确认实撞成功
+                if self._stall_confirm_enabled and traveled >= self._stall_min_advance_m:
+                    if stall_anchor is None or math.hypot(cx - stall_anchor[0], cy - stall_anchor[1]) >= self._contact_stall_move:
+                        stall_anchor = (cx, cy)
+                        stall_since = tick
+                    elif (tick - stall_since) >= self._contact_stall_s:
+                        bumped_ok = True
+                        contact_confirmed = True
+                        self._logger.info(
+                            f'FlareBumper[{self._flare_color}]: physical contact confirmed on attempt {attempt}! '
+                            f'(traveled={traveled:.2f}m, dist_flare={dist_flare:.2f}m, stalled {tick - stall_since:.2f}s)'
+                        )
+                        break
+
+                step = max(0.20, min(rem_goal, self._advance_step))
+                tx = cx + step * math.cos(rad)
+                ty = cy + step * math.sin(rad)
+                ok, msg = self._node._send_action_goal(
+                    BasicMotion.Goal.SET,
+                    [tx, ty, self._bump_depth, aligned_yaw],
+                    'xyzrz',
+                    timeout=2.0,
+                    quiet=True,
+                    update_only=True,
+                )
+                if ok:
+                    self._node._cmd_x, self._node._cmd_y, self._node._cmd_yaw = tx, ty, aligned_yaw
+                elif 'waiting for valid odom' not in str(msg).lower():
+                    self._logger.error(f'FlareBumper[{self._flare_color}]: bump SET failed: {msg}')
+                    return False
+
+                elapsed = self._clock() - tick
+                if elapsed < self._step_period:
+                    self._sleep(self._step_period - elapsed)
+
+            if self._is_cancelled():
+                return False
+            if contact_confirmed:
+                break
+            if attempt < max_bump_attempts:
+                self._logger.warn(
+                    f'FlareBumper[{self._flare_color}]: attempt {attempt}/{max_bump_attempts} '
+                    f'did not confirm contact -> retreating {retry_retreat_dist:.2f}m (with impact detect) for second re-align!'
+                )
+                _, hit_on_retreat = self._retreat_with_impact_detect(
+                    retry_retreat_dist,
+                    aligned_yaw,
+                    self._bump_depth,
+                    max(self._retreat_timeout, 25.0),
+                )
+                if hit_on_retreat:
                     bumped_ok = True
                     contact_confirmed = True
-                    self._logger.info(
-                        f'FlareBumper[{self._flare_color}]: physical contact confirmed! '
-                        f'(dist_flare={dist_flare:.2f}m, stalled {tick - stall_since:.2f}s)'
-                    )
+                    retreat_impact_hit = True
                     break
+                self._reset_filter()
 
-            step = max(0.20, min(rem_goal, self._advance_step))
-            tx = cx + step * math.cos(rad)
-            ty = cy + step * math.sin(rad)
-            ok, msg = self._node._send_action_goal(
-                BasicMotion.Goal.SET,
-                [tx, ty, self._bump_depth, aligned_yaw],
-                'xyrz',
-                timeout=2.0,
-                quiet=True,
-                update_only=True,
-            )
-            if ok:
-                self._node._cmd_x, self._node._cmd_y, self._node._cmd_yaw = tx, ty, aligned_yaw
-            elif 'waiting for valid odom' not in str(msg).lower():
-                self._logger.error(f'FlareBumper[{self._flare_color}]: bump SET failed: {msg}')
-                return False
-
-            elapsed = self._clock() - tick
-            if elapsed < self._step_period:
-                self._sleep(self._step_period - elapsed)
-
-        if self._is_cancelled():
-            return False
         if not bumped_ok:
             self._logger.warn(f'FlareBumper[{self._flare_color}]: bump phase timed out')
 
@@ -841,8 +1221,15 @@ class FlareBumper:
                 bumped_ok = True
                 contact_confirmed = True
 
-        # 6. 撞完安全脱离：螺旋触碰时沿径向外退并抬升越过杆顶，避免挂死在刚性杆上
-        if self._retreat_dist > 0.0 and not self._is_cancelled():
+        # 6. 撞完安全脱离：若倒退时已撞杆，直接上浮至安全巡航深度越过杆顶，避免继续倒车顶死在杆上
+        if retreat_impact_hit and not self._is_cancelled():
+            safe_z = min(self._bump_depth, self._transit_depth)
+            self._logger.info(
+                f'FlareBumper[{self._flare_color}]: lifting to safe depth z={safe_z:.2f}m '
+                f'to clear flare after retreat impact'
+            )
+            self._set_depth(safe_z)
+        elif self._retreat_dist > 0.0 and not self._is_cancelled():
             if spiral_used:
                 cx, cy, _, cur_yaw = self._current_pose_xyzyaw()
                 ox = cx - flare_xy[0]
@@ -883,7 +1270,8 @@ class FlareBumper:
                     self._node._cmd_x -= self._retreat_dist * math.cos(rad)
                     self._node._cmd_y -= self._retreat_dist * math.sin(rad)
                 else:
-                    self._logger.warn(f'FlareBumper[{self._flare_color}]: retreat failed: {msg}')
+                    self._logger.warn(f'FlareBumper[{self._flare_color}]: retreat failed: {msg} -> lifting to safe depth')
+                    self._set_depth(min(self._bump_depth, self._transit_depth))
 
         self._logger.info(f'FlareBumper[{self._flare_color}]: bump complete!')
         return bumped_ok
@@ -916,7 +1304,7 @@ class FlareBumper:
             ok, msg = self._node._send_action_goal(
                 BasicMotion.Goal.WMOVE,
                 [wx, wy, depth, tangent_yaw],
-                'xyrz',
+                'xyzrz',
                 timeout=min(self._spiral_wp_timeout, max(1.0, deadline - self._clock())),
                 quiet=True,
             )
@@ -953,6 +1341,12 @@ class FlareBumper:
         self._stopped = True
 
     def destroy(self) -> None:
+        if self._field_tracker is not None:
+            try:
+                self._field_tracker.destroy()
+            except Exception:
+                pass
+            self._field_tracker = None
         for sub in self._subs:
             try:
                 self._node.destroy_subscription(sub)

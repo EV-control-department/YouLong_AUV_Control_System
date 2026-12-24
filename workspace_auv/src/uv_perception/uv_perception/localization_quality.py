@@ -30,6 +30,7 @@ def localization_geometry(rays, position):
                   effective_baseline_m=0.0, parallax_deg=0.0,
                   independent_views=0, observation_frames=0,
                   ray_residual_m=0.0, support_ratio=0.0,
+                  det_confidence=1.0, median_range_m=0.0,
                   last_observed_stamp=(0, 0))
     position = np.asarray(position, dtype=float)
     valid = []
@@ -48,7 +49,7 @@ def localization_geometry(rays, position):
         along = float(np.dot(delta, direction))
         residual = float(np.linalg.norm(delta - along * direction))
         angle = math.degrees(math.acos(float(np.clip(along / distance, -1, 1))))
-        valid.append((ray, origin, direction, delta / distance, residual, angle))
+        valid.append((ray, origin, direction, delta / distance, residual, angle, distance))
     if not valid:
         return result
 
@@ -112,15 +113,31 @@ def localization_geometry(rays, position):
             result['effective_baseline_m'] = effective
             result['parallax_deg'] = math.degrees(min(measured, geometric))
 
-    # Explicit reference scales: 1 m transverse baseline, 45 deg parallax,
-    # three spatial views, 0.25 m ray residual. Baseline dominates the score;
-    # repeated rays have no multiplicative precision benefit. No sigma is
-    # reported because bbox/attitude/calibration noise is not yet calibrated.
+    # Supported ray diagnostics: median range and detector confidence.
+    supported_rays = [r for j in supported for r in eligible[j]]
+    if supported_rays:
+        result['median_range_m'] = float(np.median([r[6] for r in supported_rays]))
+        confs = [float(r[0].get('det_conf', 1.0)) for r in supported_rays]
+        result['det_confidence'] = float(np.clip(np.median(confs), 0.0, 1.0))
+
+    # Explicit reference scales: 45 deg parallax, 1 m transverse baseline,
+    # 4 m range half-weight (so close-range stereo beats far-field noise),
+    # three spatial views, 0.25 m ray residual, and detector confidence.
+    # Repeated rays still have no multiplicative precision benefit.
     baseline_score = min(result['effective_baseline_m'] / 1.0, 1.0)
     angle = min(result['parallax_deg'], 90.0)
     parallax_score = min(math.sin(math.radians(angle)) / math.sin(math.pi / 4), 1.0)
+    range_score = (1.0 / (1.0 + (result['median_range_m'] / 4.0) ** 2)
+                   if result['median_range_m'] > 0.0 else 0.0)
     view_score = min(result['independent_views'] / 3.0, 1.0)
     consistency = result['support_ratio'] / (1.0 + (result['ray_residual_m'] / 0.25) ** 2)
+    det_conf_score = max(0.05, result['det_confidence']) ** 0.5
     result['localization_quality'] = float(
-        baseline_score ** 0.7 * parallax_score ** 0.2 * view_score ** 0.1 * consistency)
+        (parallax_score ** 0.55)
+        * (baseline_score ** 0.20)
+        * (range_score ** 0.15)
+        * (view_score ** 0.10)
+        * consistency
+        * det_conf_score
+    )
     return result

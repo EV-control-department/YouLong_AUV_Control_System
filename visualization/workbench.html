@@ -607,8 +607,20 @@ let camerasOpen = false;
 let initializedView = false;
 
 // ---------------------------------------------------------------------------
-// Guest / Admin Authentication
+// Guest / Admin Authentication (Cookie + X-WB-Token fallback for HTTP/Tailscale)
 // ---------------------------------------------------------------------------
+const _origFetch = window.fetch.bind(window);
+window.fetch = function(input, init) {
+  const opts = Object.assign({ credentials: 'same-origin' }, init || {});
+  const tok = sessionStorage.getItem('wb_token') || '';
+  if (tok && typeof input === 'string' && input.startsWith('/api/')) {
+    const hdrs = new Headers(opts.headers || {});
+    if (!hdrs.has('X-WB-Token')) hdrs.set('X-WB-Token', tok);
+    opts.headers = hdrs;
+  }
+  return _origFetch(input, opts);
+};
+
 function applyAuthUI() {
   const roleTxt = document.getElementById('auth-role-txt');
   const btn = document.getElementById('btn-auth-toggle');
@@ -685,6 +697,7 @@ async function onAuthButtonClick() {
   try {
     await fetch('/api/auth/logout', { method: 'POST', body: '{}' });
   } catch (_) {}
+  sessionStorage.removeItem('wb_token');
   isAdmin = false;
   applyAuthUI();
   toast('已退出管理员模式，切换回访客只读模式');
@@ -693,7 +706,7 @@ async function onAuthButtonClick() {
 async function submitAuthLogin() {
   const input = document.getElementById('auth-password-input');
   const msg = document.getElementById('auth-msg');
-  const password = input ? input.value : '';
+  const password = (input ? input.value : '').trim();
   try {
     const res = await fetch('/api/auth/login', {
       method: 'POST',
@@ -706,6 +719,7 @@ async function submitAuthLogin() {
       if (input) input.select();
       return;
     }
+    if (data.token) sessionStorage.setItem('wb_token', data.token);
     isAdmin = true;
     applyAuthUI();
     closeAuthModal();
@@ -941,7 +955,8 @@ function _visionStreamName(cam) {
 }
 
 function _gortcStreamUrl(cam) {
-  const host = gortcHost || window.location.hostname || '127.0.0.1';
+  const isLocal = !gortcHost || gortcHost === '127.0.0.1' || gortcHost === 'localhost';
+  const host = isLocal ? (window.location.hostname || '127.0.0.1') : gortcHost;
   const name = encodeURIComponent(_visionStreamName(cam));
   return `http://${host}:${gortcPort}/stream.html?src=${name}&mode=webrtc,mse,hls,mjpeg`;
 }

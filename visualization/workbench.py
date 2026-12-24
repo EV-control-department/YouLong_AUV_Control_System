@@ -1214,6 +1214,9 @@ def make_handler(hub: WorkbenchHub, html_path: Path):
             return
 
         def _get_session_token(self) -> str:
+            hdr_token = (self.headers.get("X-WB-Token") or "").strip()
+            if hdr_token:
+                return hdr_token
             raw_cookie = self.headers.get("Cookie", "")
             if not raw_cookie:
                 return ""
@@ -1489,7 +1492,7 @@ def make_handler(hub: WorkbenchHub, html_path: Path):
                 payload = {}
 
             if parsed.path == "/api/auth/login":
-                pw = str(payload.get("password", ""))
+                pw = str(payload.get("password", "")).strip()
                 if not hmac.compare_digest(pw.encode("utf-8"), admin_password.encode("utf-8")):
                     self._send_json({"ok": False, "message": "密码错误"}, status=403)
                     return
@@ -1497,7 +1500,7 @@ def make_handler(hub: WorkbenchHub, html_path: Path):
                 with auth_lock:
                     admin_sessions.add(token)
                 self._send_json(
-                    {"ok": True, "authenticated": True, "role": "admin"},
+                    {"ok": True, "authenticated": True, "role": "admin", "token": token},
                     extra_headers=[(
                         "Set-Cookie",
                         f"{cookie_name}={token}; HttpOnly; SameSite=Lax; Path=/",

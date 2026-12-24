@@ -150,7 +150,7 @@ def prepare_scenario(
             "flare_yellow": [round(23.0 + rng.uniform(-0.9, 0.9), 2), round(-4.0 + rng.uniform(-0.9, 0.9), 2)],
             "flare_blue": [round(44.0 + rng.uniform(-0.9, 0.9), 2), round(-2.0 + rng.uniform(-0.9, 0.9), 2)],
         }
-        for elem in root.findall(".//static"):
+        for elem in list(root.findall(".//static")) + list(root.findall(".//dynamic")):
             name = elem.get("name", "")
             wt = elem.find("world_transform")
             if wt is None:
@@ -202,6 +202,125 @@ def sweep_stray_nodes() -> None:
             subprocess.run(["pkill", "-KILL", "-f", pattern], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except Exception:
         pass
+
+
+def sync_tasks_priors_to_scene(
+    scn_path: Path,
+    *,
+    seed: Optional[int] = None,
+    prior_noise_scale: float = 1.0,
+) -> dict[str, Any]:
+    """Sync SAUVC finals prior waypoints in tasks.json to the active scenario layout
+    with realistic poolside measurement noise (not exact ground truth).
+
+    Noise ranges (scaled by ``prior_noise_scale``):
+      - pre-gate (``field_navigate`` / ``fallback_gate_y``): ±0.4 m X, ±0.6 m Y
+      - ``approach_blue_drum``: ±1.0 m X/Y (requires visual lock + down align)
+      - ``bump_flare`` (red/yellow/blue): ±0.9 m X/Y (requires visual yaw align)
+      - ``surface_in_square``: ±0.25 m X/Y (within 2×2 m square)
+    """
+    if not scn_path.is_file() or not TASKS_JSON.is_file():
+        return {}
+    if "qualification" in scn_path.name.lower():
+        return {}
+    try:
+        root = ET.parse(scn_path).getroot()
+    except Exception:
+        return {}
+
+    # Detect start origin from robot include (defaults to SAUVC 2027 finals start)
+    sx, sy, syaw_deg = 32.0, 11.7, -90.0
+    for inc in root.findall(".//include"):
+        pos_arg = inc.find("./arg[@name='position']")
+        if pos_arg is not None and pos_arg.get("value"):
+            parts = pos_arg.get("value").split()
+            if len(parts) >= 2:
+                sx, sy = float(parts[0]), float(parts[1])
+        ori_arg = inc.find("./arg[@name='orientation']")
+        if ori_arg is not None and ori_arg.get("value"):
+            parts = ori_arg.get("value").split()
+            if len(parts) >= 3:
+                syaw_deg = float(parts[2]) * 180.0 / 3.141592653589793
+
+    import math
+    rad = math.radians(syaw_deg)
+    c, s = math.cos(rad), math.sin(rad)
+
+    def to_odom(wx: float, wy: float) -> tuple[float, float]:
+        dx, dy = wx - sx, wy - sy
+        return round(c * dx + s * dy, 2), round(-s * dx + c * dy, 2)
+
+    props: dict[str, tuple[float, float]] = {}
+    for elem in list(root.findall(".//static")) + list(root.findall(".//dynamic")):
+        nm = elem.get("name", "")
+        if nm in ("navigation_gate", "drum_01_blue", "flare_red", "flare_yellow", "flare_blue", "square_frame"):
+            wt = elem.find("world_transform")
+            if wt is not None and wt.get("xyz"):
+                xyz = wt.get("xyz").split()
+                if len(xyz) >= 2:
+                    props[nm] = to_odom(float(xyz[0]), float(xyz[1]))
+
+    if not props:
+        return {}
+
+    try:
+        cfg = json.loads(TASKS_JSON.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+    prng = random.Random(900100 + int(seed if seed is not None else 0))
+
+    def jitter(val: float, mag: float) -> float:
+        m = max(0.0, mag * prior_noise_scale)
+        if m <= 1e-6:
+            return round(val, 2)
+        # Keep non-trivial offset (at least 35% of mag) so priors are genuinely imperfect
+        sign = -1.0 if prng.random() < 0.5 else 1.0
+        return round(val + sign * prng.uniform(0.35 * m, m), 2)
+
+    gate_noisy_y = (
+        jitter(props["navigation_gate"][1], 0.65)
+        if "navigation_gate" in props else None
+    )
+
+    updated: dict[str, Any] = {}
+    for t in cfg.get("tasks", []):
+        name = t.get("name", "")
+        p = t.setdefault("params", {})
+        if name == "field_navigate" and "navigation_gate" in props:
+            gx, _ = props["navigation_gate"]
+            p["target_x"] = round(max(4.0, jitter(gx - 3.8, 0.45)), 2)
+            p["target_y"] = gate_noisy_y
+            updated["pre_gate"] = [p["target_x"], p["target_y"]]
+        elif name == "pass_gate" and gate_noisy_y is not None:
+            p["fallback_gate_y"] = gate_noisy_y
+            updated["gate_y"] = gate_noisy_y
+        elif name == "approach_blue_drum" and "drum_01_blue" in props:
+            bx, by = props["drum_01_blue"]
+            p["target_x"], p["target_y"] = jitter(bx, 1.0), jitter(by, 1.0)
+            updated["blue_drum"] = [p["target_x"], p["target_y"]]
+        elif name == "bump_flare":
+            col = str(p.get("flare_color", "")).strip().lower()
+            key = f"flare_{col}"
+            if key in props:
+                fx, fy = props[key]
+                p["target_x"], p["target_y"] = jitter(fx, 0.9), jitter(fy, 0.9)
+                updated[key] = [p["target_x"], p["target_y"]]
+        elif name == "surface_in_square" and "square_frame" in props:
+            qx, qy = props["square_frame"]
+            p["target_x"], p["target_y"] = jitter(qx, 0.25), jitter(qy, 0.25)
+            updated["square_frame"] = [p["target_x"], p["target_y"]]
+
+    payload = json.dumps(cfg, indent=2, ensure_ascii=False) + "\n"
+    TASKS_JSON.write_text(payload, encoding="utf-8")
+    for inst_dir in ("install_foxy", "install"):
+        dst = REPO_ROOT / "workspace_auv" / inst_dir / "uv_task" / "share" / "uv_task" / "config" / "tasks.json"
+        if dst.parent.is_dir() and not dst.is_symlink():
+            try:
+                dst.write_text(payload, encoding="utf-8")
+            except OSError:
+                pass
+    return updated
 
 
 def default_model_path() -> str:
@@ -263,6 +382,9 @@ class SimManager:
                 sweep_stray_nodes()
 
             scn_name, scn_path, info = prepare_scenario(base_scenario, seed=seed, env_name=env_name)
+            synced_priors = sync_tasks_priors_to_scene(scn_path, seed=seed)
+            if synced_priors:
+                info["synced_priors"] = synced_priors
             run_dir = RUNS_ROOT / f"workbench_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
             run_dir.mkdir(parents=True, exist_ok=True)
             log_path = run_dir / "sim_launch.log"
@@ -294,6 +416,8 @@ class SimManager:
                 ]
                 if mdl:
                     launch_args.append(f"perception_model_path:={mdl}")
+                if "sauv2026" in base_scenario.lower():
+                    launch_args.append("perception_down_camera_offset_z:=0.185")
 
             distro = os.environ.get("ROS_DISTRO", "").strip()
             if not distro:

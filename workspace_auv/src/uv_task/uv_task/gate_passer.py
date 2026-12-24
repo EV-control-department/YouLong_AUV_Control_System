@@ -1000,7 +1000,7 @@ class GatePasser:
                 BasicMotion.Goal.SET,
                 [cur_x, filtered_y, fixed_z, fixed_yaw],
                 'yrz',
-                timeout=15.0,
+                timeout=45.0,
             )
             if not ok_lat:
                 self._logger.warn(
@@ -1033,23 +1033,13 @@ class GatePasser:
             self._logger.error(f'GatePasser: bmovex pass-through failed: {msg}')
             return False
 
-        (
-            self._node._cmd_x,
-            self._node._cmd_y,
-            self._node._cmd_z,
-            self._node._cmd_yaw,
-        ) = _apply_body_delta(
-            self._node._cmd_x,
-            self._node._cmd_y,
-            self._node._cmd_z,
-            self._node._cmd_yaw,
-            pass_dx,
-            0.0,
-            0.0,
-            0.0,
-        )
+        actual_x, actual_y = self._current_xy()
+        self._node._cmd_x = actual_x
+        self._node._cmd_y = actual_y
+        self._node._cmd_z = fixed_z
+        self._node._cmd_yaw = fixed_yaw
         self._logger.info(
-            f'GatePasser: gate passed! cmd_pose=('
+            f'GatePasser: gate passed! actual_pose=('
             f'{self._node._cmd_x:.2f}, {self._node._cmd_y:.2f}, '
             f'{self._node._cmd_z:.2f}, yaw={self._node._cmd_yaw:.1f}°)'
         )
@@ -1103,25 +1093,28 @@ class GatePasser:
         # 阶段 B：朝估算门中心转向并小步推进（纯几何方位 + 卡尔曼估计，非像素 PID）
         for step_idx in range(self._smooth_advance_max_steps):
             if self._is_cancelled():
-                return False, cur_x, max(0.0, cur_x - start_x)
+                actual_x, actual_y = self._current_xy()
+                self._node._cmd_x, self._node._cmd_y = actual_x, actual_y
+                return False, actual_x, max(0.0, actual_x - start_x)
             self._update_filter_from_stereo()
             est = self._target_filter.estimate
             if est is None:
                 break
+            actual_x, actual_y = self._current_xy()
             est_x, est_y = est[0], est[1]
-            dist_x = est_x - cur_x
+            dist_x = est_x - actual_x
             if dist_x <= self._smooth_transition_dist_m:
                 self._logger.info(
                     f'GatePasser: reached transition zone (dx={dist_x:.2f}m '
                     f'<= {self._smooth_transition_dist_m:.2f}m), blending to gate yaw'
                 )
                 break
-            bearing = _wrap_angle_deg(math.degrees(math.atan2(est_y - cur_y, dist_x)))
+            bearing = _wrap_angle_deg(math.degrees(math.atan2(est_y - actual_y, dist_x)))
             bearing = max(-self._smooth_max_bearing_deg, min(self._smooth_max_bearing_deg, bearing))
             step_dx = min(self._smooth_advance_step_m, dist_x - self._smooth_transition_dist_m)
             bearing_rad = math.radians(bearing)
-            next_x = cur_x + step_dx * math.cos(bearing_rad)
-            next_y = cur_y + step_dx * math.sin(bearing_rad)
+            next_x = actual_x + step_dx * math.cos(bearing_rad)
+            next_y = actual_y + step_dx * math.sin(bearing_rad)
             ok, msg = self._node._send_action_goal(
                 BasicMotion.Goal.SET,
                 [next_x, next_y, fixed_z, bearing],
@@ -1135,31 +1128,35 @@ class GatePasser:
                     f'GatePasser: smooth advance step {step_idx + 1} failed: {msg}'
                 )
                 break
-            self._node._cmd_x = next_x
-            self._node._cmd_y = next_y
+            # update_only=True does not wait for arrival: keep _cmd_* synced to
+            # real pose so advance_offset and BMOVE never subtract phantom motion.
             self._node._cmd_yaw = bearing
-            cur_x, cur_y, cur_yaw = next_x, next_y, bearing
+            cur_x, cur_y, cur_yaw = actual_x, actual_y, bearing
             if self._smooth_blend_interval_s > 0.0:
                 self._sleep(self._smooth_blend_interval_s)
 
         # 阶段 C：一边横移到估算门 y，一边平滑旋转到穿门预备 yaw（默认 0°）
-        blend_start_y = cur_y
+        actual_x, actual_y = self._current_xy()
+        blend_start_y = actual_y
         blend_start_yaw = cur_yaw
         yaw_delta = _wrap_angle_deg(target_yaw - blend_start_yaw)
         for k in range(1, self._smooth_blend_steps + 1):
             if self._is_cancelled():
-                return False, cur_x, max(0.0, cur_x - start_x)
+                actual_x, actual_y = self._current_xy()
+                self._node._cmd_x, self._node._cmd_y = actual_x, actual_y
+                return False, actual_x, max(0.0, actual_x - start_x)
             self._update_filter_from_stereo()
             est = self._target_filter.estimate
             if est is None:
                 break
+            actual_x, actual_y = self._current_xy()
             est_x, est_y = est[0], est[1]
             frac = float(k) / float(self._smooth_blend_steps)
             blend_y = blend_start_y + frac * (est_y - blend_start_y)
             blend_yaw = _wrap_angle_deg(blend_start_yaw + frac * yaw_delta)
             ok, msg = self._node._send_action_goal(
                 BasicMotion.Goal.SET,
-                [cur_x, blend_y, fixed_z, blend_yaw],
+                [actual_x, blend_y, fixed_z, blend_yaw],
                 'yrz',
                 timeout=self._smooth_step_timeout,
                 quiet=True,
@@ -1168,18 +1165,20 @@ class GatePasser:
             if not ok:
                 self._logger.warn(f'GatePasser: smooth blend step {k} failed: {msg}')
                 break
-            self._node._cmd_y = blend_y
             self._node._cmd_yaw = blend_yaw
-            cur_y, cur_yaw = blend_y, blend_yaw
+            cur_x, cur_y, cur_yaw = actual_x, actual_y, blend_yaw
             if self._smooth_blend_interval_s > 0.0:
                 self._sleep(self._smooth_blend_interval_s)
 
-        advance_offset = max(0.0, cur_x - start_x)
+        actual_x, actual_y = self._current_xy()
+        self._node._cmd_x = actual_x
+        self._node._cmd_y = actual_y
+        advance_offset = max(0.0, actual_x - start_x)
         self._logger.info(
-            f'GatePasser: smooth approach done -> pose=({cur_x:.2f}, {cur_y:.2f}, '
+            f'GatePasser: smooth approach done -> actual_pose=({actual_x:.2f}, {actual_y:.2f}, '
             f'yaw={cur_yaw:.1f}°), advance_offset={advance_offset:.2f}m'
         )
-        return True, cur_x, advance_offset
+        return True, actual_x, advance_offset
 
     # ── 主执行入口 ─────────────────────────────────────────────────────────
 
