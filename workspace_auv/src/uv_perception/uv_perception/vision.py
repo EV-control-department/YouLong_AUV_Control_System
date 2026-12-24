@@ -654,13 +654,15 @@ class VisionNode(Node):
             self.pub_det[ch] = self.create_publisher(DetectionArray, f'/perception/detection/{ch}', 10)
             self.pub_line[ch] = self.create_publisher(LineState, f'/perception/line/{ch}', 10)
 
-        # ── ArUco detection (迁移自仿真节点，仅当前视相机激活时启用) ──────────────
+        # ── ArUco detection (DICT_4X4_50 6x6 含黑边，兼容 ID 0..5) ─────────
         self._aruco_detector = None
+        self._apriltag_detector = None
         self._aruco_lock = threading.Lock()
         self._aruco_frames = None
         self._aruco_stop = threading.Event()
         self._aruco_thread = None
         self._aruco_pub = None
+        self._apriltag_pub = None
         if 'front' in active_cams:
             try:
                 aruco = getattr(cv2, 'aruco')
@@ -669,32 +671,51 @@ class VisionNode(Node):
                 self._aruco_detector = aruco.ArucoDetector(aruco_dict, aruco_params)
             except (AttributeError, cv2.error) as e:
                 self.get_logger().warn(f'OpenCV ArUco unavailable, marker detection disabled: {e}')
+            try:
+                aruco = getattr(cv2, 'aruco')
+                at_dict = aruco.getPredefinedDictionary(aruco.DICT_4X4_50)
+                at_params = aruco.DetectorParameters()
+                self._apriltag_detector = aruco.ArucoDetector(at_dict, at_params)
+            except (AttributeError, cv2.error) as e:
+                self.get_logger().warn(f'OpenCV ArUco 4x4_50 unavailable: {e}')
             self._aruco_pub = self.create_publisher(Int32MultiArray, '/perception/aruco/ids', 10)
-            if self._aruco_detector is not None:
+            self._apriltag_pub = self.create_publisher(Int32MultiArray, '/perception/apriltag/ids', 10)
+            if self._aruco_detector is not None or self._apriltag_detector is not None:
                 self._aruco_thread = threading.Thread(target=self._aruco_loop, daemon=True)
                 self._aruco_thread.start()
         else:
-            self.get_logger().warn('ArUco detection disabled (no front camera)')
+            self.get_logger().warn('ArUco/AprilTag detection disabled (no front camera)')
 
     def _aruco_loop(self):
-        """Background thread: detect ArUco markers on front camera halves."""
+        """Background thread: detect ArUco & AprilTag 36h11 markers on front camera halves."""
         while rclpy.ok() and not self._aruco_stop.is_set():
             with self._aruco_lock:
                 frames = self._aruco_frames
                 self._aruco_frames = None
             if frames is not None:
                 try:
-                    all_ids = set()
-                    for img in frames:
-                        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-                        _, ids, _ = self._aruco_detector.detectMarkers(gray)
-                        if ids is not None:
-                            all_ids.update(int(m) for m in ids.flatten() if 1 <= int(m) <= 6)
-                    msg = Int32MultiArray()
-                    msg.data = sorted(all_ids)
-                    self._aruco_pub.publish(msg)
+                    grays = [cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) for img in frames]
+                    if self._aruco_detector is not None:
+                        all_ids = set()
+                        for gray in grays:
+                            _, ids, _ = self._aruco_detector.detectMarkers(gray)
+                            if ids is not None:
+                                all_ids.update(int(m) for m in ids.flatten() if 0 <= int(m) <= 6)
+                        msg = Int32MultiArray()
+                        msg.data = sorted(all_ids)
+                        self._aruco_pub.publish(msg)
+                    if self._apriltag_detector is not None:
+                        at_ids = set()
+                        for gray in grays:
+                            _, ids, _ = self._apriltag_detector.detectMarkers(gray)
+                            if ids is not None:
+                                at_ids.update(int(m) for m in ids.flatten() if 0 <= int(m) <= 5)
+                        if at_ids:
+                            at_msg = Int32MultiArray()
+                            at_msg.data = sorted(at_ids)
+                            self._apriltag_pub.publish(at_msg)
                 except Exception as e:
-                    self.get_logger().warn(f'ArUco detection error: {e}')
+                    self.get_logger().warn(f'ArUco/AprilTag detection error: {e}')
             self._aruco_stop.wait(0.05)  # ~20 Hz
 
     def _start_mjpeg_server(self):
@@ -1107,8 +1128,12 @@ class VisionNode(Node):
             left_img = cv_img[:, :mid]
             right_img = cv_img[:, mid:]
 
-        # 提供给 ArUco 线程（上一帧未被消费时跳过整图拷贝）
-        if camera == 'front' and self._aruco_detector is not None and self._aruco_frames is None:
+        # 提供给 ArUco / AprilTag 线程（上一帧未被消费时跳过整图拷贝）
+        if (
+            camera == 'front'
+            and (self._aruco_detector is not None or self._apriltag_detector is not None)
+            and self._aruco_frames is None
+        ):
             with self._aruco_lock:
                 if self._aruco_frames is None:
                     self._aruco_frames = (left_img.copy(), right_img.copy())

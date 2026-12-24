@@ -24,7 +24,7 @@ from ament_index_python.packages import get_package_share_directory
 from rclpy.action import ActionClient, ActionServer, CancelResponse, GoalResponse
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
-from std_msgs.msg import String, UInt8
+from std_msgs.msg import Int32MultiArray, String, UInt8
 from sensor_msgs.msg import Image
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from uv_task.alignment import align_down
@@ -38,6 +38,7 @@ from uv_msgs.msg import DetectionArray, ObjectPositionArray, PoseInfo, TaskStatu
 from uv_msgs.srv import ExecTask, RunTask
 
 from uv_task.arrow_surfacer import ArrowSurfacer
+from uv_task.apriltag_order_reader import AprilTagOrderReader
 from uv_task.drum_approacher import DrumApproacher
 from uv_task.flare_bumper import FlareBumper
 from uv_task.qualification_gate import QualificationGatePasser
@@ -312,6 +313,7 @@ class TaskRunnerNode(Node):
             'field_navigate': self._task_field_navigate,
             'dive_calibrate': self._task_dive_calibrate,
             'pass_gate': self._task_pass_gate,
+            'read_apriltag_order': self._task_read_apriltag_order,
             'approach_blue_drum': self._task_approach_blue_drum,
             'bump_flare': self._task_bump_flare,
             'pass_qualification_gate': self._task_pass_qualification_gate,
@@ -334,6 +336,13 @@ class TaskRunnerNode(Node):
         self._tracked_objects: tuple[float, list] | None = None
         self.create_subscription(
             ObjectPositionArray, '/perception/objects', self._objects_cb, 10)
+        self._apriltag_lock = threading.Lock()
+        self._apriltag_seq = 0
+        self._apriltag_ids: list[int] = []
+        self.create_subscription(
+            Int32MultiArray, '/perception/apriltag/ids', self._apriltag_cb, 10)
+        self.create_subscription(
+            Int32MultiArray, '/perception/aruco/ids', self._apriltag_cb, 10)
 
         self._alignment_image_size=None
         self.create_subscription(Image,'/auv/down_cam/stitched',self._alignment_image_cb,qos_profile_sensor_data)
@@ -354,6 +363,10 @@ class TaskRunnerNode(Node):
         )
         self.pub_class_priors = self.create_publisher(
             String, '/perception/class_priors', priors_qos)
+        self.pub_mission_state = self.create_publisher(
+            String, '/task/state', priors_qos)
+        self._mission_state_lock = threading.Lock()
+        self.mission_state: dict = self._empty_mission_state()
         self.pub_servo = self.create_publisher(ZitServo, '/zit6/cmd/servo', 10)
         self.servo_targets = None
         self.create_subscription(ZitServoState, '/zit6/state/servo',
@@ -934,11 +947,53 @@ class TaskRunnerNode(Node):
     # Task execution
     # ========================================================================
 
+    @staticmethod
+    def _empty_mission_state() -> dict:
+        return {
+            'gate_passed': False,
+            'apriltag_id': None,
+            'flare_order': None,
+            'dropped_drum_odom': None,
+            'dropped_drum_color': None,
+            'ball_reacquired': False,
+        }
+
+    def reset_mission_state(self) -> None:
+        with self._mission_state_lock:
+            self.mission_state = self._empty_mission_state()
+        self._publish_mission_state()
+
+    def update_mission_state(self, **kwargs) -> dict:
+        with self._mission_state_lock:
+            self.mission_state.update(kwargs)
+            snapshot = dict(self.mission_state)
+        self.get_logger().info(f'[BLACKBOARD] updated {kwargs} -> {snapshot}')
+        self._publish_mission_state(snapshot)
+        return snapshot
+
+    def _publish_mission_state(self, snapshot: dict | None = None) -> None:
+        if snapshot is None:
+            with self._mission_state_lock:
+                snapshot = dict(self.mission_state)
+        msg = String()
+        msg.data = json.dumps(snapshot, ensure_ascii=False)
+        self.pub_mission_state.publish(msg)
+
+    def _apriltag_cb(self, msg: Int32MultiArray) -> None:
+        with self._apriltag_lock:
+            self._apriltag_seq += 1
+            self._apriltag_ids = [int(v) for v in msg.data]
+
+    def get_latest_apriltag(self) -> tuple[int, list[int]]:
+        with self._apriltag_lock:
+            return self._apriltag_seq, list(self._apriltag_ids)
+
     def run_task_list(self):
         """Execute all tasks sequentially."""
         self.running = True
         self.stopped = False
         self.current_index = 0
+        self.reset_mission_state()
         total = len(self.tasks)
         self.get_logger().info(f'=== Task list started ({total} tasks) ===')
 
@@ -1697,9 +1752,17 @@ class TaskRunnerNode(Node):
         """执行 SAUVC 找门+对准+穿门任务 — 创建 GatePasser 子对象并运行。"""
         passer = GatePasser(self, p)
         try:
-            return passer.execute()
+            ok = passer.execute()
+            if ok:
+                self.update_mission_state(gate_passed=True)
+            return ok
         finally:
             passer.destroy()
+
+    def _task_read_apriltag_order(self, p: dict) -> bool:
+        """执行 SAUVC 过门后回看出发框 AprilTag 36h11 读取撞杆顺序任务。"""
+        reader = AprilTagOrderReader(self, p)
+        return reader.execute()
 
     def _task_approach_blue_drum(self, p: dict) -> bool:
         """执行 SAUVC 蓝桶接近+Yaw对准+防撞抬升任务 — 创建 DrumApproacher 子对象并运行。"""
@@ -1710,8 +1773,29 @@ class TaskRunnerNode(Node):
             approacher.destroy()
 
     def _task_bump_flare(self, p: dict) -> bool:
-        """执行 SAUVC 单色立标撞击任务 — 创建 FlareBumper 子对象并运行。"""
-        bumper = FlareBumper(self, p)
+        """执行 SAUVC 单色立标撞击任务 — 若配置 order_index 则从黑板 flare_order 动态选色。"""
+        eff = dict(p)
+        order_idx = eff.get('order_index')
+        if order_idx is not None:
+            with self._mission_state_lock:
+                order = self.mission_state.get('flare_order')
+            if isinstance(order, (list, tuple)) and 0 <= int(order_idx) < len(order):
+                color = str(order[int(order_idx)]).strip().lower()
+                eff['flare_color'] = color
+                targets = eff.get('flare_targets') or {}
+                if color in targets and isinstance(targets[color], dict):
+                    tinfo = targets[color]
+                    if 'flare_class_id' in tinfo:
+                        eff['flare_class_id'] = int(tinfo['flare_class_id'])
+                    if 'target_x' in tinfo:
+                        eff['target_x'] = float(tinfo['target_x'])
+                    if 'target_y' in tinfo:
+                        eff['target_y'] = float(tinfo['target_y'])
+                self.get_logger().info(
+                    f'[BLACKBOARD] bump_flare order_index={order_idx} -> color={color} '
+                    f'(cid={eff.get("flare_class_id")}, preset=({eff.get("target_x")}, {eff.get("target_y")}))'
+                )
+        bumper = FlareBumper(self, eff)
         try:
             return bumper.execute()
         finally:
@@ -2277,6 +2361,13 @@ class TaskRunnerNode(Node):
                 time.sleep(min(0.1, max(0.01, next_event - elapsed)))
             if not servo_reset_done and not self.stopped:
                 self.set_servo(reset_angle, 'reset dropper servo', servo_id)
+        drop_xy = getattr(self, '_last_align_target_xy', None)
+        if drop_xy is None:
+            drop_xy = (float(self._cmd_x), float(self._cmd_y))
+        self.update_mission_state(
+            dropped_drum_odom=[round(float(drop_xy[0]), 3), round(float(drop_xy[1]), 3)],
+            dropped_drum_color='blue' if align_cid == 0 else f'cid_{align_cid}',
+        )
         return True
 
     def _task_take_water_sample(self, p: dict) -> bool:

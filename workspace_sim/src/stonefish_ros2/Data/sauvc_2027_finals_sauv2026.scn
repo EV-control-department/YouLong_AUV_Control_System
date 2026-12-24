@@ -98,6 +98,12 @@
     <look name="sauvc_palette" rgb="1 1 1" roughness="0.38" metalness="0" texture="sauvc_2027/textures/palette.png" />
     <look name="sauvc_pool_floor" rgb="1 1 1" roughness="0.3" metalness="0" texture="sauvc_2027/textures/pool_floor.png" />
     <look name="sauvc_pool_tile" rgb="1 1 1" roughness="0.3" metalness="0" texture="sauvc_2027/textures/pool_tile.png" />
+    <look name="sauvc_apriltag_0" rgb="1 1 1" roughness="0.6" metalness="0" texture="sauvc_2027/textures/aruco_4x4_50_0.png" />
+    <look name="sauvc_apriltag_1" rgb="1 1 1" roughness="0.6" metalness="0" texture="sauvc_2027/textures/aruco_4x4_50_1.png" />
+    <look name="sauvc_apriltag_2" rgb="1 1 1" roughness="0.6" metalness="0" texture="sauvc_2027/textures/aruco_4x4_50_2.png" />
+    <look name="sauvc_apriltag_3" rgb="1 1 1" roughness="0.6" metalness="0" texture="sauvc_2027/textures/aruco_4x4_50_3.png" />
+    <look name="sauvc_apriltag_4" rgb="1 1 1" roughness="0.6" metalness="0" texture="sauvc_2027/textures/aruco_4x4_50_4.png" />
+    <look name="sauvc_apriltag_5" rgb="1 1 1" roughness="0.6" metalness="0" texture="sauvc_2027/textures/aruco_4x4_50_5.png" />
     <look name="sauvc_white" rgb="0.91 0.94 0.94" roughness=".32" />
     <look name="sauv_foam_yellow" rgb="0.89 0.63 0.09" roughness="0.75" metalness="0.0" />
     <look name="sauv_white" rgb="0.93 0.93 0.90" roughness="0.45" metalness="0.0" />
@@ -346,6 +352,19 @@
     <material name="sauvc_PVC" />
     <look name="sauvc_palette" />
     <world_transform xyz="32 11.7 0" rpy="0 0 0" />
+  </static>
+  <static name="apriltag_order_board" type="model">
+    <physical>
+      <mesh filename="sauvc_2027/meshes/apriltag_board.obj" scale="1" convex="true" />
+      <origin xyz="0 0 0" rpy="0 0 0" />
+    </physical>
+    <visual>
+      <mesh filename="sauvc_2027/meshes/apriltag_board.obj" scale="1" />
+      <origin xyz="0 0 0" rpy="0 0 0" />
+    </visual>
+    <material name="sauvc_PVC" />
+    <look name="sauvc_apriltag_0" />
+    <world_transform xyz="32 11.2 1.15" rpy="0 0 0" />
   </static>
   <static name="square_frame" type="model">
     <physical>

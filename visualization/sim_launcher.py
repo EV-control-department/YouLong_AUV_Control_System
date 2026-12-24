@@ -150,6 +150,15 @@ def prepare_scenario(
             "flare_yellow": [round(23.0 + rng.uniform(-0.9, 0.9), 2), round(-4.0 + rng.uniform(-0.9, 0.9), 2)],
             "flare_blue": [round(44.0 + rng.uniform(-0.9, 0.9), 2), round(-2.0 + rng.uniform(-0.9, 0.9), 2)],
         }
+        apriltag_orders = {
+            0: ["red", "yellow", "blue"],
+            1: ["red", "blue", "yellow"],
+            2: ["yellow", "red", "blue"],
+            3: ["yellow", "blue", "red"],
+            4: ["blue", "red", "yellow"],
+            5: ["blue", "yellow", "red"],
+        }
+        apriltag_id = rng.randrange(6)
         for elem in list(root.findall(".//static")) + list(root.findall(".//dynamic")):
             name = elem.get("name", "")
             wt = elem.find("world_transform")
@@ -165,7 +174,18 @@ def prepare_scenario(
             elif name in flares:
                 fx, fy = flares[name]
                 wt.set("xyz", f"{fx} {fy} {xyz[2]}")
-        info.update({"gate": [gate_x, gate_y], "orange": [orange_x, orange_y], "blue_drum": [blue_x, -10.0], "flares": flares})
+            elif name == "apriltag_order_board":
+                look = elem.find("look")
+                if look is not None:
+                    look.set("name", f"sauvc_apriltag_{apriltag_id}")
+        info.update({
+            "gate": [gate_x, gate_y],
+            "orange": [orange_x, orange_y],
+            "blue_drum": [blue_x, -10.0],
+            "flares": flares,
+            "apriltag_id": apriltag_id,
+            "flare_order": apriltag_orders[apriltag_id],
+        })
 
     if env_cfg:
         water = root.find(".//ocean/water")
@@ -284,6 +304,25 @@ def sync_tasks_priors_to_scene(
     )
 
     updated: dict[str, Any] = {}
+    flare_class_ids = {"blue": 1, "red": 5, "yellow": 7}
+    flare_targets_noisy: dict[str, dict[str, Any]] = {}
+    for col, cid in flare_class_ids.items():
+        key = f"flare_{col}"
+        if key in props:
+            fx, fy = props[key]
+            nx, ny = jitter(fx, 0.9), jitter(fy, 0.9)
+            flare_targets_noisy[col] = {
+                "flare_class_id": cid,
+                "target_x": nx,
+                "target_y": ny,
+            }
+            updated[key] = [nx, ny]
+
+    orange_noisy = None
+    if "orange_obstacle" in props:
+        ox, oy = props["orange_obstacle"]
+        orange_noisy = (jitter(ox, 0.5), jitter(oy, 0.5))
+
     for t in cfg.get("tasks", []):
         name = t.get("name", "")
         p = t.setdefault("params", {})
@@ -295,17 +334,22 @@ def sync_tasks_priors_to_scene(
         elif name == "pass_gate" and gate_noisy_y is not None:
             p["fallback_gate_y"] = gate_noisy_y
             updated["gate_y"] = gate_noisy_y
+        elif name == "read_apriltag_order":
+            if orange_noisy is not None:
+                p["orange_flag_x"] = orange_noisy[0]
+                p["orange_flag_y"] = orange_noisy[1]
+            updated["apriltag_target"] = [p.get("tag_x", 0.4), p.get("tag_y", 0.0)]
         elif name == "approach_blue_drum" and "drum_01_blue" in props:
             bx, by = props["drum_01_blue"]
             p["target_x"], p["target_y"] = jitter(bx, 1.0), jitter(by, 1.0)
             updated["blue_drum"] = [p["target_x"], p["target_y"]]
         elif name == "bump_flare":
+            if flare_targets_noisy:
+                p["flare_targets"] = flare_targets_noisy
             col = str(p.get("flare_color", "")).strip().lower()
-            key = f"flare_{col}"
-            if key in props:
-                fx, fy = props[key]
-                p["target_x"], p["target_y"] = jitter(fx, 0.9), jitter(fy, 0.9)
-                updated[key] = [p["target_x"], p["target_y"]]
+            if col in flare_targets_noisy:
+                ft = flare_targets_noisy[col]
+                p["target_x"], p["target_y"] = ft["target_x"], ft["target_y"]
         elif name == "surface_in_square" and "square_frame" in props:
             qx, qy = props["square_frame"]
             p["target_x"], p["target_y"] = jitter(qx, 0.25), jitter(qy, 0.25)

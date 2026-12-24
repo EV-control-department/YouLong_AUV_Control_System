@@ -1,0 +1,333 @@
+"""SAUVC 2027 过门后回看出发框水下 AprilTag 36h11 读取撞杆顺序任务。
+
+所有可调参数集中在文件顶部并可通过 ``tasks.json`` 覆盖：
+- 合法性依据：SAUVC 2027 Rulebook v2027.4.1 §9.4 & §10.4（出发框内允许放置 ≤42 kg
+  水下通信设备；Navigation 成功后由裁判告知 R-Y-B 排列，再下放对应 AprilTag 牌）。
+- 路线策略：
+  1. 过门后短暂等待 ``pre_wait_s``（实机给裁判放牌时间）；
+  2. 调至 ``search_depth``（默认 0.85 m，DVL 安全区且正对水下牌）；
+  3. 原地掉头面向出发框 AprilTag（``tag_x, tag_y``，默认 ``(0.4, 0.0)``），原地先看
+     ``in_place_wait_s`` 秒；
+  4. 若远距浑水未看清，沿**远离橘黄旗的安全走廊**（避开 4~8 m 橘黄旗 ``orange_flag_x/y``
+     至少 ``orange_clearance_m``）边面向 AprilTag 边向 ``stop_x`` 靠近；
+  5. 任意时刻连续/累计命中 ``min_hits`` 帧同一合法 ID（0~5）即刻刹停，写入
+     ``node.mission_state`` 黑板（``apriltag_id`` & ``flare_order``）并返回 True；
+  6. 超时仍未识别时优雅降级写入 ``default_order``（默认 ``['red','yellow','blue']``），
+     不阻塞后续投球与撞杆。
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+import math
+import time
+from typing import TYPE_CHECKING
+
+from uv_msgs.action import BasicMotion
+
+if TYPE_CHECKING:
+    from .task_runner import TaskRunnerNode
+
+
+# ── AprilTag 36h11 ID (0~5) → 撞杆顺序映射 ──────────────────────────────────
+APRILTAG_FLARE_ORDERS: dict[int, list[str]] = {
+    0: ['red', 'yellow', 'blue'],
+    1: ['red', 'blue', 'yellow'],
+    2: ['yellow', 'red', 'blue'],
+    3: ['yellow', 'blue', 'red'],
+    4: ['blue', 'red', 'yellow'],
+    5: ['blue', 'yellow', 'red'],
+}
+
+# ── 默认可调参数（可通过 tasks.json params 覆盖）─────────────────────────────
+_TAG_X = 0.4                    # AprilTag 牌 odom X (m) — 出发框水下正下方
+_TAG_Y = 0.0                    # AprilTag 牌 odom Y (m)
+_SEARCH_DEPTH = 0.85            # 巡航与读牌深度 (odom m, 匹配 map_z≈1.15m 牌心)
+_PRE_WAIT_S = 2.0               # 过门后等待放牌时间 (s；实机可调至 10~15s)
+_IN_PLACE_WAIT_S = 2.0          # 掉头后先在门附近原地观察时长 (s)
+_STOP_X = 2.8                   # 最远回游停止 X (m，不需游回 0m；640x480 下 3~4m 可清晰解码)
+_TIMEOUT_S = 120.0              # 总读牌超时 (s)
+_MIN_HITS = 3                   # 同一 ID 最少投票确认帧数
+_RETURN_MODE = 'repass_center'  # 返程避门策略：'repass_center'（原地 180° 沿门中线直穿回）| 'bypass_side'（先横移绕门再回）
+_REPASS_CLEAR_DIST_M = 2.8      # 'repass_center' 模式下先锁死 gate_y 直线穿回多少米确保完全过门
+_BYPASS_SIDE_OFFSET_M = 2.2     # 'bypass_side' 模式下先横移离开门柱的横向距离 (m)
+_ORANGE_FLAG_X = 5.2            # 橘黄旗先验 odom X (m)
+_ORANGE_FLAG_Y = -4.0           # 橘黄旗先验 odom Y (m)
+_ORANGE_CLEARANCE_M = 2.6       # 与橘黄旗的安全横向避让距离 (m)
+_ADVANCE_STEP_M = 0.70          # 流式靠近每步前瞻量 (m)
+_STEP_PERIOD_S = 0.12           # 主循环周期 (s)
+_TURN_TIMEOUT_S = 18.0          # 原地转向超时 (s)
+_SCAN_ANGLE_DEG = 22.0          # 抵达 stop_x 仍未看到时的左右微扫角 (deg)
+_DEFAULT_ORDER = ('red', 'yellow', 'blue')
+
+
+def _wrap_deg(a: float) -> float:
+    return (a + 180.0) % 360.0 - 180.0
+
+
+def decode_apriltag_order(tag_id: int) -> list[str] | None:
+    """将 AprilTag 36h11 ID (0~5) 解码为撞杆颜色顺序列表。"""
+    order = APRILTAG_FLARE_ORDERS.get(int(tag_id))
+    return list(order) if order is not None else None
+
+
+class AprilTagOrderReader:
+    """SAUVC 2027 过门后回看出发框 AprilTag 并写入任务黑板。"""
+
+    def __init__(self, node: TaskRunnerNode, params: dict):
+        self._node = node
+        self._logger = node.get_logger()
+        self._p = dict(params or {})
+
+        self._tag_x = float(self._p.get('tag_x', _TAG_X))
+        self._tag_y = float(self._p.get('tag_y', _TAG_Y))
+        self._search_depth = float(self._p.get('search_depth', _SEARCH_DEPTH))
+        self._pre_wait_s = max(0.0, float(self._p.get('pre_wait_s', _PRE_WAIT_S)))
+        self._in_place_wait_s = max(0.0, float(self._p.get('in_place_wait_s', _IN_PLACE_WAIT_S)))
+        self._stop_x = max(1.2, float(self._p.get('stop_x', _STOP_X)))
+        self._timeout_s = max(8.0, float(self._p.get('timeout_s', _TIMEOUT_S)))
+        self._min_hits = max(1, int(self._p.get('min_hits', _MIN_HITS)))
+        self._return_mode = str(self._p.get('return_mode', _RETURN_MODE)).strip().lower()
+        self._repass_clear_dist_m = max(1.5, float(self._p.get('repass_clear_dist_m', _REPASS_CLEAR_DIST_M)))
+        self._bypass_side_offset_m = max(1.5, float(self._p.get('bypass_side_offset_m', _BYPASS_SIDE_OFFSET_M)))
+        self._orange_x = float(self._p.get('orange_flag_x', _ORANGE_FLAG_X))
+        self._orange_y = float(self._p.get('orange_flag_y', _ORANGE_FLAG_Y))
+        self._orange_clearance = max(1.5, float(self._p.get('orange_clearance_m', _ORANGE_CLEARANCE_M)))
+        self._advance_step = max(0.25, float(self._p.get('advance_step_m', _ADVANCE_STEP_M)))
+        self._step_period = max(0.05, float(self._p.get('step_period_s', _STEP_PERIOD_S)))
+        self._turn_timeout = max(5.0, float(self._p.get('turn_timeout_s', _TURN_TIMEOUT_S)))
+        self._scan_angle = max(5.0, float(self._p.get('scan_angle_deg', _SCAN_ANGLE_DEG)))
+
+        raw_default = self._p.get('default_order', list(_DEFAULT_ORDER))
+        if isinstance(raw_default, (list, tuple)) and len(raw_default) == 3:
+            self._default_order = [str(c).lower() for c in raw_default]
+        else:
+            self._default_order = list(_DEFAULT_ORDER)
+
+        self._votes: Counter[int] = Counter()
+        self._last_seen_seq = -1
+
+    def _is_cancelled(self) -> bool:
+        return bool(getattr(self._node, 'stopped', False))
+
+    def _current_pose_xyzyaw(self) -> tuple[float, float, float, float]:
+        p = getattr(self._node, '_robot_pose', None)
+        if p is not None and len(p) >= 4:
+            return float(p[0]), float(p[1]), float(p[2]), float(p[3])
+        return (
+            float(self._node._cmd_x),
+            float(self._node._cmd_y),
+            float(self._node._cmd_z),
+            float(self._node._cmd_yaw),
+        )
+
+    def _poll_tag_vote(self) -> int | None:
+        """读取最新 /perception/apriltag/ids 投票；达到 min_hits 返回 confirmed ID。"""
+        seq, ids = self._node.get_latest_apriltag()
+        if seq <= self._last_seen_seq or not ids:
+            return None
+        self._last_seen_seq = seq
+        for raw_id in ids:
+            tid = int(raw_id)
+            if tid in APRILTAG_FLARE_ORDERS:
+                self._votes[tid] += 1
+                if self._votes[tid] >= self._min_hits:
+                    return tid
+        return None
+
+    def _choose_safe_corridor_y(self, cur_y: float) -> float:
+        """选择远离橘黄旗的回看走廊 Y，避免 4~8m 区域擦碰（碰橘旗即 Abort！）。"""
+        # 若橘黄旗在 tag_y 左侧（y < tag_y），优先走 y >= max(tag_y, orange_y + clearance)
+        if self._orange_y <= self._tag_y:
+            safe_y = max(self._tag_y, self._orange_y + self._orange_clearance)
+        else:
+            safe_y = min(self._tag_y, self._orange_y - self._orange_clearance)
+        # 若当前位姿在更安全的一侧，就近沿当前通道微调即可
+        if abs(cur_y - self._orange_y) >= self._orange_clearance:
+            return self._tag_y if abs(self._tag_y - self._orange_y) >= self._orange_clearance else safe_y
+        return safe_y
+
+    def _turn_to_tag(self, target_yaw: float) -> None:
+        cx, cy, _, _ = self._current_pose_xyzyaw()
+        ok, _ = self._node._send_action_goal(
+            BasicMotion.Goal.SET,
+            [cx, cy, self._search_depth, target_yaw],
+            'zrz',
+            timeout=self._turn_timeout,
+        )
+        if ok:
+            self._node._cmd_z = self._search_depth
+            self._node._cmd_yaw = target_yaw
+
+    def _finish_with_tag(self, tag_id: int | None, reason: str) -> bool:
+        self._node._send_action_goal(
+            BasicMotion.Goal.STAY, [0.0, 0.0, 0.0, 0.0], '', timeout=2.0, quiet=True
+        )
+        cx, cy, _, cyaw = self._current_pose_xyzyaw()
+        self._node._cmd_x, self._node._cmd_y, self._node._cmd_yaw = cx, cy, cyaw
+        if tag_id is not None and tag_id in APRILTAG_FLARE_ORDERS:
+            order = list(APRILTAG_FLARE_ORDERS[tag_id])
+            self._node.update_mission_state(apriltag_id=tag_id, flare_order=order)
+            self._logger.info(
+                f'AprilTagOrderReader: CONFIRMED tag_id={tag_id} -> flare_order={order} '
+                f'({reason}, votes={dict(self._votes)})'
+            )
+            return True
+        self._node.update_mission_state(apriltag_id=None, flare_order=list(self._default_order))
+        self._logger.warn(
+            f'AprilTagOrderReader: tag not confirmed ({reason}, votes={dict(self._votes)}) '
+            f'-> fallback default order={self._default_order}'
+        )
+        return True
+
+    def execute(self) -> bool:
+        deadline = time.monotonic() + self._timeout_s
+        # 清掉过门前可能存在的旧帧序号
+        seq0, _ = self._node.get_latest_apriltag()
+        self._last_seen_seq = seq0
+        self._votes.clear()
+
+        if self._pre_wait_s > 0.0 and not self._is_cancelled():
+            self._logger.info(
+                f'AprilTagOrderReader: waiting {self._pre_wait_s:.1f}s for judges/tag deployment'
+            )
+            end_w = time.monotonic() + self._pre_wait_s
+            while time.monotonic() < end_w and not self._is_cancelled():
+                time.sleep(0.1)
+
+        if self._is_cancelled():
+            return False
+
+        gate_exit_x, gate_exit_y, _, _ = self._current_pose_xyzyaw()
+        corridor_y = self._choose_safe_corridor_y(gate_exit_y)
+        self._logger.info(
+            f'AprilTagOrderReader: mode={self._return_mode}, exit=({gate_exit_x:.2f}, {gate_exit_y:.2f}), '
+            f'tag=({self._tag_x:.2f}, {self._tag_y:.2f}) at z={self._search_depth:.2f}m, '
+            f'safe_corridor_y={corridor_y:.2f}m (orange=({self._orange_x:.2f}, {self._orange_y:.2f}))'
+        )
+
+        # 阶段 0：安全脱离导航门，严禁刚过门就斜向转头擦撞门柱（触门扣分！）
+        if self._return_mode == 'bypass_side':
+            # 选择远离橘黄旗的一侧先横移绕开门柱
+            side = -1.0 if self._orange_y >= gate_exit_y else 1.0
+            bypass_y = gate_exit_y + side * self._bypass_side_offset_m
+            self._logger.info(
+                f'AprilTagOrderReader: sidestepping clear of gate y={gate_exit_y:.2f} -> {bypass_y:.2f}m'
+            )
+            ok_bs, _ = self._node._send_action_goal(
+                BasicMotion.Goal.SET,
+                [gate_exit_x, bypass_y, self._search_depth, 0.0],
+                'yzrz',
+                timeout=30.0,
+            )
+            if ok_bs:
+                self._node._cmd_y, self._node._cmd_z, self._node._cmd_yaw = bypass_y, self._search_depth, 0.0
+            corridor_y = bypass_y
+            self._turn_to_tag(180.0)
+        else:
+            # 默认 'repass_center'：原地掉头 180° 后锁死 gate_exit_y 沿门中线笔直穿回
+            self._turn_to_tag(180.0)
+            repass_target_x = max(self._stop_x, gate_exit_x - self._repass_clear_dist_m)
+            self._logger.info(
+                f'AprilTagOrderReader: straight repass through gate center '
+                f'y={gate_exit_y:.2f}m (x: {gate_exit_x:.2f} -> {repass_target_x:.2f}m)'
+            )
+            while time.monotonic() < deadline and not self._is_cancelled():
+                tick = time.monotonic()
+                tid = self._poll_tag_vote()
+                if tid is not None:
+                    return self._finish_with_tag(tid, f'during_gate_repass_x={self._current_pose_xyzyaw()[0]:.2f}')
+                cx, cy, _, _ = self._current_pose_xyzyaw()
+                if cx <= repass_target_x + 0.15:
+                    break
+                tx = max(repass_target_x, cx - self._advance_step)
+                self._node._send_action_goal(
+                    BasicMotion.Goal.SET,
+                    [tx, gate_exit_y, self._search_depth, 180.0],
+                    'xyzrz',
+                    timeout=2.0,
+                    quiet=True,
+                    update_only=True,
+                )
+                self._node._cmd_x, self._node._cmd_y, self._node._cmd_z, self._node._cmd_yaw = (
+                    tx, gate_exit_y, self._search_depth, 180.0
+                )
+                elapsed = time.monotonic() - tick
+                if elapsed < self._step_period:
+                    time.sleep(self._step_period - elapsed)
+
+        if self._is_cancelled():
+            return False
+
+        # 阶段 1：完全脱离门区后先观察一小会儿，浑水够清时无需继续回游
+        obs_end = min(deadline, time.monotonic() + self._in_place_wait_s)
+        while time.monotonic() < obs_end and not self._is_cancelled():
+            tid = self._poll_tag_vote()
+            if tid is not None:
+                return self._finish_with_tag(tid, 'after_clearing_gate')
+            time.sleep(0.08)
+
+        # 阶段 2：先横向避开橘黄旗走廊，再朝 tag 方向靠近直到看清或抵达 stop_x
+        while time.monotonic() < deadline and not self._is_cancelled():
+            tick = time.monotonic()
+            cx, cy, _, _ = self._current_pose_xyzyaw()
+            tid = self._poll_tag_vote()
+            if tid is not None:
+                return self._finish_with_tag(tid, f'while_approaching_x={cx:.2f}')
+
+            rem_x = cx - self._stop_x
+            if rem_x <= 0.25 and abs(cy - self._tag_y) <= 0.6:
+                break
+
+            # 4~8m 橘黄旗危险区内优先贴着 corridor_y，过旗后再收拢到 tag_y
+            if cx >= self._orange_x - 1.2:
+                goal_y = corridor_y
+            else:
+                goal_y = self._tag_y
+            goal_x = max(self._stop_x, cx - self._advance_step)
+            step_y = max(-0.45, min(0.45, goal_y - cy))
+            tx = goal_x
+            ty = cy + step_y
+            # 车头始终指向 AprilTag 板，确保前视双目一路盯着牌子
+            yaw_to_tag = _wrap_deg(math.degrees(math.atan2(self._tag_y - cy, self._tag_x - cx)))
+            self._node._send_action_goal(
+                BasicMotion.Goal.SET,
+                [tx, ty, self._search_depth, yaw_to_tag],
+                'xyzrz',
+                timeout=2.0,
+                quiet=True,
+                update_only=True,
+            )
+            self._node._cmd_x, self._node._cmd_y, self._node._cmd_z, self._node._cmd_yaw = (
+                tx, ty, self._search_depth, yaw_to_tag
+            )
+
+            elapsed = time.monotonic() - tick
+            if elapsed < self._step_period:
+                time.sleep(self._step_period - elapsed)
+
+        if self._is_cancelled():
+            return False
+
+        # 阶段 3：抵达 stop_x 仍未确认时，小幅度左右扫视兜底
+        cx, cy, _, _ = self._current_pose_xyzyaw()
+        base_yaw = _wrap_deg(math.degrees(math.atan2(self._tag_y - cy, self._tag_x - cx)))
+        for delta in (-self._scan_angle, self._scan_angle, 0.0):
+            if self._is_cancelled() or time.monotonic() >= deadline:
+                break
+            syaw = _wrap_deg(base_yaw + delta)
+            self._node._send_action_goal(
+                BasicMotion.Goal.SET,
+                [cx, cy, self._search_depth, syaw],
+                'zrz',
+                timeout=8.0,
+                quiet=True,
+            )
+            wait_end = min(deadline, time.monotonic() + 2.0)
+            while time.monotonic() < wait_end and not self._is_cancelled():
+                tid = self._poll_tag_vote()
+                if tid is not None:
+                    return self._finish_with_tag(tid, f'scan_delta={delta:+.0f}deg')
+                time.sleep(0.08)
+
+        return self._finish_with_tag(None, 'timeout')

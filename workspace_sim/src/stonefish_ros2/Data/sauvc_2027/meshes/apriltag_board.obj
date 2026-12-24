@@ -1,0 +1,21 @@
+# Submerged SAUVC 2027 marker order board (0.80m x 0.80m, Stonefish-verified unmirrored UV)
+v -0.4 -0.015 -0.4
+v 0.4 -0.015 -0.4
+v 0.4 -0.015 0.4
+v -0.4 -0.015 0.4
+v -0.4 0.015 -0.4
+v 0.4 0.015 -0.4
+v 0.4 0.015 0.4
+v -0.4 0.015 0.4
+vt 0.0 0.0
+vt 1.0 0.0
+vt 1.0 1.0
+vt 0.0 1.0
+vn 0.0 -1.0 0.0
+vn 0.0 1.0 0.0
+# Front face (-Y, facing toward the gate / approaching AUV)
+f 1/1/1 2/2/1 3/3/1
+f 1/1/1 3/3/1 4/4/1
+# Back face (+Y)
+f 6/1/2 5/2/2 8/3/2
+f 6/1/2 8/3/2 7/4/2
