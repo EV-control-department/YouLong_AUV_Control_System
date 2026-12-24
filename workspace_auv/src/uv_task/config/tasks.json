@@ -31,8 +31,8 @@
     {
       "name": "field_navigate",
       "params": {
-        "target_x": 7.19,
-        "target_y": -4.68,
+        "target_x": 7.45,
+        "target_y": 2.43,
         "target_z": 0.85,
         "arrive_tol_m": 0.45,
         "timeout_s": 120.0,
@@ -44,7 +44,7 @@
         "adaptive_inflation": true,
         "k_sigma": 1.4,
         "max_extra_inflate_m": 0.45,
-        "step_dist_m": 1.25,
+        "step_dist_m": 2.4,
         "replan_period_s": 0.35,
         "min_obstacle_conf": 0.35,
         "min_obstacle_quality": 0.15,
@@ -87,7 +87,7 @@
         "search_timeout": 105.0,
         "search_retry_advance_m": 1.0,
         "search_retry_max_advances": 2,
-        "search_retry_move_timeout": 20.0,
+        "search_retry_move_timeout": 35.0,
         "min_pass_distance": 2.5,
         "memory_max_entries": 120,
         "memory_max_age_s": 30.0,
@@ -96,7 +96,7 @@
         "align_backoff_m": 0.7,
         "blind_pass_on_fail": true,
         "blind_pass_yaw_deg": 0.0,
-        "fallback_gate_y": -4.68,
+        "fallback_gate_y": 2.43,
         "blind_pass_min_count": 3,
         "blind_pass_max_std_m": 0.25,
         "use_static_kalman": true,
@@ -107,7 +107,7 @@
         "kf_reset_streak": 5,
         "smooth_approach_enabled": true,
         "smooth_early_lock_min_count": 2,
-        "smooth_early_lock_wait_s": 1.0,
+        "smooth_early_lock_wait_s": 2.5,
         "smooth_advance_step_m": 0.45,
         "smooth_advance_max_steps": 12,
         "smooth_max_bearing_deg": 40.0,
@@ -119,7 +119,7 @@
         "gate_half_width": 0.75,
         "red_pole_on_left": true,
         "allow_single_pole_align": true,
-        "align_pre_settle_s": 0.8,
+        "align_pre_settle_s": 0.0,
         "align_observations": 60,
         "align_min_observations": 5,
         "align_interval": 0.05,
@@ -128,7 +128,9 @@
         "align_settle_s": 0.0,
         "align_timeout": 30.0,
         "pass_distance": 4.5,
-        "pass_timeout": 90.0
+        "pass_timeout": 90.0,
+        "pass_align_while_moving": true,
+        "pass_stream_step_m": 2.2
       }
     },
     {
@@ -137,15 +139,15 @@
         "tag_x": 0.4,
         "tag_y": 0.0,
         "search_depth": 0.85,
-        "pre_wait_s": 2.0,
-        "in_place_wait_s": 2.0,
+        "pre_wait_s": 1.5,
+        "in_place_wait_s": 0.4,
         "stop_x": 2.8,
         "timeout_s": 120.0,
         "min_hits": 3,
         "orange_flag_x": 5.2,
         "orange_flag_y": -4.0,
         "orange_clearance_m": 2.6,
-        "advance_step_m": 0.7,
+        "advance_step_m": 1.8,
         "step_period_s": 0.12,
         "turn_timeout_s": 18.0,
         "scan_angle_deg": 22.0,
@@ -164,8 +166,8 @@
       "params": {
         "drum_class_id": 0,
         "min_confidence": 0.5,
-        "target_x": 22.2,
-        "target_y": -10.65,
+        "target_x": 20.84,
+        "target_y": -10.77,
         "search_depth": 0.85,
         "lift_depth": 0.8,
         "lift_before_dist": 2.0,
@@ -176,19 +178,19 @@
         "stop_before_drum": 0.0,
         "filter_window": 6,
         "filter_min_hits": 3,
-        "advance_step": 0.6,
+        "advance_step": 1.6,
         "step_period": 0.1,
         "arrive_tolerance": 0.25,
         "approach_timeout": 180.0,
         "depth_timeout": 45.0,
-        "align_pre_settle_s": 0.8,
-        "align_observations": 60,
-        "align_interval": 0.05,
+        "align_pre_settle_s": 0.0,
+        "align_observations": 20,
+        "align_interval": 0.1,
         "align_ema_alpha": 0.25,
         "align_max_missing_s": 2.5,
         "align_timeout": 30.0,
         "final_move_timeout": 120.0,
-        "forward_lookahead_m": 0.85,
+        "forward_lookahead_m": 1.8,
         "yaw_scan_enabled": true,
         "scan_trigger_dist": 3.0,
         "yaw_scan_angle_deg": 40.0,
@@ -202,7 +204,7 @@
         "position_override_max_age": 5.0,
         "position_override_agree_radius": 1.5,
         "use_field_nav": true,
-        "field_step_dist_m": 1.25,
+        "field_step_dist_m": 2.4,
         "field_robot_radius_m": 0.5,
         "field_adaptive_inflation": true,
         "field_k_sigma": 1.6,
@@ -246,14 +248,14 @@
       "params": {
         "flare_color": "red",
         "flare_class_id": 5,
-        "target_x": 16.33,
-        "target_y": 3.17,
+        "target_x": 16.8,
+        "target_y": 4.92,
         "bump_depth": 1.15,
         "transit_depth": 0.85,
         "align_trigger_dist": 2.8,
         "scan_trigger_dist": 2.6,
         "max_flare_offset_from_preset": 4.5,
-        "align_pre_settle_s": 0.8,
+        "align_pre_settle_s": 0.0,
         "align_observations": 25,
         "align_min_observations": 10,
         "align_interval": 0.12,
@@ -263,13 +265,13 @@
         "unseen_confirm_dist_m": 1.0,
         "unseen_center_norm_x": 0.35,
         "bump_servo_enabled": true,
-        "bump_servo_gain": 0.2,
+        "bump_servo_gain": 0.25,
         "jerk_confirm_enabled": true,
         "jerk_ratio_thresh": 8.0,
         "jerk_window_s": 1.0,
         "jerk_min_decel": 0.18,
         "jerk_min_prev_speed": 0.08,
-        "jerk_min_speed_drop": 0.06,
+        "jerk_min_speed_drop": 0.09,
         "stall_confirm_enabled": true,
         "contact_detect_dist": 0.9,
         "contact_stall_s": 1.2,
@@ -282,7 +284,7 @@
         "spiral_timeout": 45.0,
         "spiral_waypoint_timeout": 8.0,
         "use_field_nav": true,
-        "field_step_dist_m": 1.25,
+        "field_step_dist_m": 2.4,
         "field_robot_radius_m": 0.5,
         "field_adaptive_inflation": true,
         "field_k_sigma": 1.6,
@@ -294,20 +296,23 @@
         "flare_targets": {
           "blue": {
             "flare_class_id": 1,
-            "target_x": 14.23,
-            "target_y": 12.56
+            "target_x": 14.07,
+            "target_y": 12.39
           },
           "red": {
             "flare_class_id": 5,
-            "target_x": 16.33,
-            "target_y": 3.17
+            "target_x": 16.8,
+            "target_y": 4.92
           },
           "yellow": {
             "flare_class_id": 7,
-            "target_x": 16.6,
-            "target_y": -9.32
+            "target_x": 15.8,
+            "target_y": -10.29
           }
-        }
+        },
+        "align_while_moving": true,
+        "lift_clear_on_hit": true,
+        "advance_step": 1.6
       }
     },
     {
@@ -315,14 +320,14 @@
       "params": {
         "flare_color": "yellow",
         "flare_class_id": 7,
-        "target_x": 16.6,
-        "target_y": -9.32,
+        "target_x": 15.8,
+        "target_y": -10.29,
         "bump_depth": 1.15,
         "transit_depth": 0.85,
         "align_trigger_dist": 2.8,
         "scan_trigger_dist": 2.6,
         "max_flare_offset_from_preset": 4.5,
-        "align_pre_settle_s": 0.8,
+        "align_pre_settle_s": 0.0,
         "align_observations": 25,
         "align_min_observations": 10,
         "align_interval": 0.12,
@@ -332,13 +337,13 @@
         "unseen_confirm_dist_m": 1.0,
         "unseen_center_norm_x": 0.35,
         "bump_servo_enabled": true,
-        "bump_servo_gain": 0.2,
+        "bump_servo_gain": 0.25,
         "jerk_confirm_enabled": true,
         "jerk_ratio_thresh": 8.0,
         "jerk_window_s": 1.0,
         "jerk_min_decel": 0.18,
         "jerk_min_prev_speed": 0.08,
-        "jerk_min_speed_drop": 0.06,
+        "jerk_min_speed_drop": 0.09,
         "stall_confirm_enabled": true,
         "contact_detect_dist": 0.9,
         "contact_stall_s": 1.2,
@@ -351,7 +356,7 @@
         "spiral_timeout": 45.0,
         "spiral_waypoint_timeout": 8.0,
         "use_field_nav": true,
-        "field_step_dist_m": 1.25,
+        "field_step_dist_m": 2.4,
         "field_robot_radius_m": 0.5,
         "field_adaptive_inflation": true,
         "field_k_sigma": 1.6,
@@ -363,20 +368,23 @@
         "flare_targets": {
           "blue": {
             "flare_class_id": 1,
-            "target_x": 14.23,
-            "target_y": 12.56
+            "target_x": 14.07,
+            "target_y": 12.39
           },
           "red": {
             "flare_class_id": 5,
-            "target_x": 16.33,
-            "target_y": 3.17
+            "target_x": 16.8,
+            "target_y": 4.92
           },
           "yellow": {
             "flare_class_id": 7,
-            "target_x": 16.6,
-            "target_y": -9.32
+            "target_x": 15.8,
+            "target_y": -10.29
           }
-        }
+        },
+        "align_while_moving": true,
+        "lift_clear_on_hit": true,
+        "advance_step": 1.6
       }
     },
     {
@@ -384,14 +392,14 @@
       "params": {
         "flare_color": "blue",
         "flare_class_id": 1,
-        "target_x": 14.23,
-        "target_y": 12.56,
+        "target_x": 14.07,
+        "target_y": 12.39,
         "bump_depth": 1.15,
         "transit_depth": 0.85,
         "align_trigger_dist": 2.8,
         "scan_trigger_dist": 2.6,
         "max_flare_offset_from_preset": 4.5,
-        "align_pre_settle_s": 0.8,
+        "align_pre_settle_s": 0.0,
         "align_observations": 25,
         "align_min_observations": 10,
         "align_interval": 0.12,
@@ -401,13 +409,13 @@
         "unseen_confirm_dist_m": 1.0,
         "unseen_center_norm_x": 0.35,
         "bump_servo_enabled": true,
-        "bump_servo_gain": 0.2,
+        "bump_servo_gain": 0.25,
         "jerk_confirm_enabled": true,
         "jerk_ratio_thresh": 8.0,
         "jerk_window_s": 1.0,
         "jerk_min_decel": 0.18,
         "jerk_min_prev_speed": 0.08,
-        "jerk_min_speed_drop": 0.06,
+        "jerk_min_speed_drop": 0.09,
         "stall_confirm_enabled": true,
         "contact_detect_dist": 0.9,
         "contact_stall_s": 1.2,
@@ -420,7 +428,7 @@
         "spiral_timeout": 45.0,
         "spiral_waypoint_timeout": 8.0,
         "use_field_nav": true,
-        "field_step_dist_m": 1.25,
+        "field_step_dist_m": 2.4,
         "field_robot_radius_m": 0.5,
         "field_adaptive_inflation": true,
         "field_k_sigma": 1.6,
@@ -432,27 +440,30 @@
         "flare_targets": {
           "blue": {
             "flare_class_id": 1,
-            "target_x": 14.23,
-            "target_y": 12.56
+            "target_x": 14.07,
+            "target_y": 12.39
           },
           "red": {
             "flare_class_id": 5,
-            "target_x": 16.33,
-            "target_y": 3.17
+            "target_x": 16.8,
+            "target_y": 4.92
           },
           "yellow": {
             "flare_class_id": 7,
-            "target_x": 16.6,
-            "target_y": -9.32
+            "target_x": 15.8,
+            "target_y": -10.29
           }
-        }
+        },
+        "align_while_moving": true,
+        "lift_clear_on_hit": true,
+        "advance_step": 1.6
       }
     },
     {
       "name": "surface_in_square",
       "params": {
-        "target_x": 6.09,
-        "target_y": -20.85,
+        "target_x": 5.96,
+        "target_y": -20.8,
         "transit_depth": 0.85,
         "surface_depth": 0.1,
         "pre_surface_settle_s": 1.0,
@@ -460,7 +471,7 @@
         "transit_timeout": 240.0,
         "use_field_nav": true,
         "field_yaw_mode": "tangent",
-        "field_step_dist_m": 1.25,
+        "field_step_dist_m": 2.4,
         "field_robot_radius_m": 0.5,
         "field_adaptive_inflation": true,
         "field_k_sigma": 1.6,

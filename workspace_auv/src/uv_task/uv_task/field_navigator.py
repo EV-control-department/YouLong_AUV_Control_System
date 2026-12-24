@@ -51,7 +51,7 @@ _ADAPTIVE_INFLATION = True      # 是否根据定位质量/残差启用自适应
 _K_SIGMA = 1.8                  # 不确定度膨胀倍数 (extra = min(k_sigma * sigma, max_extra))
 _MAX_EXTRA_INFLATE_M = 0.90     # 自适应额外膨胀上限 (m)
 _STEP_DIST_M = 0.65             # 每次重规划沿势场流线取的前瞻步长 (m)
-_DECEL_DIST_M = 2.50            # 距终点小于此距离时开始线性收敛前瞻步长，平滑减速防猛刹超调 (m)
+_DECEL_DIST_M = 1.60            # 距终点小于此距离时开始线性收敛前瞻步长，平滑减速防猛刹超调 (m)
 _MIN_STEP_DIST_M = 0.25         # 末端减速阶段前瞻步长下限 (m)
 _ARRIVE_SETTLE_S = 0.60         # 到达终点容差内后持续稳态收速的时长 (s)
 _REPLAN_PERIOD_S = 0.35         # 滚动重规划周期 (s)

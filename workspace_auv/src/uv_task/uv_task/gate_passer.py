@@ -298,6 +298,12 @@ class GatePasser:
         self._align_interval = max(
             0.0, float(self._params.get('align_interval', _ALIGN_INTERVAL))
         )
+        self._pass_align_while_moving = bool(
+            self._params.get('pass_align_while_moving', False)
+        )
+        self._pass_stream_step_m = max(
+            0.8, float(self._params.get('pass_stream_step_m', 2.0))
+        )
         raw_alpha = float(self._params.get('align_ema_alpha', _ALIGN_EMA_ALPHA))
         self._align_ema_alpha = max(0.01, min(1.0, raw_alpha))
         self._align_max_missing_s = max(
@@ -783,6 +789,72 @@ class GatePasser:
         set_ind = getattr(self._node, 'set_indicator', None)
         if callable(set_ind):
             set_ind('aligning')
+
+        # 边前进边对准模式：跳过原地 STAY 刹停 + 60×0.05s 静止对准 + 停顿式 BMOVE，
+        # 全程保持 Fx=+1.0 连续向前穿门，同时实时双目更新门中心 Y。
+        if self._pass_align_while_moving and not self._is_cancelled():
+            base_pass = max(self._min_pass_distance, self._pass_distance - advance_offset)
+            cur_x, cur_y = self._current_xy()
+            pass_goal_x = cur_x + base_pass
+            est0 = self._target_filter.estimate
+            if est0 is not None:
+                filtered_y = float(est0[1])
+                pass_goal_x = max(pass_goal_x, float(est0[0]) + 0.85)
+            else:
+                filtered_y = cur_y
+            self._logger.info(
+                f'GatePasser: MOVE-WHILE-ALIGN pass started '
+                f'x: {cur_x:.2f} -> {pass_goal_x:.2f}m, y0={filtered_y:.3f}m, '
+                f'z={fixed_z:.2f}m, yaw={fixed_yaw:.1f}°'
+            )
+            mw_deadline = self._clock() + max(25.0, float(self._pass_timeout))
+            obs_used = 0
+            while self._clock() < mw_deadline and not self._is_cancelled():
+                tick = self._clock()
+                cur_x, cur_y = self._current_xy()
+                if cur_x >= pass_goal_x - 0.10:
+                    self._node._cmd_x = cur_x
+                    self._node._cmd_y = cur_y
+                    self._node._cmd_z = fixed_z
+                    self._node._cmd_yaw = fixed_yaw
+                    self._logger.info(
+                        f'GatePasser: gate passed! (move-while-align, obs={obs_used}) '
+                        f'actual_pose=({cur_x:.2f}, {cur_y:.2f}, {fixed_z:.2f}, yaw={fixed_yaw:.1f}°)'
+                    )
+                    return True
+                # 仅在门仍在前方 >0.9m 时更新门中心 Y，避免穿门瞬间近场误检拉偏
+                est_now = self._target_filter.estimate
+                gate_x_est = float(est_now[0]) if est_now is not None else (pass_goal_x - 0.85)
+                if gate_x_est - cur_x > 0.9:
+                    center = self._triangulate_gate_center()
+                    if center is not None:
+                        obs_dist = math.hypot(center[0] - cur_x, center[1] - cur_y)
+                        if self._target_filter.update(center, obs_dist):
+                            if self._use_static_kalman and self._target_filter.estimate is not None:
+                                filtered_y = float(self._target_filter.estimate[1])
+                                gate_x_est = float(self._target_filter.estimate[0])
+                                pass_goal_x = max(pass_goal_x, gate_x_est + 0.85)
+                            else:
+                                a = self._align_ema_alpha
+                                filtered_y = a * float(center[1]) + (1.0 - a) * filtered_y
+                            obs_used += 1
+                tx = min(pass_goal_x + 0.5, cur_x + self._pass_stream_step_m)
+                ok, msg = self._node._send_action_goal(
+                    BasicMotion.Goal.SET,
+                    [tx, filtered_y, fixed_z, fixed_yaw],
+                    'xyzrz',
+                    timeout=2.0,
+                    quiet=True,
+                    update_only=True,
+                )
+                if not ok and 'waiting for valid odom' not in str(msg).lower():
+                    self._logger.error(f'GatePasser: move-while-align SET failed: {msg}')
+                    return False
+                elapsed = self._clock() - tick
+                if elapsed < 0.08:
+                    self._sleep(0.08 - elapsed)
+            self._logger.error('GatePasser: move-while-align pass timed out')
+            return False
 
         # 横移搜索停船稳态：消除侧移惯性后再开始 60 次双目测距对准
         if self._align_pre_settle_s > 0.0:

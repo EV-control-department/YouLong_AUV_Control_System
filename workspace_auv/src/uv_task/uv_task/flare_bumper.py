@@ -80,7 +80,7 @@ _JERK_RATIO_THRESH = 8.0        # |dv/dt| / mean_1s(|dv/dt|) 触发阈值（用�
 _JERK_WINDOW_S = 1.0            # 过去基线平均窗口时长 (s)
 _JERK_MIN_DECEL = 0.18          # 最小负向减速度下限 (m/s^2)，过滤悬停/噪声抖动
 _JERK_MIN_PREV_SPEED = 0.08     # 触发前须处于前进运动状态 (m/s)，避免原地转向误报
-_JERK_MIN_SPEED_DROP = 0.06     # 最小真实速度骤降下限 (prev_vf - vf, m/s)，过滤小幅噪声波动
+_JERK_MIN_SPEED_DROP = 0.09     # 最小真实速度骤降下限 (prev_vf - vf, m/s)，过滤开阔水域波动（Seed 11 0.13->0.07 误报）
 _JERK_MIN_BASELINE = 0.02       # 基线平均值下限 (m/s^2)，防止除零
 _MAX_BUMP_DISTANCE = 9.0        # 单次直撞允许的最大前冲距离安全上限 (m)
 _CONTACT_DETECT_DIST = 0.90     # 距立标该距离内若船体受阻停滞，判定为物理撞击成功 (m)
@@ -221,6 +221,8 @@ class FlareBumper:
         self._bump_servo_gain = max(
             0.05, min(0.8, float(self._params.get('bump_servo_gain', _BUMP_SERVO_GAIN)))
         )
+        self._align_while_moving = bool(self._params.get('align_while_moving', False))
+        self._lift_clear_on_hit = bool(self._params.get('lift_clear_on_hit', False))
         self._stall_confirm_enabled = bool(
             self._params.get('stall_confirm_enabled', _STALL_CONFIRM_ENABLED)
         )
@@ -967,14 +969,31 @@ class FlareBumper:
                     heading = preset_yaw
 
             aligned_yaw = preset_yaw if self._use_field_nav else heading
+            aligned_ok = False
             est_xy = None
             if spotted or attempt > 1:
                 if callable(set_ind):
                     set_ind('aligning')
-                cur_x, cur_y, _, _ = self._current_pose_xyzyaw()
-                aligned_ok, aligned_yaw, est_xy = self._align_yaw_to_flare(
-                    cur_x, cur_y, self._bump_depth
+                cur_x, cur_y, _, cur_yaw_now = self._current_pose_xyzyaw()
+                # 边前进边对准：首轮撞击且当前前视已直接锁定目标杆（夹角 <25°）时，
+                # 跳过原地 STAY 刹停和静止 25 次采样，直接边冲刺边由 bump_servo 闭环锁中！
+                fast_meas = (
+                    self._measure_flare_bearing_and_pos()
+                    if (self._align_while_moving and attempt == 1)
+                    else None
                 )
+                if fast_meas is not None and abs(_angle_diff_deg(fast_meas[0], cur_yaw_now)) <= 12.0:
+                    aligned_ok = True
+                    aligned_yaw = fast_meas[0]
+                    est_xy = fast_meas[1]
+                    self._logger.info(
+                        f'FlareBumper[{self._flare_color}]: MOVE-WHILE-ALIGN engaged! '
+                        f'skipping stationary align (yaw={aligned_yaw:.1f}°, cur={cur_yaw_now:.1f}°)'
+                    )
+                else:
+                    aligned_ok, aligned_yaw, est_xy = self._align_yaw_to_flare(
+                        cur_x, cur_y, self._bump_depth
+                    )
                 if not aligned_ok and (not did_yaw_scan or attempt > 1) and self._yaw_scan_enabled and not self._is_cancelled():
                     did_yaw_scan = True
                     self._logger.warn(
@@ -1167,7 +1186,7 @@ class FlareBumper:
                         )
                         break
 
-                step = max(0.20, min(rem_goal, self._advance_step))
+                step = max(0.35, min(rem_goal, self._advance_step))
                 tx = cx + step * math.cos(rad)
                 ty = cy + step * math.sin(rad)
                 ok, msg = self._node._send_action_goal(
@@ -1221,12 +1240,13 @@ class FlareBumper:
                 bumped_ok = True
                 contact_confirmed = True
 
-        # 6. 撞完安全脱离：若倒退时已撞杆，直接上浮至安全巡航深度越过杆顶，避免继续倒车顶死在杆上
-        if retreat_impact_hit and not self._is_cancelled():
+        # 6. 撞完安全脱离：若倒退撞杆或开启 lift_clear_on_hit 且已确认撞击，直接上浮越过杆顶，
+        # 避免盲目倒车 25s 挂死在倒下的动态杆上。
+        if (retreat_impact_hit or (self._lift_clear_on_hit and contact_confirmed)) and not self._is_cancelled():
             safe_z = min(self._bump_depth, self._transit_depth)
             self._logger.info(
                 f'FlareBumper[{self._flare_color}]: lifting to safe depth z={safe_z:.2f}m '
-                f'to clear flare after retreat impact'
+                f'to clear flare (skipping slow reverse retreat)'
             )
             self._set_depth(safe_z)
         elif self._retreat_dist > 0.0 and not self._is_cancelled():
