@@ -39,6 +39,7 @@ from uv_msgs.srv import ExecTask, RunTask
 
 from uv_task.arrow_surfacer import ArrowSurfacer
 from uv_task.apriltag_order_reader import AprilTagOrderReader
+from uv_task.ball_reacquirer import BallReacquirer
 from uv_task.drum_approacher import DrumApproacher
 from uv_task.flare_bumper import FlareBumper
 from uv_task.qualification_gate import QualificationGatePasser
@@ -148,7 +149,7 @@ def indicator_pattern(state: str, elapsed: float, detect_active: bool = False):
 AGENT_DENIED_TASKS = frozenset({
     'start',
     'bforce', 'wforce', 'bvelocity', 'wvelocity',
-    'follow_line', 'arrow_surface', 'drop_beacon', 'take_water_sample',
+    'follow_line', 'arrow_surface', 'drop_beacon', 'reacquire_ball', 'take_water_sample',
     'get_sample', 'release_sampler',
     'avoid_orange_flare', 'field_navigate', 'pass_gate', 'approach_blue_drum', 'bump_flare',
     'dive_calibrate',
@@ -316,6 +317,7 @@ class TaskRunnerNode(Node):
             'read_apriltag_order': self._task_read_apriltag_order,
             'approach_blue_drum': self._task_approach_blue_drum,
             'bump_flare': self._task_bump_flare,
+            'reacquire_ball': self._task_reacquire_ball,
             'pass_qualification_gate': self._task_pass_qualification_gate,
             'surface_in_square': self._task_surface_in_square,
         }
@@ -1126,7 +1128,8 @@ class TaskRunnerNode(Node):
                 pass
 
         send_future = self._action_client.send_goal_async(goal)
-        while rclpy.ok() and not self.stopped and not send_future.done():
+        send_deadline = time.monotonic() + 5.0
+        while rclpy.ok() and not self.stopped and not send_future.done() and time.monotonic() < send_deadline:
             time.sleep(0.01)
 
         # ── R4：从这里开始，**任何**提前 return 都必须先取消已经发出去的 goal ──
@@ -1135,7 +1138,7 @@ class TaskRunnerNode(Node):
         # response 回来才有）—— 于是 `/task/stop` 找不到它、谁都不会取消，
         # 船继续走到目标。实测：`/task/stop` 之后 basic_motion 的 `等待到达`
         # 一路继续了十几秒。
-        if not send_future.done():
+        if not send_future.done() and self.stopped:
             # stop/退出先到了：给 send 一个短宽限期把响应对回来，好拿到句柄去取消。
             # 正常情况下 `done()` 早就在第一次循环时就为真，这里不会真的等。
             grace = time.monotonic() + 1.0
@@ -1154,7 +1157,7 @@ class TaskRunnerNode(Node):
             return False, 'Stopped'
 
         if goal_handle is None:
-            self.get_logger().error('Goal send timeout')
+            self.get_logger().error('Goal send timeout (5.0s, DDS reply lost)')
             return False, 'Goal send timeout'
 
         if not goal_handle.accepted:
@@ -1166,7 +1169,14 @@ class TaskRunnerNode(Node):
             self.get_logger().info(f'Goal accepted, waiting for result...')
 
         result_future = goal_handle.get_result_async()
-        while rclpy.ok() and not self.stopped and not result_future.done():
+        # 客户端兜底超时：防止 DDS 丢 result 回包导致整个任务线程永久卡死
+        result_wait_s = (
+            max(5.0, float(effective_timeout) + 8.0)
+            if effective_timeout > 0
+            else 75.0
+        )
+        result_deadline = time.monotonic() + result_wait_s
+        while rclpy.ok() and not self.stopped and not result_future.done() and time.monotonic() < result_deadline:
             time.sleep(0.01)
         self._active_goal_handle = None
         if not rclpy.ok() or self.stopped:
@@ -1177,7 +1187,8 @@ class TaskRunnerNode(Node):
                 self.get_logger().warn(f'Goal result interrupted (stopped={self.stopped})')
             return False, 'Stopped'
         if not result_future.done():
-            self.get_logger().error('Result timeout')
+            self._cancel_goal(goal_handle, f'客户端结果等待超时 ({result_wait_s:.1f}s)')
+            self.get_logger().error(f'Result timeout ({result_wait_s:.1f}s, DDS reply lost)')
             return False, 'Result timeout'
 
         result = result_future.result().result
@@ -1763,6 +1774,11 @@ class TaskRunnerNode(Node):
         """执行 SAUVC 过门后回看出发框 AprilTag 36h11 读取撞杆顺序任务。"""
         reader = AprilTagOrderReader(self, p)
         return reader.execute()
+
+    def _task_reacquire_ball(self, p: dict) -> bool:
+        """执行 SAUVC 扔球后重捕获任务（简单对准 + 可选 servo2 接口）。"""
+        reacquirer = BallReacquirer(self, p)
+        return reacquirer.execute()
 
     def _task_approach_blue_drum(self, p: dict) -> bool:
         """执行 SAUVC 蓝桶接近+Yaw对准+防撞抬升任务 — 创建 DrumApproacher 子对象并运行。"""

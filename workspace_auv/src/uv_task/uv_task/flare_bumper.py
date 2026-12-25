@@ -62,8 +62,13 @@ _TARGET_X = 16.7                # 预设立标 odom X (m) — 默认 flare_red (
 _TARGET_Y = 4.0                 # 预设立标 odom Y (m)
 _TRANSIT_DEPTH = 0.85           # 远距巡航深度 (odom m)：map z≈1.14m, DVL alt≈0.72m (>0.4m安全区且高于桶顶)
 _BUMP_DEPTH = 1.15              # 撞标工作深度 (odom m)：map z≈1.44m, DVL alt≈0.42m (避开0.11m盲区且稳撞1.20~2.00m标杆上部)
-_ALIGN_TRIGGER_DIST = 2.8       # 进入多近距离后停船下潜做 60 次精密 Yaw 对准 (m)
-_SCAN_TRIGGER_DIST = 2.6        # 距预设点多近仍未见标杆时触发原地左右扫视 (m)
+_ALIGN_TRIGGER_DIST = 3.0       # 距目标立标多近时停船下潜，依次看向先验/预测坐标再搜索对准 (m)
+_SCAN_TRIGGER_DIST = 3.0        # 与 align_trigger_dist 对齐的搜索触发距离 (m)
+_LOOK_HOLD_S = 1.2              # 3m 停船后看向先验/预测坐标时的停留观察时长 (s)
+_LOOK_MIN_HITS = 2              # 看向某方向时确认看到目标立标的最少命中帧数
+_TRACKED_MIN_QUALITY = 0.15     # 从 /perception/objects 读取预测坐标时的最小定位质量
+_TRACKED_MAX_AGE_S = 120.0      # /perception/objects 预测坐标最大有效时长 (s)
+_TRACKED_YAW_MIN_DIFF_DEG = 8.0 # 预测坐标与当前/先验朝向夹角小于此值时跳过重复转向 (deg)
 _MAX_FLARE_OFFSET_FROM_PRESET = 4.5  # 双目 3D 估计相对预设坐标的最大允许偏差 (m)
 _CRUISE_YAW_EMA = 0.20          # 远距接近阶段边走边对准的 Yaw EMA 系数
 _MAX_YAW_STEP_DEG = 8.0         # 单次观测允许的最大航向跳变角 (deg)
@@ -310,6 +315,17 @@ class FlareBumper:
         self._yaw_scan_min_hits = max(
             1, int(self._params.get('yaw_scan_min_hits', _YAW_SCAN_MIN_HITS))
         )
+        self._look_hold_s = max(0.2, float(self._params.get('look_hold_s', _LOOK_HOLD_S)))
+        self._look_min_hits = max(1, int(self._params.get('look_min_hits', _LOOK_MIN_HITS)))
+        self._tracked_min_quality = float(
+            self._params.get('tracked_min_quality', _TRACKED_MIN_QUALITY)
+        )
+        self._tracked_max_age_s = max(
+            0.0, float(self._params.get('tracked_max_age_s', _TRACKED_MAX_AGE_S))
+        )
+        self._tracked_yaw_min_diff_deg = max(
+            1.0, float(self._params.get('tracked_yaw_min_diff_deg', _TRACKED_YAW_MIN_DIFF_DEG))
+        )
         self._use_field_nav = bool(self._params.get('use_field_nav', _USE_FIELD_NAV))
         # Ignore target flare + floor drums (transit_depth=1.15m clears drum tops at 1.69m);
         # avoid all other flares, gate posts, and the orange obstacle flare!
@@ -532,8 +548,89 @@ class FlareBumper:
         self._node._cmd_z = target_z
         return True
 
+    def _best_tracked_flare_odom(self) -> tuple[float, float] | None:
+        """从 /perception/objects 获取当前目标颜色立标在 odom 系的预测坐标（受先验偏差门限保护）。"""
+        getter = getattr(self._node, '_best_tracked_object_odom', None)
+        if not callable(getter):
+            return None
+        res = getter(
+            self._flare_cid,
+            min_quality=self._tracked_min_quality,
+            max_age_s=self._tracked_max_age_s,
+        )
+        if res is None:
+            return None
+        px, py = float(res[0]), float(res[1])
+        if not (math.isfinite(px) and math.isfinite(py)):
+            return None
+        if math.hypot(px - self._target_x, py - self._target_y) > self._max_flare_offset:
+            return None
+        return (px, py)
+
+    def _turn_and_observe(
+        self,
+        target_yaw: float,
+        label: str,
+        hold_s: float,
+        min_hits: int,
+        deadline: float,
+    ) -> float | None:
+        """原地锁定 (x, y, bump_depth) 转向 target_yaw，边转边检测目标立标，看到即停。"""
+        cur_x, cur_y, _, cur_yaw = self._current_pose_xyzyaw()
+        self._logger.info(
+            f'FlareBumper[{self._flare_color}]: looking at {label} '
+            f'yaw {cur_yaw:.1f}° -> {target_yaw:.1f}° (hold={hold_s:.1f}s)'
+        )
+        turn_deadline = min(deadline, self._clock() + self._yaw_turn_timeout)
+        hits = 0
+        arrived_t: float | None = None
+        while self._clock() < turn_deadline and not self._is_cancelled():
+            tick = self._clock()
+            self._node._send_action_goal(
+                BasicMotion.Goal.SET,
+                [cur_x, cur_y, self._bump_depth, target_yaw],
+                'xyzrz',
+                timeout=2.0,
+                quiet=True,
+                update_only=True,
+            )
+            self._node._cmd_x, self._node._cmd_y, self._node._cmd_yaw = (
+                cur_x, cur_y, target_yaw
+            )
+
+            if self._any_flare_visible():
+                hits += 1
+                if hits >= min_hits:
+                    _, _, _, hit_yaw = self._current_pose_xyzyaw()
+                    self._node._send_action_goal(
+                        BasicMotion.Goal.SET,
+                        [cur_x, cur_y, self._bump_depth, hit_yaw],
+                        'xyzrz',
+                        timeout=2.0,
+                        quiet=True,
+                        update_only=True,
+                    )
+                    self._node._cmd_yaw = hit_yaw
+                    self._logger.info(
+                        f'FlareBumper[{self._flare_color}]: spotted flare while looking at '
+                        f'{label} (yaw={hit_yaw:.1f}°, hits={hits})!'
+                    )
+                    return hit_yaw
+
+            _, _, _, yaw_now = self._current_pose_xyzyaw()
+            if abs(_angle_diff_deg(yaw_now, target_yaw)) <= 6.0:
+                if arrived_t is None:
+                    arrived_t = tick
+                if (tick - arrived_t) >= hold_s:
+                    break
+
+            elapsed = self._clock() - tick
+            if elapsed < 0.08:
+                self._sleep(0.08 - elapsed)
+        return None
+
     def _yaw_scan_for_flare(self, base_yaw: float, deadline: float) -> float | None:
-        """原地左右转头扫视立标，找到时返回当前朝向角，否则恢复原航向返回 None。"""
+        """原地锁定 (x, y) 左右转头边转边扫视立标，找到即停返回当前朝向角，否则恢复原航向返回 None。"""
         if not self._yaw_scan_enabled or self._yaw_scan_angle_deg < 1.0:
             return None
         set_ind = getattr(self._node, 'set_indicator', None)
@@ -545,42 +642,24 @@ class FlareBumper:
             if self._is_cancelled() or self._clock() >= deadline:
                 break
             scan_yaw = _wrap_deg(base_yaw + direction * self._yaw_scan_angle_deg)
-            self._logger.info(
-                f'FlareBumper[{self._flare_color}]: yaw scan {side} -> {scan_yaw:.1f}°'
+            found_yaw = self._turn_and_observe(
+                scan_yaw,
+                f'yaw scan {side}',
+                self._yaw_scan_hold_s,
+                self._yaw_scan_min_hits,
+                deadline,
             )
-            ok, _ = self._node._send_action_goal(
-                BasicMotion.Goal.SET,
-                [cur_x, cur_y, self._bump_depth, scan_yaw],
-                'rz',
-                timeout=min(self._yaw_turn_timeout, max(2.0, deadline - self._clock())),
-                quiet=True,
-            )
-            if not ok:
-                continue
-            self._node._cmd_yaw = scan_yaw
-            hits = 0
-            hold_until = min(deadline, self._clock() + self._yaw_scan_hold_s)
-            while self._clock() < hold_until and not self._is_cancelled():
-                if self._any_flare_visible():
-                    hits += 1
-                    if hits >= self._yaw_scan_min_hits:
-                        found_yaw = scan_yaw
-                        self._logger.info(
-                            f'FlareBumper[{self._flare_color}]: yaw scan spotted flare on {side}!'
-                        )
-                        break
-                self._sleep(min(0.05, max(0.01, hold_until - self._clock())))
             if found_yaw is not None:
                 break
         if found_yaw is None and not self._is_cancelled():
             self._node._send_action_goal(
                 BasicMotion.Goal.SET,
                 [cur_x, cur_y, self._bump_depth, base_yaw],
-                'rz',
+                'xyzrz',
                 timeout=min(self._yaw_turn_timeout, 10.0),
                 quiet=True,
             )
-            self._node._cmd_yaw = base_yaw
+            self._node._cmd_x, self._node._cmd_y, self._node._cmd_yaw = cur_x, cur_y, base_yaw
         return found_yaw
 
     def _align_yaw_to_flare(
@@ -833,12 +912,11 @@ class FlareBumper:
         else:
             heading = cur_yaw
 
-        # 3. 多段连续接近 + 视觉搜索（必要时原地左右扫视兜底）
+        # 3. 导航接近至距杆子 align_trigger_dist (默认 3.0m) 停下
         self._reset_filter()
         deadline = self._clock() + self._approach_timeout
         spotted = False
         ever_spotted = False
-        did_yaw_scan = False
         consecutive_set_failures = 0
 
         while self._clock() < deadline and not self._is_cancelled():
@@ -847,6 +925,13 @@ class FlareBumper:
             rem_x = self._target_x - cur_x
             rem_y = self._target_y - cur_y
             rem_dist = math.hypot(rem_x, rem_y)
+
+            tracked_xy = self._best_tracked_flare_odom()
+            tracked_dist = (
+                math.hypot(tracked_xy[0] - cur_x, tracked_xy[1] - cur_y)
+                if tracked_xy is not None
+                else float('inf')
+            )
 
             meas_now = self._measure_flare_bearing_and_pos()
             flare_dist = rem_dist
@@ -866,34 +951,41 @@ class FlareBumper:
                     )
                 if (
                     flare_dist <= self._align_trigger_dist
-                    and rem_dist <= self._align_trigger_dist + 2.0
+                    and rem_dist <= self._align_trigger_dist + 2.5
                 ):
                     spotted = True
+                    self._logger.info(
+                        f'FlareBumper[{self._flare_color}]: stopping at standoff '
+                        f'flare_dist={flare_dist:.2f}m <= {self._align_trigger_dist:.2f}m'
+                    )
                     break
                 if meas_now is not None:
                     delta = _angle_diff_deg(meas_now[0], heading)
                     delta = max(-self._max_yaw_step_deg, min(self._max_yaw_step_deg, delta))
                     heading = _wrap_deg(heading + self._cruise_yaw_ema * delta)
 
-            # 逼近至 scan_trigger_dist 仍未看到 -> 原地左右扫视一次
-            if not ever_spotted and not did_yaw_scan and rem_dist <= self._scan_trigger_dist:
-                did_yaw_scan = True
-                scan_res = self._yaw_scan_for_flare(heading, deadline)
-                if scan_res is not None:
-                    heading = scan_res
-                    spotted = True
-                    break
-                if callable(set_ind):
-                    set_ind('transit')
+            # 到达距先验坐标或预测坐标 3.0m 处即停船，避免继续推进滑过杆子
+            if rem_dist <= self._align_trigger_dist or tracked_dist <= self._align_trigger_dist:
+                self._logger.info(
+                    f'FlareBumper[{self._flare_color}]: reached standoff '
+                    f'(prior_dist={rem_dist:.2f}m, pred_dist={tracked_dist:.2f}m, '
+                    f'trigger={self._align_trigger_dist:.2f}m) -> stopping'
+                )
+                break
 
             if rem_dist <= self._arrive_tol:
                 break
 
-            step = max(0.15, min(rem_dist, self._advance_step))
+            # 不允许单步前瞻越过 3.0m 停船线
+            rem_to_standoff = max(0.15, rem_dist - self._align_trigger_dist)
+            step = max(0.15, min(rem_to_standoff, self._advance_step))
             if self._field_tracker is not None and rem_dist > self._align_trigger_dist:
-                field_step = max(step, float(self._params.get('field_step_dist_m', 1.25)))
+                field_step = min(
+                    rem_to_standoff,
+                    max(step, float(self._params.get('field_step_dist_m', 1.25))),
+                )
                 tx, ty, tangent_yaw, n_obs = self._field_tracker.plan_step(
-                    (cur_x, cur_y), (self._target_x, self._target_y), min(rem_dist, field_step)
+                    (cur_x, cur_y), (self._target_x, self._target_y), max(0.15, field_step)
                 )
                 delta = _angle_diff_deg(tangent_yaw, heading)
                 delta = max(-self._max_yaw_step_deg, min(self._max_yaw_step_deg, delta))
@@ -931,12 +1023,19 @@ class FlareBumper:
         if self._is_cancelled():
             return False
 
-        # 3.5 近距进入撞标区后下潜至撞标深度 bump_depth (1.45m)
+        # 3.4 立即 STAY 锁死当前位置，彻底清除流式接近残留前瞻点，避免下潜途中滑过杆子
+        self._node._send_action_goal(
+            BasicMotion.Goal.STAY, [0.0, 0.0, 0.0, 0.0], '', timeout=2.0, quiet=True
+        )
+        cur_x, cur_y, _, cur_yaw = self._current_pose_xyzyaw()
+        self._node._cmd_x, self._node._cmd_y, self._node._cmd_yaw = cur_x, cur_y, cur_yaw
+
+        # 3.5 在 3m 停船点原地垂直下潜至撞标深度 bump_depth
         if abs(cruise_z - self._bump_depth) > 0.03:
             if not self._set_depth(self._bump_depth):
                 return False
 
-        # 4. 60×0.05s 精密 Yaw 对准 + 带接触检测直行实撞（未确认实撞则后退重试一次重新对准）
+        # 4. 停在 3m 处依次「看向先验坐标 → 看向预测坐标 → 左右搜索」+ 精密 Yaw 对准 + 直行实撞
         max_bump_attempts = max(1, int(self._params.get('max_bump_attempts', 2)))
         retry_retreat_dist = max(1.0, float(self._params.get('retry_retreat_dist', 2.5)))
         bumped_ok = False
@@ -952,31 +1051,50 @@ class FlareBumper:
             preset_yaw = _wrap_deg(
                 math.degrees(math.atan2(self._target_y - cur_y, self._target_x - cur_x))
             ) if math.hypot(self._target_x - cur_x, self._target_y - cur_y) > 0.2 else heading
-            # HPF 绕障交接回正：绕开中途障碍时车头可能偏离目标切线角，进对准前先回正朝向预设标杆
-            if (self._use_field_nav or attempt > 1) and abs(_angle_diff_deg(preset_yaw, cur_yaw)) > 8.0:
-                if self._measure_flare_bearing_and_pos() is None:
-                    self._logger.info(
-                        f'FlareBumper[{self._flare_color}]: attempt {attempt}/{max_bump_attempts} '
-                        f're-centering yaw {cur_yaw:.1f}° -> {preset_yaw:.1f}° before visual align'
-                    )
-                    self._node._send_action_goal(
-                        BasicMotion.Goal.SET,
-                        [cur_x, cur_y, self._bump_depth, preset_yaw],
-                        'rz',
-                        timeout=self._yaw_turn_timeout,
-                    )
-                    self._node._cmd_yaw = preset_yaw
-                    heading = preset_yaw
+            tracked_xy = self._best_tracked_flare_odom()
+            pred_yaw = (
+                _wrap_deg(math.degrees(math.atan2(tracked_xy[1] - cur_y, tracked_xy[0] - cur_x)))
+                if (tracked_xy is not None and math.hypot(tracked_xy[0] - cur_x, tracked_xy[1] - cur_y) > 0.2)
+                else None
+            )
 
-            aligned_yaw = preset_yaw if self._use_field_nav else heading
+            # 若当前视野未直接锁定立标，按顺序：先看先验坐标 -> 再看预测坐标 -> 再左右扫视搜索
+            did_look_search = False
+            if self._measure_flare_bearing_and_pos() is None:
+                did_look_search = True
+                if callable(set_ind):
+                    set_ind('searching')
+                look_deadline = self._clock() + max(30.0, self._yaw_turn_timeout * 4.0)
+                found_yaw = self._turn_and_observe(
+                    preset_yaw,
+                    f'prior ({self._target_x:.2f},{self._target_y:.2f})',
+                    self._look_hold_s,
+                    self._look_min_hits,
+                    look_deadline,
+                )
+                if found_yaw is None and pred_yaw is not None and not self._is_cancelled():
+                    if abs(_angle_diff_deg(pred_yaw, preset_yaw)) >= self._tracked_yaw_min_diff_deg:
+                        found_yaw = self._turn_and_observe(
+                            pred_yaw,
+                            f'predicted ({tracked_xy[0]:.2f},{tracked_xy[1]:.2f})',
+                            self._look_hold_s,
+                            self._look_min_hits,
+                            look_deadline,
+                        )
+                if found_yaw is None and self._yaw_scan_enabled and not self._is_cancelled():
+                    scan_center = pred_yaw if pred_yaw is not None else preset_yaw
+                    found_yaw = self._yaw_scan_for_flare(scan_center, look_deadline)
+                if found_yaw is not None:
+                    spotted = True
+                    heading = found_yaw
+
+            aligned_yaw = pred_yaw if pred_yaw is not None else preset_yaw
             aligned_ok = False
             est_xy = None
-            if spotted or attempt > 1:
+            if spotted or self._measure_flare_bearing_and_pos() is not None:
                 if callable(set_ind):
                     set_ind('aligning')
                 cur_x, cur_y, _, cur_yaw_now = self._current_pose_xyzyaw()
-                # 边前进边对准：首轮撞击且当前前视已直接锁定目标杆（夹角 <25°）时，
-                # 跳过原地 STAY 刹停和静止 25 次采样，直接边冲刺边由 bump_servo 闭环锁中！
                 fast_meas = (
                     self._measure_flare_bearing_and_pos()
                     if (self._align_while_moving and attempt == 1)
@@ -994,25 +1112,65 @@ class FlareBumper:
                     aligned_ok, aligned_yaw, est_xy = self._align_yaw_to_flare(
                         cur_x, cur_y, self._bump_depth
                     )
-                if not aligned_ok and (not did_yaw_scan or attempt > 1) and self._yaw_scan_enabled and not self._is_cancelled():
-                    did_yaw_scan = True
+                if not aligned_ok and not did_look_search and not self._is_cancelled():
                     self._logger.warn(
-                        f'FlareBumper[{self._flare_color}]: attempt {attempt} align lost target -> running fallback yaw scan'
+                        f'FlareBumper[{self._flare_color}]: attempt {attempt} align lost target -> '
+                        f'looking at prior -> predicted -> yaw scan'
                     )
-                    scan_res = self._yaw_scan_for_flare(preset_yaw, deadline)
-                    if scan_res is not None:
+                    look_deadline = self._clock() + max(30.0, self._yaw_turn_timeout * 4.0)
+                    found_yaw = self._turn_and_observe(
+                        preset_yaw,
+                        f'prior ({self._target_x:.2f},{self._target_y:.2f})',
+                        self._look_hold_s,
+                        self._look_min_hits,
+                        look_deadline,
+                    )
+                    if found_yaw is None and pred_yaw is not None and not self._is_cancelled():
+                        if abs(_angle_diff_deg(pred_yaw, preset_yaw)) >= self._tracked_yaw_min_diff_deg:
+                            found_yaw = self._turn_and_observe(
+                                pred_yaw,
+                                f'predicted ({tracked_xy[0]:.2f},{tracked_xy[1]:.2f})',
+                                self._look_hold_s,
+                                self._look_min_hits,
+                                look_deadline,
+                            )
+                    if found_yaw is None and self._yaw_scan_enabled and not self._is_cancelled():
+                        scan_center = pred_yaw if pred_yaw is not None else preset_yaw
+                        found_yaw = self._yaw_scan_for_flare(scan_center, look_deadline)
+                    if found_yaw is not None:
                         cur_x, cur_y, _, _ = self._current_pose_xyzyaw()
                         aligned_ok, aligned_yaw, est_xy = self._align_yaw_to_flare(
                             cur_x, cur_y, self._bump_depth
                         )
                 if not aligned_ok:
-                    fallback_yaw = preset_yaw if self._use_field_nav else heading
-                    self._logger.warn(
-                        f'FlareBumper[{self._flare_color}]: attempt {attempt} align incomplete, '
-                        f'falling back to heading={fallback_yaw:.1f}°'
-                    )
-                    aligned_yaw = fallback_yaw
-                    est_xy = None
+                    if pred_yaw is not None and tracked_xy is not None:
+                        aligned_yaw = pred_yaw
+                        est_xy = tracked_xy
+                        self._logger.warn(
+                            f'FlareBumper[{self._flare_color}]: attempt {attempt} align incomplete, '
+                            f'falling back to predicted ({tracked_xy[0]:.2f},{tracked_xy[1]:.2f}) yaw={aligned_yaw:.1f}°'
+                        )
+                    else:
+                        aligned_yaw = preset_yaw if self._use_field_nav else heading
+                        est_xy = None
+                        self._logger.warn(
+                            f'FlareBumper[{self._flare_color}]: attempt {attempt} align incomplete, '
+                            f'falling back to prior heading={aligned_yaw:.1f}°'
+                        )
+            elif pred_yaw is not None and tracked_xy is not None:
+                aligned_yaw = pred_yaw
+                est_xy = tracked_xy
+                self._logger.warn(
+                    f'FlareBumper[{self._flare_color}]: attempt {attempt} not spotted after prior/predicted/scan, '
+                    f'falling back to predicted ({tracked_xy[0]:.2f},{tracked_xy[1]:.2f}) yaw={aligned_yaw:.1f}°'
+                )
+            else:
+                aligned_yaw = preset_yaw
+                est_xy = None
+                self._logger.warn(
+                    f'FlareBumper[{self._flare_color}]: attempt {attempt} not spotted after prior/predicted/scan, '
+                    f'falling back to prior yaw={aligned_yaw:.1f}°'
+                )
 
             # 5. 计算撞击终点并执行带接触检测的直行实撞（兼容刚性静态杆与水池柔性浮标）
             if callable(set_ind):
@@ -1035,14 +1193,16 @@ class FlareBumper:
             bump_goal_x = cur_x + bump_dist * math.cos(rad)
             bump_goal_y = cur_y + bump_dist * math.sin(rad)
 
+            # 3m 停船起冲时总路程可达 4.5m+，按实车巡航速度动态给足超时避免差 1 秒未撞完就超时倒车
+            eff_bump_timeout = max(self._bump_timeout, bump_dist / 0.08 + 15.0)
             self._logger.info(
                 f'FlareBumper[{self._flare_color}]: attempt {attempt}/{max_bump_attempts} '
                 f'bumping flare -> ({bump_goal_x:.2f}, {bump_goal_y:.2f}) '
                 f'dist={bump_dist:.2f}m (raw={raw_dist:.2f}m + overshoot={eff_overshoot:.2f}m, '
-                f'unseen_confirm={self._unseen_confirm_dist_m:.2f}m) '
+                f'unseen_confirm={self._unseen_confirm_dist_m:.2f}m, timeout={eff_bump_timeout:.0f}s) '
                 f'at z={self._bump_depth:.2f}m yaw={aligned_yaw:.1f}°'
             )
-            bump_deadline = self._clock() + self._bump_timeout
+            bump_deadline = self._clock() + eff_bump_timeout
             stall_anchor = None
             stall_since = None
             vel_hist: deque[tuple[float, float]] = deque(maxlen=40)
