@@ -214,18 +214,23 @@ class FieldNavigator:
         }
 
         self._subs = []
-        self._subs.append(node.create_subscription(
-            ObjectPositionArray,
-            '/perception/objects',
-            self._objects_cb,
-            10,
-        ))
-        self._subs.append(node.create_subscription(
-            PoseInfo,
-            '/basic_motion/pose_info',
-            self._pose_info_cb,
-            10,
-        ))
+        self._reuse_node_objects = hasattr(node, '_tracked_objects_lock') and hasattr(
+            node, '_tracked_objects'
+        )
+        if not self._reuse_node_objects:
+            self._subs.append(node.create_subscription(
+                ObjectPositionArray,
+                '/perception/objects',
+                self._objects_cb,
+                10,
+            ))
+        if not callable(getattr(node, 'map_to_odom', None)):
+            self._subs.append(node.create_subscription(
+                PoseInfo,
+                '/basic_motion/pose_info',
+                self._pose_info_cb,
+                10,
+            ))
         if self._stop_on_class_ids:
             for cam in ('front_left', 'front_right'):
                 self._subs.append(node.create_subscription(
@@ -340,9 +345,16 @@ class FieldNavigator:
 
     def _snapshot_obstacles(self) -> list[FieldObstacle]:
         now = self._clock()
-        with self._lock:
-            objs = list(self._latest_objects)
-            rx_t = self._latest_objects_rx_t
+        if getattr(self, '_reuse_node_objects', False):
+            with self._node._tracked_objects_lock:
+                snap = self._node._tracked_objects
+            if snap is None:
+                return []
+            rx_t, objs = float(snap[0]), list(snap[1])
+        else:
+            with self._lock:
+                objs = list(self._latest_objects)
+                rx_t = self._latest_objects_rx_t
         if not objs:
             return []
         if self._obstacle_max_age_s > 0.0 and rx_t > 0.0 and (now - rx_t) > self._obstacle_max_age_s:
@@ -639,10 +651,18 @@ class ObstacleFieldTracker:
 
         self._last_plan_t: float = -1e9
         self._last_plan: dict | None = None
-        self._subs = [
-            node.create_subscription(ObjectPositionArray, '/perception/objects', self._objects_cb, 10),
-            node.create_subscription(PoseInfo, '/basic_motion/pose_info', self._pose_info_cb, 10),
-        ]
+        self._subs = []
+        self._reuse_node_objects = hasattr(node, '_tracked_objects_lock') and hasattr(
+            node, '_tracked_objects'
+        )
+        if not self._reuse_node_objects:
+            self._subs.append(
+                node.create_subscription(ObjectPositionArray, '/perception/objects', self._objects_cb, 10)
+            )
+        if not callable(getattr(node, 'map_to_odom', None)):
+            self._subs.append(
+                node.create_subscription(PoseInfo, '/basic_motion/pose_info', self._pose_info_cb, 10)
+            )
 
     def _objects_cb(self, msg: ObjectPositionArray) -> None:
         with self._lock:
@@ -706,9 +726,16 @@ class ObstacleFieldTracker:
 
     def snapshot_obstacles(self, goal_xy: tuple[float, float]) -> list[FieldObstacle]:
         now = self._clock()
-        with self._lock:
-            objs = list(self._latest_objects)
-            rx_t = self._latest_objects_rx_t
+        if getattr(self, '_reuse_node_objects', False):
+            with self._node._tracked_objects_lock:
+                snap = self._node._tracked_objects
+            if snap is None:
+                return []
+            rx_t, objs = float(snap[0]), list(snap[1])
+        else:
+            with self._lock:
+                objs = list(self._latest_objects)
+                rx_t = self._latest_objects_rx_t
         if not objs:
             return []
         if self._obstacle_max_age_s > 0.0 and rx_t > 0.0 and (now - rx_t) > self._obstacle_max_age_s:

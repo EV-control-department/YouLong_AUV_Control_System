@@ -22,6 +22,7 @@ import rclpy
 import rclpy.signals
 from ament_index_python.packages import get_package_share_directory
 from rclpy.action import ActionClient, ActionServer, CancelResponse, GoalResponse
+from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from std_msgs.msg import Int32MultiArray, String, UInt8
@@ -322,8 +323,12 @@ class TaskRunnerNode(Node):
             'surface_in_square': self._task_surface_in_square,
         }
 
-        # Action client
-        self._action_client = ActionClient(self, BasicMotion, 'basic_motion')
+        # Action client placed in its own ReentrantCallbackGroup so subscription/timer
+        # callbacks or dynamic subscription teardown can never starve goal/result replies.
+        self._action_client_cb_group = ReentrantCallbackGroup()
+        self._action_client = ActionClient(
+            self, BasicMotion, 'basic_motion', callback_group=self._action_client_cb_group
+        )
         if not self._action_client.wait_for_server(timeout_sec=5.0):
             self.get_logger().error('BasicMotion action server not available!')
 
