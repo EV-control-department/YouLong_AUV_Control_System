@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import array
 import math
+import random
 import cv2
 import numpy as np
 from cv_bridge import CvBridge
@@ -89,6 +90,9 @@ class CameraRelayNode(Node):
         self.declare_parameter('sun_azimuth_deg', 30.0)
         self.declare_parameter('sun_elevation_deg', 65.0)
         self.declare_parameter('optical_seed', 0)
+        self.declare_parameter('frame_drop_prob', 0.0)
+        self._frame_drop_prob = max(0.0, min(0.8, float(self.get_parameter('frame_drop_prob').value)))
+        self._drop_rng = random.Random(303000 + int(self.get_parameter('optical_seed').value))
         self._optics = UnderwaterOpticsFilter(
             str(self.get_parameter('optical_preset').value),
             sun_azimuth_deg=float(self.get_parameter('sun_azimuth_deg').value),
@@ -225,6 +229,8 @@ class CameraRelayNode(Node):
             if now_s - last_s < min_interval:
                 return
             self._last_stitched_pub[pair] = now_s
+        if self._frame_drop_prob > 0.0 and self._drop_rng.random() < self._frame_drop_prob:
+            return
         try:
             left_array = self._resize_eye(self.bridge.imgmsg_to_cv2(left, "bgr8"))
             right_array = self._resize_eye(self.bridge.imgmsg_to_cv2(right, "bgr8"))

@@ -101,6 +101,19 @@ ENV_PRESETS: dict[str, dict[str, Any]] = {
         "domain_rand": True,
         "optical_preset": "domain_rand",
     },
+    "outdoor_real_stress": {
+        "label": "室外实机极限压力 (强眩光+洋流+DVL漂移/丢帧+推力器失配+掉帧)",
+        "jerlov": 0.30, "waves": 0.12, "particles": True,
+        "illuminance": 650, "light_rgb": "1.0 0.97 0.90",
+        "sun_az": 20, "sun_el": 34,
+        "randomize_sun": True,
+        "optical_preset": "harsh_glare",
+        "current_xyz": "0.06 0.06 0.0",
+        "frame_drop_prob": 0.12,
+        "dvl_scale_error": 0.015,
+        "dvl_dropout_prob": 0.03,
+        "thruster_gain_jitter": 0.10,
+    },
 }
 
 
@@ -247,6 +260,22 @@ def prepare_scenario(
         particles = root.find(".//ocean/particles")
         if particles is not None:
             particles.set("enabled", "true" if resolved_particles else "false")
+        ocean = root.find(".//ocean")
+        resolved_current_xyz: Optional[str] = None
+        if env_cfg.get("current_xyz") and ocean is not None:
+            parts = [float(v) for v in str(env_cfg["current_xyz"]).split()]
+            if len(parts) == 3:
+                cx = parts[0] * (-1.0 if env_rng.random() < 0.5 else 1.0)
+                cy = parts[1] * (-1.0 if env_rng.random() < 0.5 else 1.0)
+                cz = parts[2]
+                resolved_current_xyz = f"{cx:.3f} {cy:.3f} {cz:.3f}"
+                cur_el = ocean.find("current")
+                if cur_el is None:
+                    cur_el = ET.SubElement(ocean, "current")
+                vel_el = cur_el.find("velocity")
+                if vel_el is None:
+                    vel_el = ET.SubElement(cur_el, "velocity")
+                vel_el.set("xyz", resolved_current_xyz)
         sun = root.find(".//atmosphere/sun")
         if sun is not None:
             sun.set("azimuth", f"{resolved_sun_az:.1f}")
@@ -269,6 +298,11 @@ def prepare_scenario(
             "sun_el": resolved_sun_el,
             "illuminance": resolved_illum,
             "optical_preset": resolved_opt,
+            "current_xyz": resolved_current_xyz,
+            "frame_drop_prob": float(env_cfg.get("frame_drop_prob", 0.0)),
+            "dvl_scale_error": float(env_cfg.get("dvl_scale_error", 0.0)),
+            "dvl_dropout_prob": float(env_cfg.get("dvl_dropout_prob", 0.0)),
+            "thruster_gain_jitter": float(env_cfg.get("thruster_gain_jitter", 0.0)),
         }
 
     ET.ElementTree(root).write(ACTIVE_SCN_PATH, encoding="utf-8", xml_declaration=True)
@@ -530,11 +564,20 @@ class SimManager:
             sun_az = float(env_res.get("sun_az", 30.0))
             sun_el = float(env_res.get("sun_el", 65.0))
             opt_seed = int(seed) if seed is not None else 0
+            frame_drop = float(env_res.get("frame_drop_prob", 0.0))
+            dvl_scale = float(env_res.get("dvl_scale_error", 0.0))
+            dvl_drop = float(env_res.get("dvl_dropout_prob", 0.0))
+            thr_jitter = float(env_res.get("thruster_gain_jitter", 0.0))
             optical_launch_args = [
                 f"camera_optical_preset:={opt_preset}",
                 f"camera_sun_azimuth_deg:={sun_az:.1f}",
                 f"camera_sun_elevation_deg:={sun_el:.1f}",
                 f"camera_optical_seed:={opt_seed}",
+                f"camera_frame_drop_prob:={frame_drop:.3f}",
+                f"dvl_scale_error:={dvl_scale:.4f}",
+                f"dvl_dropout_prob:={dvl_drop:.3f}",
+                f"mcu_thruster_jitter:={thr_jitter:.3f}",
+                f"sim_disturb_seed:={opt_seed}",
             ]
 
             if run_mode == "distributed":

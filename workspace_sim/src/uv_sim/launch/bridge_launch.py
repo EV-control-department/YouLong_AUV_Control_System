@@ -125,6 +125,26 @@ def generate_launch_description():
             'camera_optical_seed', default_value='0',
             description='Deterministic RNG seed for camera_relay optical randomization',
         ),
+        DeclareLaunchArgument(
+            'camera_frame_drop_prob', default_value='0.0',
+            description='Probability [0..0.8] of dropping a stitched camera frame in camera_relay',
+        ),
+        DeclareLaunchArgument(
+            'dvl_scale_error', default_value='0.0',
+            description='Max per-run fractional DVL velocity scale bias [0..0.2] in dvl_sim',
+        ),
+        DeclareLaunchArgument(
+            'dvl_dropout_prob', default_value='0.0',
+            description='Probability [0..0.8] of marking a DVL velocity sample invalid in dvl_sim',
+        ),
+        DeclareLaunchArgument(
+            'mcu_thruster_jitter', default_value='0.0',
+            description='Max per-thruster fractional gain asymmetry [0..0.4] in mcu_sim',
+        ),
+        DeclareLaunchArgument(
+            'sim_disturb_seed', default_value='0',
+            description='Deterministic RNG seed for dvl_sim/mcu_sim disturbance models',
+        ),
 
         Node(package='uv_sim',executable='flare_contact_sim',name='flare_contact_sim',output='screen'),
         Node(package='uv_sim',executable='indicator_sim',name='indicator_sim',output='screen'),
@@ -146,6 +166,11 @@ def generate_launch_description():
             name='dvl_sim',
             output='screen',
             condition=UnlessCondition(HIL),
+            parameters=[{
+                'scale_error': LaunchConfiguration('dvl_scale_error'),
+                'dropout_prob': LaunchConfiguration('dvl_dropout_prob'),
+                'noise_seed': LaunchConfiguration('sim_disturb_seed'),
+            }],
         ),
         Node(
             package='uv_sim',
@@ -173,6 +198,8 @@ def generate_launch_description():
                 'hil_mode': HIL,
                 'heartbeat_timeout': 1.0,
                 'pid_config_file': LaunchConfiguration('pid_config_file'),
+                'thruster_gain_jitter': LaunchConfiguration('mcu_thruster_jitter'),
+                'noise_seed': LaunchConfiguration('sim_disturb_seed'),
             }],
         ),
         Node(
@@ -191,6 +218,7 @@ def generate_launch_description():
                 'sun_azimuth_deg': LaunchConfiguration('camera_sun_azimuth_deg'),
                 'sun_elevation_deg': LaunchConfiguration('camera_sun_elevation_deg'),
                 'optical_seed': LaunchConfiguration('camera_optical_seed'),
+                'frame_drop_prob': LaunchConfiguration('camera_frame_drop_prob'),
             }],
         ),
         Node(

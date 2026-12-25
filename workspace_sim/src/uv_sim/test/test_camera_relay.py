@@ -244,3 +244,25 @@ def test_desynced_timestamps_are_not_stitched(ros_context) -> None:
         assert len(recorders["front_stitched"].messages) == 1
     finally:
         node.destroy_node()
+
+
+def test_frame_drop_prob_drops_subset_of_stitched_frames(ros_context) -> None:
+    node = CameraRelayNode(
+        node_name="camera_relay_drop",
+        parameter_overrides=[
+            Parameter("frame_drop_prob", value=0.5),
+            Parameter("optical_seed", value=11),
+            Parameter("max_stitched_fps", value=0.0),
+        ],
+    )
+    bridge = CvBridge()
+    try:
+        recorders = _install_recorders(node)
+        for sec in range(1, 31):
+            node._front_left_img_cb(_image(bridge, width=8, stamp_sec=sec))
+            node._front_right_img_cb(_image(bridge, width=8, stamp_sec=sec))
+            node._relay_tick()
+        n = len(recorders["front_stitched"].messages)
+        assert 3 <= n <= 27
+    finally:
+        node.destroy_node()

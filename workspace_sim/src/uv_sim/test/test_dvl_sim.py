@@ -165,3 +165,30 @@ def test_the_published_velocity_is_the_dvl_value_not_the_origin_value(ros_contex
         assert out.velocity.y == pytest.approx(0.037)
     finally:
         node.destroy_node()
+
+
+def test_scale_error_and_dropout_are_deterministic(ros_context) -> None:
+    from rclpy.parameter import Parameter
+
+    node = DvlSimNode(
+        node_name="dvl_sim_disturb",
+        parameter_overrides=[
+            Parameter("scale_error", value=0.05),
+            Parameter("dropout_prob", value=0.5),
+            Parameter("noise_seed", value=7),
+        ],
+    )
+    try:
+        node.publisher = _Recorder()
+        for _ in range(40):
+            node._dvl_cb(_sim_dvl(velocity=(1.0, 0.0, 0.0), altitude=1.5))
+        msgs = node.publisher.messages
+        assert len(msgs) == 40
+        scales = [m.velocity.x for m in msgs]
+        assert all(0.95 <= s <= 1.05 for s in scales)
+        assert len(set(round(s, 6) for s in scales)) == 1
+        assert scales[0] != pytest.approx(1.0, abs=1e-6)
+        invalid = sum(1 for m in msgs if not m.velocity_valid)
+        assert 5 <= invalid <= 35
+    finally:
+        node.destroy_node()

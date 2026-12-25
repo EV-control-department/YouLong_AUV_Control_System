@@ -32,6 +32,7 @@ What it does, and why each part is a decision rather than plumbing:
 from __future__ import annotations
 
 import math
+import random
 
 import numpy as np
 from rclpy.node import Node
@@ -80,6 +81,17 @@ def beam_velocities(vector_xyz, beam_matrix=None) -> list[float]:
 class DvlSimNode(Node):
     def __init__(self, node_name: str = 'dvl_sim', **kwargs) -> None:
         super().__init__(node_name, **kwargs)
+        self.declare_parameter('scale_error', 0.0)
+        self.declare_parameter('dropout_prob', 0.0)
+        self.declare_parameter('noise_seed', 0)
+        self._scale_error = float(self.get_parameter('scale_error').value)
+        self._dropout_prob = max(0.0, min(0.8, float(self.get_parameter('dropout_prob').value)))
+        self._rng = random.Random(404000 + int(self.get_parameter('noise_seed').value))
+        # Persistent per-run scale bias within [1 - |e|, 1 + |e|]
+        self._vel_scale = (
+            1.0 + self._rng.uniform(-abs(self._scale_error), abs(self._scale_error))
+            if self._scale_error != 0.0 else 1.0
+        )
 
         self.publisher = self.create_publisher(Dvl, '/sim/sensor/dvl', 10)
         self.create_subscription(SimDvl, '/auv/dvl', self._dvl_cb, 10)
@@ -89,11 +101,13 @@ class DvlSimNode(Node):
         self.get_logger().info(
             f"DVL adapter: beam angle {DVL_BEAM_ANGLE_DEG:.1f} deg off vertical "
             f"(AQUA-SLAM alpha {math.degrees(DVL_ALPHA_RAD):.2f} deg), "
-            f"azimuths {list(DVL_BEAM_AZIMUTHS_DEG)}"
+            f"azimuths {list(DVL_BEAM_AZIMUTHS_DEG)}, "
+            f"vel_scale={self._vel_scale:.4f}, dropout_prob={self._dropout_prob:.3f}"
         )
 
     def _dvl_cb(self, msg: SimDvl) -> None:
-        velocity = (msg.velocity.x, msg.velocity.y, msg.velocity.z)
+        s = self._vel_scale
+        velocity = (msg.velocity.x * s, msg.velocity.y * s, msg.velocity.z * s)
 
         out = Dvl()
         out.header = msg.header
@@ -101,7 +115,10 @@ class DvlSimNode(Node):
         out.velocity.y = velocity[1]
         out.velocity.z = velocity[2]
         out.altitude = msg.altitude
-        out.velocity_valid = velocity_valid_from_altitude(msg.altitude)
+        valid = velocity_valid_from_altitude(msg.altitude)
+        if valid and self._dropout_prob > 0.0 and self._rng.random() < self._dropout_prob:
+            valid = False
+        out.velocity_valid = valid
         out.beam_velocity = beam_velocities(velocity)
 
         self.publisher.publish(out)

@@ -64,6 +64,15 @@ class McuSimNode(Node):
         self.declare_parameter('pid_config_file', '')
         self.declare_parameter('heartbeat_timeout', 0.0)
         self.declare_parameter('cascade_4dof', True)
+        self.declare_parameter('thruster_gain_jitter', 0.0)
+        self.declare_parameter('noise_seed', 0)
+        jitter = max(0.0, min(0.4, float(self.get_parameter('thruster_gain_jitter').value)))
+        if jitter > 0.0:
+            import random
+            rng = random.Random(606000 + int(self.get_parameter('noise_seed').value))
+            self._thruster_gains = [rng.uniform(1.0 - jitter, 1.0 + jitter) for _ in range(6)]
+        else:
+            self._thruster_gains = [1.0] * 6
         self._hil_mode = bool(self.get_parameter('hil_mode').value)
         self._pid_config_file = self.get_parameter('pid_config_file').value
         self._heartbeat_timeout = float(
@@ -391,6 +400,12 @@ class McuSimNode(Node):
         if self._controller is not None:
             self._controller.force_4dof = [x, y, z, rz]
         raw = mix_thruster_forces(x, y, z, rz, max_thrust=self._max_thrust)
+        gains = getattr(self, '_thruster_gains', None)
+        if gains is not None and any(g != 1.0 for g in gains):
+            raw = [
+                max(-self._max_thrust, min(self._max_thrust, float(r) * float(g)))
+                for r, g in zip(raw, gains)
+            ]
 
         cmd = Float64MultiArray()
         cmd.data = raw
