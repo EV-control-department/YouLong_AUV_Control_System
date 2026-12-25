@@ -506,11 +506,11 @@
         "down_search_hold_s": 0.0,
         "pre_align_settle_s": 0.8,
         "hold_after_align_s": 2.0,
-        "actuate_servo": false,
+        "actuate_servo": true,
         "servo_id": 2,
         "servo_deploy_angle_rad": -1.45,
         "servo_stow_angle_rad": 0.0,
-        "servo_reset_delay_s": 0.0
+        "servo_reset_delay_s": 3.0
       }
     },
     {

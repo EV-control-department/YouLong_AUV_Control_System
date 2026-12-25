@@ -33,8 +33,9 @@ from uv_sim.zit_odom import Navigation
 
 from nav_msgs.msg import Odometry
 from rclpy.node import Node
-from sensor_msgs.msg import Imu
+from sensor_msgs.msg import Imu, JointState
 from std_msgs.msg import Float64, Float64MultiArray, UInt8, UInt32, Float32MultiArray
+from std_srvs.srv import SetBool
 
 from zit6_interfaces.msg import ZitSetpoint, ZitStatus, ZitOdom, ZitServo, ZitServoState
 from zit6_interfaces.srv import GetParams, UpdateParams, SetOrigin
@@ -127,6 +128,17 @@ class McuSimNode(Node):
         self._dropper_servo_pub = self.create_publisher(Float64, '/auv/dropper_servo', 10)
         self._sauv_baffle_pub = self.create_publisher(Float64, '/sauv2026/joint/dropper_baffle', 10)
         self._sauv_pushrod_pub = self.create_publisher(Float64, '/sauv2026/joint/dropper_pushrod', 10)
+        self._sauv_arm3_pub = self.create_publisher(Float64, '/sauv2026/joint/arm_link3', 10)
+        self._sauv_arm2_pub = self.create_publisher(Float64, '/sauv2026/joint/arm_link2', 10)
+        self._sauv_arm1_pub = self.create_publisher(Float64, '/sauv2026/joint/arm_link1', 10)
+        self._arm_target_rad = 0.0
+        self._arm_current_rad = 0.0
+        self._arm3_actual_rad = None
+        self._arm_max_rate_rad_s = 1.0
+        self._magnet_enabled_once = False
+        self._sauv_magnet_cli = self.create_client(SetBool, '/sauv2026/magnet/set_enabled')
+        self.create_subscription(JointState, '/sauv2026/servos', self._sauv_servos_cb, 10)
+        self.create_timer(1.0, self._ensure_sauv_magnet_on)
         self.create_timer(0.2, lambda: self._servo_pub.publish(self._servo))
         self._odom_pub = self.create_publisher(ZitOdom, '/zit6/state/odom', 10)
         self.create_service(SetOrigin, '/zit6/cmd/setorigin', self._set_origin)
@@ -201,11 +213,66 @@ class McuSimNode(Node):
         if immediate is not None:      # force mode emits output straight away
             self._publish_thrust_from_4dof(*immediate)
 
+    def _sauv_servos_cb(self, msg: JointState) -> None:
+        for name, pos in zip(msg.name, msg.position):
+            if name.endswith('ArmLink3Joint'):
+                self._arm3_actual_rad = float(pos)
+                break
+
+    def _ensure_sauv_magnet_on(self) -> None:
+        if self._magnet_enabled_once:
+            return
+        cli = getattr(self, '_sauv_magnet_cli', None)
+        if cli is None or not cli.service_is_ready():
+            return
+        req = SetBool.Request()
+        req.data = True
+        future = cli.call_async(req)
+        future.add_done_callback(self._on_sauv_magnet_response)
+
+    def _on_sauv_magnet_response(self, future) -> None:
+        try:
+            res = future.result()
+            if res is not None and res.success:
+                self._magnet_enabled_once = True
+                self.get_logger().info('SAUV2026 permanent magnet enabled (SuctionCup ON)')
+        except Exception:
+            pass
+
+    def _publish_arm_joints(self, arm3_target: float) -> None:
+        arm3_pub = getattr(self, '_sauv_arm3_pub', None)
+        arm2_pub = getattr(self, '_sauv_arm2_pub', None)
+        arm1_pub = getattr(self, '_sauv_arm1_pub', None)
+        if arm3_pub is None and arm2_pub is None and arm1_pub is None:
+            return
+        actual = getattr(self, '_arm3_actual_rad', None)
+        arm_ref = actual if actual is not None else arm3_target
+        arm_slave = 0.7 * arm_ref + 0.3 * arm3_target
+        if arm3_pub is not None:
+            arm3_pub.publish(Float64(data=arm3_target))
+        if arm1_pub is not None:
+            arm1_pub.publish(Float64(data=arm_slave))
+        if arm2_pub is not None:
+            arm2_pub.publish(Float64(data=-arm_slave))
+
+    def _step_arm_linkage(self, dt: float) -> None:
+        target = float(getattr(self, '_arm_target_rad', 0.0))
+        cur = float(getattr(self, '_arm_current_rad', 0.0))
+        max_step = max(0.05, float(getattr(self, '_arm_max_rate_rad_s', 1.0))) * max(0.0, dt)
+        err = target - cur
+        if abs(err) <= max_step:
+            cur = target
+        else:
+            cur += math.copysign(max_step, err)
+        self._arm_current_rad = cur
+        self._publish_arm_joints(cur)
+
     def _servo_cb(self, msg: ZitServo) -> None:
         if msg.servo_id in (1, 2) and math.isfinite(msg.angle):
             setattr(self._servo, f'servo{msg.servo_id}_angle', msg.angle)
+            angle = float(msg.angle)
+            logger = self.get_logger() if hasattr(self, 'get_logger') else None
             if msg.servo_id == 1:
-                angle = float(msg.angle)
                 pub = getattr(self, '_dropper_servo_pub', None)
                 if pub is not None:
                     pub.publish(Float64(data=angle))
@@ -216,10 +283,21 @@ class McuSimNode(Node):
                 pushrod_pub = getattr(self, '_sauv_pushrod_pub', None)
                 if pushrod_pub is not None:
                     pushrod_pub.publish(Float64(data=0.035 if angle > 0.3 else 0.0))
-                self.get_logger().info(
-                    f'Dropper servo1 cmd: angle={angle:.3f}rad -> '
-                    f'baffle={max(0.0, min(1.35, angle)):.3f}rad'
-                )
+                if logger is not None:
+                    logger.info(
+                        f'Dropper servo1 cmd: angle={angle:.3f}rad -> '
+                        f'baffle={max(0.0, min(1.35, angle)):.3f}rad'
+                    )
+            elif msg.servo_id == 2:
+                arm_rad = max(-1.60, min(0.10, angle))
+                self._arm_target_rad = arm_rad
+                if not hasattr(self, '_arm_current_rad'):
+                    McuSimNode._publish_arm_joints(self, arm_rad)
+                if logger is not None:
+                    logger.info(
+                        f'Arm servo2 cmd: angle={angle:.3f}rad -> '
+                        f'clamped_arm3={arm_rad:.3f}rad'
+                    )
 
     def _set_origin(self, request, response):
         result = self._nav.set_origin(self._controller, time.monotonic(), response)
@@ -360,6 +438,7 @@ class McuSimNode(Node):
         if self._tick % THRUST_EVERY_N_TICKS == 0:
             self._publish_thr()
             self._odom_pub.publish(self._nav.snapshot(time.monotonic()))
+            self._step_arm_linkage(CONTROL_PERIOD_SECONDS * THRUST_EVERY_N_TICKS)
 
         for message in self._controller.update_ins_alignment(self._now_seconds()):
             self.get_logger().info(message)

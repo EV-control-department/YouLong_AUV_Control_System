@@ -184,3 +184,38 @@ def test_mcu_sim_bridges_servo1_to_dropper_topic():
     McuSimNode._servo_cb(node, ZitServo(servo_id=1, angle=math.nan))
     McuSimNode._servo_cb(node, ZitServo(servo_id=0, angle=1.0))
     assert len(published) == 1
+
+
+def test_mcu_sim_bridges_servo2_to_arm_linkage():
+    arm3, arm2, arm1 = [], [], []
+    node = SimpleNamespace(
+        _servo=ZitServoState(),
+        _sauv_arm3_pub=SimpleNamespace(publish=lambda m: arm3.append(m.data)),
+        _sauv_arm2_pub=SimpleNamespace(publish=lambda m: arm2.append(m.data)),
+        _sauv_arm1_pub=SimpleNamespace(publish=lambda m: arm1.append(m.data)),
+        _arm_target_rad=0.0,
+        _arm_current_rad=0.0,
+        _arm3_actual_rad=None,
+        _arm_max_rate_rad_s=1.0,
+    )
+    node._publish_arm_joints = lambda v: McuSimNode._publish_arm_joints(node, v)
+
+    # servo_id=2 deploys arm, clamped within [-1.60, 0.10]
+    McuSimNode._servo_cb(node, ZitServo(servo_id=2, angle=-2.5))
+    assert node._servo.servo2_angle == pytest.approx(-2.5)
+    assert node._arm_target_rad == pytest.approx(-1.60)
+
+    # Smooth ramp step advances at 1.0 rad/s and drives parallel four-bar links symmetrically
+    McuSimNode._step_arm_linkage(node, 0.5)
+    assert node._arm_current_rad == pytest.approx(-0.5)
+    assert arm3[-1] == pytest.approx(-0.5)
+    assert arm1[-1] == pytest.approx(-0.5)
+    assert arm2[-1] == pytest.approx(+0.5)
+
+    # Virtual-pin lock blends toward measured ArmLink3Joint position
+    node._arm3_actual_rad = -0.4
+    McuSimNode._step_arm_linkage(node, 0.1)
+    assert arm3[-1] == pytest.approx(-0.6)
+    expected_slave = 0.7 * (-0.4) + 0.3 * (-0.6)
+    assert arm1[-1] == pytest.approx(expected_slave)
+    assert arm2[-1] == pytest.approx(-expected_slave)

@@ -192,5 +192,5 @@ def test_tasks_json_orders_reacquire_after_flares_before_surface():
     idx_surface = names.index('surface_in_square')
     assert last_flare < idx_reacq < idx_surface
     reacq_params = data['tasks'][idx_reacq]['params']
-    assert reacq_params['actuate_servo'] is False
     assert reacq_params['servo_id'] == 2
+    assert reacq_params['servo_deploy_angle_rad'] == pytest.approx(-1.45)
