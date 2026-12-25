@@ -403,3 +403,17 @@ def test_world_commands_are_masked_after_the_rotation(golden) -> None:
     assert controller.target_vel["x"] == pytest.approx(0.0, abs=1e-9), "x 被 y 的旋转漏进来了"
     assert controller.target_vel["y"] == pytest.approx(7.0), "mask 说忽略 y，必须保留旧值"
     assert controller.target_vel["z"] == pytest.approx(0.5)
+
+
+def test_dive_step_freezes_vel_z_integral_and_caps_down_speed() -> None:
+    controller = _controller_from_defaults()
+    controller.cascade_4dof = True
+    controller.position_ctrl_enabled = True
+    controller.pos["z"] = 0.0
+    controller.vel["z"] = 0.0
+    controller.target_pos["z"] = 0.85
+    controller.pids["chassis.pid.vel.z"].integral = 0.0
+    for _ in range(30):
+        controller.step_position(0.1)
+    assert controller._last_vz_cmd == pytest.approx(0.10, abs=1e-6)
+    assert controller.pids["chassis.pid.vel.z"].integral == pytest.approx(0.0, abs=1e-9)

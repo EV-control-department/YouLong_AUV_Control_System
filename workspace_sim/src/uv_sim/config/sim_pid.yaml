@@ -42,7 +42,7 @@ chassis.pid.pos.x: {kp: 0.40, ki: 0.0, kd: 0.0, i_limit: 0.3}
 chassis.pid.pos.y: {kp: 0.55, ki: 0.0, kd: 0.0, i_limit: 0.2}
 # 位置外环必须纯 P（ki=0.0），避免与 vel.z 积分串联形成 180° 相位滞后极限环振荡；
 # kp=0.30 配合 MAX_VZ_MPS=0.16 / MAX_AZ_MPS2=0.09 防止下潜超调擦底（实车 g-=0.10 m/s²）
-chassis.pid.pos.z: {kp: 0.30, ki: 0.0, kd: 0.0, i_limit: 0.2, z_thrust_ff: 0.0}
+chassis.pid.pos.z: {kp: 0.35, ki: 0.0, kd: 0.0, i_limit: 0.2, z_thrust_ff: 0.0}
 chassis.pid.pos.yaw: {kp: 0.90, ki: 0.0, kd: 0.0, i_limit: 20.0}
 
 # yaw 串级的内环；增大阻尼 kd=1.5 并柔和 kp=28 消除 Mz 频繁反号抖动
@@ -52,5 +52,5 @@ chassis.pid.pos.yaw_rate: {kp: 28.0, ki: 1.0, kd: 1.5, i_limit: 15.0}
 # vel.z 单积分 ±700 居中于 -250（覆盖 -950..+450），稳态零误差覆盖投球前(-500)与投球后(+200)
 chassis.pid.vel.x: {kp: 4500.0, ki: 250.0, kd: 60.0, i_limit: 0.40}
 chassis.pid.vel.y: {kp: 5500.0, ki: 350.0, kd: 60.0, i_limit: 0.40}
-chassis.pid.vel.z: {kp: 5000.0, ki: 380.0, kd: 140.0, i_limit: 1.00, z_thrust_ff: -250.0}
+chassis.pid.vel.z: {kp: 11000.0, ki: 550.0, kd: 240.0, i_limit: 0.90, z_thrust_ff: -300.0}
 chassis.pid.vel.yaw: {kp: 28.0, ki: 1.0, kd: 1.5, i_limit: 15.0}

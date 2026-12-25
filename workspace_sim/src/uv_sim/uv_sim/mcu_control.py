@@ -48,6 +48,8 @@ MAX_VY_MPS = 0.6
 # At 0.50 m/s braking alone took ~1.25 m -> bottom-scraping; 0.16 m/s + 0.09 m/s^2
 # ramp keeps braking distance <= 0.13 m (aligned with 控制器设计_20261112.md).
 MAX_VZ_MPS = 0.16
+MAX_VZ_DOWN_MPS = 0.10
+MAX_VZ_UP_MPS = 0.16
 MAX_AZ_MPS2 = 0.09
 MAX_YAW_RATE_DEG = 45.0
 
@@ -324,7 +326,11 @@ class McuController:
         if self.cascade_4dof:
             vx_w = clamp(self.pids['chassis.pid.pos.x'].step(ex_w, dt), -MAX_VX_MPS, MAX_VX_MPS)
             vy_w = clamp(self.pids['chassis.pid.pos.y'].step(ey_w, dt), -MAX_VY_MPS, MAX_VY_MPS)
-            vz_raw = clamp(self.pids['chassis.pid.pos.z'].step(ez, dt), -MAX_VZ_MPS, MAX_VZ_MPS)
+            vz_raw = clamp(
+                self.pids['chassis.pid.pos.z'].step(ez, dt),
+                -MAX_VZ_UP_MPS,
+                MAX_VZ_DOWN_MPS,
+            )
             max_dvz = MAX_AZ_MPS2 * max(0.0, dt)
             vz_b = self._last_vz_cmd + clamp(vz_raw - self._last_vz_cmd, -max_dvz, max_dvz)
             self._last_vz_cmd = vz_b
@@ -336,11 +342,16 @@ class McuController:
             cmd_x = float(self.pids['chassis.pid.vel.x'].step(vx_b - self.vel['x'], dt))
             cmd_y = float(self.pids['chassis.pid.vel.y'].step(vy_b - self.vel['y'], dt))
             pid_vz = self.pids['chassis.pid.vel.z']
+            evz = vz_b - self.vel['z']
             prev_iz = pid_vz.integral
-            cmd_z = float(pid_vz.step(vz_b - self.vel['z'], dt))
-            # Anti-windup: freeze vel.z integrator when thrust command saturates in the same direction
-            if (cmd_z > 1000.0 and (vz_b - self.vel['z']) > 0.0) or (
-                cmd_z < -1000.0 and (vz_b - self.vel['z']) < 0.0
+            cmd_z = float(pid_vz.step(evz, dt))
+            # Anti-windup: freeze vel.z integrator when thrust saturates in the same
+            # direction OR during a large Z step transient (prevents dive overshoot).
+            if (
+                (cmd_z > 1000.0 and evz > 0.0)
+                or (cmd_z < -1000.0 and evz < 0.0)
+                or (ez > 0.15 and evz > 0.0)
+                or (ez < -0.15 and evz < 0.0)
             ):
                 pid_vz.integral = prev_iz
             return [cmd_x, cmd_y, cmd_z, cmd_rz]
