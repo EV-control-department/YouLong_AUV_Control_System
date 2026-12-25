@@ -364,7 +364,7 @@
     </visual>
     <material name="sauvc_PVC" />
     <look name="sauvc_apriltag_0" />
-    <world_transform xyz="32 11.2 1.15" rpy="0 0 0" />
+    <world_transform xyz="32 12.2 1.15" rpy="0 0 0" />
   </static>
   <static name="square_frame" type="model">
     <physical>
