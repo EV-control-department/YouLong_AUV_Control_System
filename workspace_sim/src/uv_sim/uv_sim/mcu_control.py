@@ -43,7 +43,12 @@ INS_DVL_ALIGN_SECONDS = 1.5
 #: aligned with ``third_party/AUV_zit6_cmake/UserApp/Config/config.json``.
 MAX_VX_MPS = 0.8
 MAX_VY_MPS = 0.6
-MAX_VZ_MPS = 0.5
+# Identified real-vehicle heave dynamics (20260519_004943): tau_z=2.64 s,
+# asymmetric g+=0.155 m/s^2 (dive) vs g-=0.100 m/s^2 (braking upward).
+# At 0.50 m/s braking alone took ~1.25 m -> bottom-scraping; 0.16 m/s + 0.09 m/s^2
+# ramp keeps braking distance <= 0.13 m (aligned with 控制器设计_20261112.md).
+MAX_VZ_MPS = 0.16
+MAX_AZ_MPS2 = 0.09
 MAX_YAW_RATE_DEG = 45.0
 
 #: Modes as reported in ``/zit6/state/status.control_level``.
@@ -75,6 +80,7 @@ class McuController:
         self.vel_ctrl_enabled = False
         self.current_pose_ready = False
         self.last_pid_time = start_time
+        self._last_vz_cmd = 0.0
 
         # ARM / heartbeat state.  Starts armed, and stays armed unless the
         # owning node drives the opt-in heartbeat watchdog (`mcu_sim`'s
@@ -266,6 +272,7 @@ class McuController:
                 # streaming SET goals (e.g. 10 Hz visual alignment) do not wipe
                 # inner-loop integrators or trigger D-kick on uncommanded axes.
                 if switching_mode:
+                    self._last_vz_cmd = 0.0
                     for path in ('chassis.pid.pos.x', 'chassis.pid.pos.y', 'chassis.pid.pos.z',
                                  'chassis.pid.pos.yaw', 'chassis.pid.pos.yaw_rate',
                                  'chassis.pid.vel.x', 'chassis.pid.vel.y', 'chassis.pid.vel.z'):
@@ -317,7 +324,10 @@ class McuController:
         if self.cascade_4dof:
             vx_w = clamp(self.pids['chassis.pid.pos.x'].step(ex_w, dt), -MAX_VX_MPS, MAX_VX_MPS)
             vy_w = clamp(self.pids['chassis.pid.pos.y'].step(ey_w, dt), -MAX_VY_MPS, MAX_VY_MPS)
-            vz_b = clamp(self.pids['chassis.pid.pos.z'].step(ez, dt), -MAX_VZ_MPS, MAX_VZ_MPS)
+            vz_raw = clamp(self.pids['chassis.pid.pos.z'].step(ez, dt), -MAX_VZ_MPS, MAX_VZ_MPS)
+            max_dvz = MAX_AZ_MPS2 * max(0.0, dt)
+            vz_b = self._last_vz_cmd + clamp(vz_raw - self._last_vz_cmd, -max_dvz, max_dvz)
+            self._last_vz_cmd = vz_b
 
             # Rotate world target velocity to body frame (R_ZYX^T for yaw)
             vx_b = cy * vx_w + sy * vy_w
@@ -325,7 +335,14 @@ class McuController:
 
             cmd_x = float(self.pids['chassis.pid.vel.x'].step(vx_b - self.vel['x'], dt))
             cmd_y = float(self.pids['chassis.pid.vel.y'].step(vy_b - self.vel['y'], dt))
-            cmd_z = float(self.pids['chassis.pid.vel.z'].step(vz_b - self.vel['z'], dt))
+            pid_vz = self.pids['chassis.pid.vel.z']
+            prev_iz = pid_vz.integral
+            cmd_z = float(pid_vz.step(vz_b - self.vel['z'], dt))
+            # Anti-windup: freeze vel.z integrator when thrust command saturates in the same direction
+            if (cmd_z > 1000.0 and (vz_b - self.vel['z']) > 0.0) or (
+                cmd_z < -1000.0 and (vz_b - self.vel['z']) < 0.0
+            ):
+                pid_vz.integral = prev_iz
             return [cmd_x, cmd_y, cmd_z, cmd_rz]
 
         ex_body = cy * ex_w + sy * ey_w
