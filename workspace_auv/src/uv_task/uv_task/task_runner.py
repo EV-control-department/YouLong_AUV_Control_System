@@ -955,6 +955,7 @@ class TaskRunnerNode(Node):
             'gate_passed': False,
             'apriltag_id': None,
             'flare_order': None,
+            'bumped_flare_cids': [],
             'dropped_drum_odom': None,
             'dropped_drum_color': None,
             'ball_reacquired': False,
@@ -1813,7 +1814,16 @@ class TaskRunnerNode(Node):
                 )
         bumper = FlareBumper(self, eff)
         try:
-            return bumper.execute()
+            ok = bumper.execute()
+            if ok:
+                bumped_cid = int(getattr(bumper, '_flare_cid', eff.get('flare_class_id', -1)))
+                if bumped_cid >= 0:
+                    with self._mission_state_lock:
+                        prev = list(self.mission_state.get('bumped_flare_cids') or [])
+                    if bumped_cid not in prev:
+                        prev.append(bumped_cid)
+                        self.update_mission_state(bumped_flare_cids=prev)
+            return ok
         finally:
             bumper.destroy()
 

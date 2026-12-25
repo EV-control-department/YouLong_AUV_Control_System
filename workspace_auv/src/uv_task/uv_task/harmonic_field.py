@@ -405,7 +405,64 @@ def _segment_clear(
     return True
 
 
-def _try_direct_or_tangent(
+def _effective_disk_radius(
+    robot_xy: tuple[float, float],
+    ob: FieldObstacle,
+    *,
+    robot_radius: float,
+    adaptive_inflation: bool,
+    k_sigma: float,
+    max_extra_inflate: float,
+) -> float:
+    """Compute inflated obstacle radius while shrinking extra halo if robot starts inside it."""
+    r_inf = _inflated_radius(ob, robot_radius, adaptive_inflation, k_sigma, max_extra_inflate)
+    d = math.hypot(float(ob.x) - robot_xy[0], float(ob.y) - robot_xy[1])
+    if d < r_inf + 0.10:
+        min_r = max(0.05, float(ob.radius)) + 0.15
+        r_inf = max(min_r, min(r_inf, d - 0.10))
+    return r_inf
+
+
+def _point_inside_walls(
+    x: float,
+    y: float,
+    bounds_xy: Optional[tuple[float, float, float, float]],
+    margin: float,
+) -> bool:
+    if bounds_xy is None:
+        return True
+    bxmin, bxmax, bymin, bymax = bounds_xy
+    return (
+        (bxmin + margin) <= x <= (bxmax - margin)
+        and (bymin + margin) <= y <= (bymax - margin)
+    )
+
+
+def _clamp_to_walls(
+    x: float,
+    y: float,
+    goal_xy: tuple[float, float],
+    bounds_xy: Optional[tuple[float, float, float, float]],
+    margin: float,
+) -> tuple[float, float]:
+    if bounds_xy is None:
+        return x, y
+    bxmin, bxmax, bymin, bymax = bounds_xy
+    lo_x = min(bxmin + margin, goal_xy[0])
+    hi_x = max(bxmax - margin, goal_xy[0])
+    lo_y = min(bymin + margin, goal_xy[1])
+    hi_y = max(bymax - margin, goal_xy[1])
+    if lo_x > hi_x:
+        lo_x, hi_x = bxmin, bxmax
+    if lo_y > hi_y:
+        lo_y, hi_y = bymin, bymax
+    return (
+        float(min(max(x, lo_x), hi_x)),
+        float(min(max(y, lo_y), hi_y)),
+    )
+
+
+def _try_short_range_quartic_or_straight(
     robot_xy: tuple[float, float],
     goal_xy: tuple[float, float],
     obstacles: Sequence[FieldObstacle],
@@ -415,14 +472,22 @@ def _try_direct_or_tangent(
     adaptive_inflation: bool,
     k_sigma: float,
     max_extra_inflate: float,
-    clear_margin: float = 0.25,
+    bounds_xy: Optional[tuple[float, float, float, float]] = None,
+    repulsion_power: float = 4.0,
+    repulsion_range_m: float = 1.6,
+    wall_repulsion_range_m: float = 1.4,
+    repulsion_gain: float = 0.55,
+    clear_margin: float = 0.15,
 ) -> Optional[dict]:
-    """Eliminate Laplace dipole 'half-heart' loops for clear or single-obstacle cases.
+    """Straight-hugging local planner with compact quartic ((1 - s/d0)^4 / s^2) repulsion.
 
-    - If the straight segment to goal clears every inflated obstacle, step straight.
-    - If a single obstacle blocks the line and its nearer tangent waypoint yields a
-      collision-free detour to the goal, steer cleanly past that edge.
-    - Otherwise return None so the full Laplace HPF solver handles cluttered layouts.
+    - Outside ``repulsion_range_m`` (and ``wall_repulsion_range_m`` for walls), repulsion is
+      identically zero so the AUV travels in a razor-straight line toward ``goal_xy``.
+    - Inside the compact range, a steep 4th-power repulsive barrier + goal-biased tangential
+      slip smoothly bends around obstacles and keeps the AUV off pool walls.
+    - Obstacles already behind the AUV do not pull it into backward C-shaped detours.
+    - Returns ``None`` if trapped (e.g. U-shaped obstacle cluster), delegating to the full
+      Laplace HPF solver so local-minima-free completeness is preserved.
     """
     rx, ry = float(robot_xy[0]), float(robot_xy[1])
     gx, gy = float(goal_xy[0]), float(goal_xy[1])
@@ -436,66 +501,175 @@ def _try_direct_or_tangent(
         (
             float(ob.x),
             float(ob.y),
-            _inflated_radius(ob, robot_radius, adaptive_inflation, k_sigma, max_extra_inflate),
+            _effective_disk_radius(
+                robot_xy,
+                ob,
+                robot_radius=robot_radius,
+                adaptive_inflation=adaptive_inflation,
+                k_sigma=k_sigma,
+                max_extra_inflate=max_extra_inflate,
+            ),
         )
         for ob in obstacles
     ]
-    if _segment_clear(rx, ry, gx, gy, disks, margin=clear_margin):
-        s = min(dist, step_dist)
-        nx, ny = rx + ux * s, ry + uy * s
-        return {
-            'next_xy': (float(nx), float(ny)),
-            'tangent_yaw_deg': float(math.degrees(math.atan2(uy, ux))),
-            'path_world': np.asarray([[rx, ry], [gx, gy]], dtype=np.float64),
-            'solve_ms': 0.0,
-            'iterations': 0,
-            'reached_local': True,
-            'dist_to_goal': float(dist),
-        }
 
-    # Find nearest blocking obstacle along [robot, goal]
+    # If multiple obstacles form a clustered barrier / U-trap ahead along [robot, goal],
+    # hand off directly to full Laplace HPF so we never walk into a local-minimum pocket.
+    corridor_blockers = 0
+    for ox, oy, r_eff in disks:
+        vx, vy = ox - rx, oy - ry
+        proj = vx * ux + vy * uy
+        if 0.05 < proj < dist + 0.5:
+            s_perp = abs(vx * (-uy) + vy * ux)
+            if s_perp < r_eff + 0.65:
+                corridor_blockers += 1
+    if corridor_blockers >= 2:
+        return None
+
+    # Sum short-range quartic repulsion from obstacles + 4 pool walls
+    fx_rep = 0.0
+    fy_rep = 0.0
+    p_exp = max(2.0, float(repulsion_power))
+    r_range = max(0.3, float(repulsion_range_m))
+    w_range = max(0.3, float(wall_repulsion_range_m))
+    k_rep = max(0.0, float(repulsion_gain))
+
+    for ox, oy, r_eff in disks:
+        vx, vy = ox - rx, oy - ry
+        d = math.hypot(vx, vy)
+        if d < 1e-6:
+            continue
+        proj = vx * ux + vy * uy
+        s = d - r_eff
+        # Ignore obstacles outside compact influence range, or already behind the AUV
+        if s >= r_range:
+            continue
+        if proj <= -0.05 and s > 0.05:
+            continue
+
+        u_norm = max(0.0, min(1.0, 1.0 - max(0.0, s) / r_range))
+        mag = k_rep * (u_norm ** p_exp) / (max(s, 0.12) ** 2)
+        # Radial unit vector away from obstacle
+        rad_x, rad_y = -vx / d, -vy / d
+        # Goal-biased tangential slip breaks dead-on symmetry and hugs the nearer side
+        s_perp = vx * (-uy) + vy * ux
+        side = -1.0 if s_perp >= 0.0 else 1.0
+        # Tangential vector perpendicular to radial, pointing toward the clearer side of goal
+        tan_x, tan_y = -uy * side, ux * side
+        if proj > 0.0:
+            fx_rep += mag * (0.55 * rad_x + 0.85 * tan_x)
+            fy_rep += mag * (0.55 * rad_y + 0.85 * tan_y)
+        else:
+            fx_rep += mag * rad_x
+            fy_rep += mag * rad_y
+
+    if bounds_xy is not None:
+        bxmin, bxmax, bymin, bymax = bounds_xy
+        # Four axis-aligned inner pool walls: push inward with quartic cutoff
+        wall_pushes = (
+            (rx - (bxmin + robot_radius), +1.0, 0.0),
+            ((bxmax - robot_radius) - rx, -1.0, 0.0),
+            (ry - (bymin + robot_radius), 0.0, +1.0),
+            ((bymax - robot_radius) - ry, 0.0, -1.0),
+        )
+        for s_w, nx_w, ny_w in wall_pushes:
+            if s_w < w_range:
+                u_w = max(0.0, min(1.0, 1.0 - max(0.0, s_w) / w_range))
+                mag_w = k_rep * (u_w ** p_exp) / (max(s_w, 0.12) ** 2)
+                fx_rep += mag_w * nx_w
+                fy_rep += mag_w * ny_w
+
+    s_step = min(dist, step_dist)
+
+    # Pure straight fast-path when no short-range repulsion is active and segment is clear
+    if math.hypot(fx_rep, fy_rep) < 1e-6:
+        nx, ny = _clamp_to_walls(rx + ux * s_step, ry + uy * s_step, goal_xy, bounds_xy, robot_radius)
+        if _segment_clear(rx, ry, nx, ny, disks, margin=clear_margin):
+            # Also verify no near-ahead blocking obstacle within r_range + s_step
+            ahead_clear = _segment_clear(
+                rx,
+                ry,
+                rx + ux * min(dist, s_step + 0.6),
+                ry + uy * min(dist, s_step + 0.6),
+                disks,
+                margin=clear_margin * 0.5,
+            )
+            if ahead_clear:
+                return {
+                    'next_xy': (float(nx), float(ny)),
+                    'tangent_yaw_deg': float(math.degrees(math.atan2(ny - ry, nx - rx))),
+                    'path_world': np.asarray([[rx, ry], [nx, ny]], dtype=np.float64),
+                    'solve_ms': 0.0,
+                    'iterations': 0,
+                    'reached_local': True,
+                    'dist_to_goal': float(dist),
+                }
+
+    # Combine attraction + quartic short-range repulsion
+    vx_tot = ux + fx_rep
+    vy_tot = uy + fy_rep
+    v_norm = math.hypot(vx_tot, vy_tot)
+    if v_norm > 1e-6:
+        dir_x, dir_y = vx_tot / v_norm, vy_tot / v_norm
+        # Reject if fighting goal (e.g. U-trap pocket) -> let full Laplace HPF escape!
+        if (dir_x * ux + dir_y * uy) > 0.20:
+            nx, ny = _clamp_to_walls(
+                rx + dir_x * s_step, ry + dir_y * s_step, goal_xy, bounds_xy, robot_radius
+            )
+            if _segment_clear(rx, ry, nx, ny, disks, margin=0.05):
+                return {
+                    'next_xy': (float(nx), float(ny)),
+                    'tangent_yaw_deg': float(math.degrees(math.atan2(ny - ry, nx - rx))),
+                    'path_world': np.asarray([[rx, ry], [nx, ny]], dtype=np.float64),
+                    'solve_ms': 0.0,
+                    'iterations': 0,
+                    'reached_local': True,
+                    'dist_to_goal': float(dist),
+                }
+
+    # Fallback to wall-aware tight single-obstacle tangent before full Laplace PDE
     block_idx = -1
     best_proj = dist
     best_signed_perp = 0.0
     for i, (ox, oy, r) in enumerate(disks):
         vx, vy = ox - rx, oy - ry
         proj = vx * ux + vy * uy
-        if proj <= -0.1 or proj >= dist + 0.1:
+        if proj <= 0.10 or proj >= dist + 0.1:
             continue
         s_perp = vx * (-uy) + vy * ux
         if abs(s_perp) < r + clear_margin and proj < best_proj:
             best_proj = proj
             block_idx = i
             best_signed_perp = s_perp
-    if block_idx < 0:
-        return None
-
-    ox, oy, r = disks[block_idx]
-    other_disks = [d for j, d in enumerate(disks) if j != block_idx]
-    # Try the nearer side first, then the opposite side if another obstacle blocks it
-    preferred_side = -1.0 if best_signed_perp >= 0.0 else 1.0
-    for side in (preferred_side, -preferred_side):
-        nx_dir, ny_dir = -uy * side, ux * side
-        wx = ox + nx_dir * (r + clear_margin)
-        wy = oy + ny_dir * (r + clear_margin)
-        if _segment_clear(rx, ry, wx, wy, other_disks, margin=clear_margin * 0.5) and _segment_clear(
-            wx, wy, gx, gy, other_disks, margin=clear_margin * 0.5
-        ):
-            ddx, ddy = wx - rx, wy - ry
-            dn = math.hypot(ddx, ddy)
-            if dn < 1e-4:
+    if block_idx >= 0:
+        ox, oy, r = disks[block_idx]
+        other_disks = [d for j, d in enumerate(disks) if j != block_idx]
+        preferred_side = -1.0 if best_signed_perp >= 0.0 else 1.0
+        for side in (preferred_side, -preferred_side):
+            nx_dir, ny_dir = -uy * side, ux * side
+            wx = ox + nx_dir * (r + clear_margin)
+            wy = oy + ny_dir * (r + clear_margin)
+            if not _point_inside_walls(wx, wy, bounds_xy, robot_radius):
                 continue
-            s = min(dist, step_dist)
-            tx, ty = rx + (ddx / dn) * s, ry + (ddy / dn) * s
-            return {
-                'next_xy': (float(tx), float(ty)),
-                'tangent_yaw_deg': float(math.degrees(math.atan2(ddy, ddx))),
-                'path_world': np.asarray([[rx, ry], [wx, wy], [gx, gy]], dtype=np.float64),
-                'solve_ms': 0.0,
-                'iterations': 0,
-                'reached_local': True,
-                'dist_to_goal': float(dist),
-            }
+            if _segment_clear(rx, ry, wx, wy, other_disks, margin=clear_margin * 0.5) and _segment_clear(
+                wx, wy, gx, gy, other_disks, margin=clear_margin * 0.5
+            ):
+                ddx, ddy = wx - rx, wy - ry
+                dn = math.hypot(ddx, ddy)
+                if dn < 1e-4:
+                    continue
+                tx, ty = _clamp_to_walls(
+                    rx + (ddx / dn) * s_step, ry + (ddy / dn) * s_step, goal_xy, bounds_xy, robot_radius
+                )
+                return {
+                    'next_xy': (float(tx), float(ty)),
+                    'tangent_yaw_deg': float(math.degrees(math.atan2(ty - ry, tx - rx))),
+                    'path_world': np.asarray([[rx, ry], [wx, wy], [gx, gy]], dtype=np.float64),
+                    'solve_ms': 0.0,
+                    'iterations': 0,
+                    'reached_local': True,
+                    'dist_to_goal': float(dist),
+                }
     return None
 
 
@@ -510,14 +684,18 @@ def plan_next_waypoint(
     robot_radius: float = 0.45,
     adaptive_inflation: bool = True,
     k_sigma: float = 1.8,
-    max_extra_inflate: float = 0.90,
+    max_extra_inflate: float = 0.45,
     bounds_xy: Optional[tuple[float, float, float, float]] = None,
     max_iter: int = 1200,
     prefer_direct_tangent: bool = True,
+    repulsion_power: float = 4.0,
+    repulsion_range_m: float = 1.6,
+    wall_repulsion_range_m: float = 1.4,
+    repulsion_gain: float = 0.55,
 ) -> dict:
-    """Solve one receding-horizon HPF step and return the next lookahead waypoint."""
-    if prefer_direct_tangent and bounds_xy is None:
-        sleek = _try_direct_or_tangent(
+    """Solve one receding-horizon step: straight-hugging quartic repulsion + HPF fallback."""
+    if prefer_direct_tangent:
+        sleek = _try_short_range_quartic_or_straight(
             robot_xy,
             goal_xy,
             obstacles,
@@ -526,6 +704,11 @@ def plan_next_waypoint(
             adaptive_inflation=adaptive_inflation,
             k_sigma=k_sigma,
             max_extra_inflate=max_extra_inflate,
+            bounds_xy=bounds_xy,
+            repulsion_power=repulsion_power,
+            repulsion_range_m=repulsion_range_m,
+            wall_repulsion_range_m=wall_repulsion_range_m,
+            repulsion_gain=repulsion_gain,
         )
         if sleek is not None:
             return sleek

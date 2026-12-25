@@ -48,8 +48,14 @@ _WIN_SIZE_M = 16.0              # 局部滑窗边长 (m)
 _RESOLUTION_M = 0.25            # 栅格分辨率 (m, 16m/0.25m -> 65x65 约 25-40ms)
 _ROBOT_RADIUS_M = 0.45          # AUV 基础安全膨胀半径 (m)
 _ADAPTIVE_INFLATION = True      # 是否根据定位质量/残差启用自适应额外膨胀
-_K_SIGMA = 1.8                  # 不确定度膨胀倍数 (extra = min(k_sigma * sigma, max_extra))
-_MAX_EXTRA_INFLATE_M = 0.90     # 自适应额外膨胀上限 (m)
+_K_SIGMA = 1.6                  # 不确定度膨胀倍数 (extra = min(k_sigma * sigma, max_extra))
+_MAX_EXTRA_INFLATE_M = 0.45     # 自适应额外膨胀上限 (m，收紧防止杆子膨胀成 3m 大球)
+_REPULSION_POWER = 4.0          # 短程斥力衰减指数（负四次方，远离障碍走直线、贴近再平滑拐开）
+_REPULSION_RANGE_M = 1.6        # 障碍物斥力截断距离（超出该净空距离斥力严格为 0，m）
+_WALL_REPULSION_RANGE_M = 1.4   # 水池四壁斥力截断距离 (m)
+_REPULSION_GAIN = 0.55          # 短程斥力增益系数
+_POOL_BOUNDS_MAP = (0.0, 50.0, -12.5, 12.5)  # SAUVC 2027 50m×25m 池壁 map 内边界 [xmin, xmax, ymin, ymax]
+_IGNORE_BUMPED_FLARES = True    # 自动免排斥黑板中已撞完的杆子（规则 9.4 撞完再碰不扣分，消除离杆大弧）
 _STEP_DIST_M = 0.65             # 每次重规划沿势场流线取的前瞻步长 (m)
 _DECEL_DIST_M = 1.60            # 距终点小于此距离时开始线性收敛前瞻步长，平滑减速防猛刹超调 (m)
 _MIN_STEP_DIST_M = 0.25         # 末端减速阶段前瞻步长下限 (m)
@@ -143,12 +149,27 @@ class FieldNavigator:
         )
         self._max_iter = max(100, int(self._params.get('max_iter', _MAX_ITER)))
 
-        # 可选边界 [xmin, xmax, ymin, ymax]
+        # 可选边界 [xmin, xmax, ymin, ymax]（odom 显式覆盖优先，否则按 pool_bounds_map 自动转 odom）
         raw_bounds = self._params.get('bounds_xy', None)
         self._bounds_xy = (
             tuple(float(v) for v in raw_bounds)
             if isinstance(raw_bounds, (list, tuple)) and len(raw_bounds) == 4
             else None
+        )
+        raw_map_bounds = self._params.get('pool_bounds_map', _POOL_BOUNDS_MAP)
+        self._pool_bounds_map = (
+            tuple(float(v) for v in raw_map_bounds)
+            if isinstance(raw_map_bounds, (list, tuple)) and len(raw_map_bounds) == 4
+            else None
+        )
+        self._repulsion_power = max(2.0, float(self._params.get('repulsion_power', _REPULSION_POWER)))
+        self._repulsion_range_m = max(0.3, float(self._params.get('repulsion_range_m', _REPULSION_RANGE_M)))
+        self._wall_repulsion_range_m = max(
+            0.3, float(self._params.get('wall_repulsion_range_m', _WALL_REPULSION_RANGE_M))
+        )
+        self._repulsion_gain = max(0.0, float(self._params.get('repulsion_gain', _REPULSION_GAIN)))
+        self._ignore_bumped_flares = bool(
+            self._params.get('ignore_bumped_flares', _IGNORE_BUMPED_FLARES)
         )
 
         # 障碍物过滤
@@ -282,6 +303,41 @@ class FieldNavigator:
         c, s = math.cos(rad), math.sin(rad)
         return (c * dx + s * dy, -s * dx + c * dy)
 
+    def _effective_ignore_class_ids(self) -> set[int]:
+        ignored = set(self._ignore_class_ids)
+        if self._ignore_bumped_flares:
+            state = getattr(self._node, 'mission_state', None)
+            if isinstance(state, dict):
+                lock = getattr(self._node, '_mission_state_lock', None)
+                if lock is not None:
+                    with lock:
+                        bumped = list(state.get('bumped_flare_cids') or ())
+                else:
+                    bumped = list(state.get('bumped_flare_cids') or ())
+                for c in bumped:
+                    ignored.add(int(c))
+        return ignored
+
+    def _effective_bounds_xy(self) -> tuple[float, float, float, float] | None:
+        if self._bounds_xy is not None:
+            return self._bounds_xy
+        if self._pool_bounds_map is None:
+            return None
+        with self._lock:
+            has_origin = (self._origin is not None) or callable(getattr(self._node, 'map_to_odom', None))
+        if not has_origin:
+            return None
+        mx0, mx1, my0, my1 = self._pool_bounds_map
+        corners = (
+            self._map_to_odom_xy(mx0, my0),
+            self._map_to_odom_xy(mx0, my1),
+            self._map_to_odom_xy(mx1, my0),
+            self._map_to_odom_xy(mx1, my1),
+        )
+        xs = [c[0] for c in corners]
+        ys = [c[1] for c in corners]
+        return (min(xs), max(xs), min(ys), max(ys))
+
     def _snapshot_obstacles(self) -> list[FieldObstacle]:
         now = self._clock()
         with self._lock:
@@ -292,10 +348,11 @@ class FieldNavigator:
         if self._obstacle_max_age_s > 0.0 and rx_t > 0.0 and (now - rx_t) > self._obstacle_max_age_s:
             return []
 
+        ignored_cids = self._effective_ignore_class_ids()
         result: list[FieldObstacle] = []
         for obj in objs:
             cid = int(obj.class_id)
-            if cid in self._ignore_class_ids:
+            if cid in ignored_cids:
                 continue
             if float(obj.confidence) < self._min_obstacle_conf:
                 continue
@@ -448,8 +505,12 @@ class FieldNavigator:
                     adaptive_inflation=self._adaptive_inflation and (stall_level == 0),
                     k_sigma=self._k_sigma,
                     max_extra_inflate=eff_extra,
-                    bounds_xy=self._bounds_xy,
+                    bounds_xy=self._effective_bounds_xy(),
                     max_iter=self._max_iter,
+                    repulsion_power=self._repulsion_power,
+                    repulsion_range_m=self._repulsion_range_m,
+                    wall_repulsion_range_m=self._wall_repulsion_range_m,
+                    repulsion_gain=self._repulsion_gain,
                 )
             nx, ny = plan['next_xy']
             if self._yaw_mode == 'tangent':
@@ -554,6 +615,27 @@ class ObstacleFieldTracker:
             if isinstance(raw_bounds, (list, tuple)) and len(raw_bounds) == 4
             else None
         )
+        raw_map_bounds = p.get('field_pool_bounds_map', p.get('pool_bounds_map', _POOL_BOUNDS_MAP))
+        self._pool_bounds_map = (
+            tuple(float(v) for v in raw_map_bounds)
+            if isinstance(raw_map_bounds, (list, tuple)) and len(raw_map_bounds) == 4
+            else None
+        )
+        self._repulsion_power = max(
+            2.0, float(p.get('field_repulsion_power', p.get('repulsion_power', _REPULSION_POWER)))
+        )
+        self._repulsion_range_m = max(
+            0.3, float(p.get('field_repulsion_range_m', p.get('repulsion_range_m', _REPULSION_RANGE_M)))
+        )
+        self._wall_repulsion_range_m = max(
+            0.3, float(p.get('field_wall_repulsion_range_m', p.get('wall_repulsion_range_m', _WALL_REPULSION_RANGE_M)))
+        )
+        self._repulsion_gain = max(
+            0.0, float(p.get('field_repulsion_gain', p.get('repulsion_gain', _REPULSION_GAIN)))
+        )
+        self._ignore_bumped_flares = bool(
+            p.get('field_ignore_bumped_flares', p.get('ignore_bumped_flares', _IGNORE_BUMPED_FLARES))
+        )
 
         self._last_plan_t: float = -1e9
         self._last_plan: dict | None = None
@@ -587,6 +669,41 @@ class ObstacleFieldTracker:
         c, s = math.cos(rad), math.sin(rad)
         return (c * dx + s * dy, -s * dx + c * dy)
 
+    def _effective_ignore_class_ids(self) -> set[int]:
+        ignored = set(self._ignore_class_ids)
+        if self._ignore_bumped_flares:
+            state = getattr(self._node, 'mission_state', None)
+            if isinstance(state, dict):
+                lock = getattr(self._node, '_mission_state_lock', None)
+                if lock is not None:
+                    with lock:
+                        bumped = list(state.get('bumped_flare_cids') or ())
+                else:
+                    bumped = list(state.get('bumped_flare_cids') or ())
+                for c in bumped:
+                    ignored.add(int(c))
+        return ignored
+
+    def _effective_bounds_xy(self) -> tuple[float, float, float, float] | None:
+        if self._bounds_xy is not None:
+            return self._bounds_xy
+        if self._pool_bounds_map is None:
+            return None
+        with self._lock:
+            has_origin = (self._origin is not None) or callable(getattr(self._node, 'map_to_odom', None))
+        if not has_origin:
+            return None
+        mx0, mx1, my0, my1 = self._pool_bounds_map
+        corners = (
+            self._map_to_odom_xy(mx0, my0),
+            self._map_to_odom_xy(mx0, my1),
+            self._map_to_odom_xy(mx1, my0),
+            self._map_to_odom_xy(mx1, my1),
+        )
+        xs = [c[0] for c in corners]
+        ys = [c[1] for c in corners]
+        return (min(xs), max(xs), min(ys), max(ys))
+
     def snapshot_obstacles(self, goal_xy: tuple[float, float]) -> list[FieldObstacle]:
         now = self._clock()
         with self._lock:
@@ -598,10 +715,11 @@ class ObstacleFieldTracker:
             return []
 
         gx, gy = float(goal_xy[0]), float(goal_xy[1])
+        ignored_cids = self._effective_ignore_class_ids()
         result: list[FieldObstacle] = []
         for obj in objs:
             cid = int(obj.class_id)
-            if cid in self._ignore_class_ids:
+            if cid in ignored_cids:
                 continue
             if float(obj.confidence) < self._min_obstacle_conf:
                 continue
@@ -650,13 +768,24 @@ class ObstacleFieldTracker:
         else:
             eff_step = min(rem, step_dist)
 
-        # Fast-path: no active obstacles inside the local window -> zero SOR overhead
+        # Fast-path: no active obstacles AND safely away from pool walls -> zero overhead straight step
         half = 0.5 * self._win_size_m + 1.5
         active_obs = [
             ob for ob in obstacles
             if abs(ob.x - rx) <= half and abs(ob.y - ry) <= half
         ]
-        if not active_obs:
+        eff_bounds = self._effective_bounds_xy()
+        near_wall = False
+        if eff_bounds is not None:
+            bxmin, bxmax, bymin, bymax = eff_bounds
+            w_trig = self._wall_repulsion_range_m + self._robot_radius_m + 0.5
+            near_wall = (
+                (rx - bxmin) < w_trig
+                or (bxmax - rx) < w_trig
+                or (ry - bymin) < w_trig
+                or (bymax - ry) < w_trig
+            )
+        if not active_obs and not near_wall:
             self._stall_anchor = (rx, ry)
             self._stall_anchor_t = now
             self._stall_level = 0
@@ -704,8 +833,12 @@ class ObstacleFieldTracker:
             adaptive_inflation=self._adaptive_inflation and (self._stall_level == 0),
             k_sigma=self._k_sigma,
             max_extra_inflate=eff_extra,
-            bounds_xy=self._bounds_xy,
+            bounds_xy=eff_bounds,
             max_iter=self._max_iter,
+            repulsion_power=self._repulsion_power,
+            repulsion_range_m=self._repulsion_range_m,
+            wall_repulsion_range_m=self._wall_repulsion_range_m,
+            repulsion_gain=self._repulsion_gain,
         )
         self._last_plan = plan
         self._last_plan_t = now

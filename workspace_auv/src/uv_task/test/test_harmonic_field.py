@@ -138,3 +138,99 @@ def test_field_navigator_avoids_orange_flare_and_reaches_goal():
     assert min_dist >= 0.55, f'Too close to obstacle at (4,0): min_dist={min_dist:.3f}m'
     max_lat = max(abs(g[1][1]) for g in node.goals)
     assert max_lat >= 0.60, f'Expected smooth lateral detour, max |y|={max_lat:.3f}m'
+
+
+def test_quartic_repulsion_stays_straight_outside_range_and_tight_near_pole():
+    """Outside repulsion_range_m the path is dead straight; dead-ahead pole bends tightly."""
+    # Off-axis pole 2.5m away (outside r_eff + 1.6m) -> strictly straight line (y == 0)
+    far_obs = [FieldObstacle(x=5.0, y=2.5, radius=0.12, quality=0.9)]
+    p_far = plan_next_waypoint(
+        (0.0, 0.0), (10.0, 0.0), far_obs, step_dist=1.0, robot_radius=0.45, adaptive_inflation=False
+    )
+    assert abs(p_far['next_xy'][1]) < 1e-6
+
+    # Dead-ahead pole at (5, 0): simulate full transit (0,0) -> (10,0) and verify tight arc + safe clearance
+    pos = (0.0, 0.0)
+    goal = (10.0, 0.0)
+    obs = [FieldObstacle(x=5.0, y=0.0, radius=0.12, quality=0.9)]
+    path_len = 0.0
+    max_lat = 0.0
+    min_clr = float('inf')
+    for _ in range(40):
+        if math.hypot(goal[0] - pos[0], goal[1] - pos[1]) <= 0.4:
+            break
+        plan = plan_next_waypoint(
+            pos, goal, obs, step_dist=0.5, robot_radius=0.45, adaptive_inflation=False,
+            repulsion_power=4.0, repulsion_range_m=1.6,
+        )
+        nxt = plan['next_xy']
+        path_len += math.hypot(nxt[0] - pos[0], nxt[1] - pos[1])
+        pos = nxt
+        max_lat = max(max_lat, abs(pos[1]))
+        min_clr = min(min_clr, math.hypot(pos[0] - 5.0, pos[1]) - 0.12)
+    assert math.hypot(goal[0] - pos[0], goal[1] - pos[1]) <= 0.5
+    assert min_clr >= 0.40, f'Too close to pole: min_clr={min_clr:.3f}m'
+    assert max_lat <= 1.35, f'Detour too wide: max_lat={max_lat:.3f}m'
+    assert path_len <= 10.6, f'Path too bloated: len={path_len:.2f}m'
+
+
+def test_departing_adjacent_obstacle_does_not_loop_backward():
+    """Starting 0.25m from a pole must fly cleanly toward goal instead of curving 180 deg backward."""
+    obs = [FieldObstacle(x=0.0, y=0.0, radius=0.12, quality=0.5)]
+    plan = plan_next_waypoint(
+        (0.25, 0.05),
+        (-6.0, 3.0),
+        obs,
+        step_dist=1.0,
+        robot_radius=0.50,
+        adaptive_inflation=True,
+        max_extra_inflate=0.45,
+    )
+    nx, ny = plan['next_xy']
+    # Must make immediate forward progress toward (-6, 3), NOT get shoved right (+x)
+    assert nx < 0.25, f'Expected immediate progress toward -x goal, got next=({nx:.2f}, {ny:.2f})'
+
+
+def test_pool_walls_repel_inward_with_quartic_field():
+    """AUV moving near a pool wall must be smoothly pushed inward away from the wall."""
+    # Pool wall at y_min = 0.0; robot at y = 0.75 (clearance s_w = 0.75 - 0.45 = 0.30m < 1.4m)
+    plan = plan_next_waypoint(
+        (5.0, 0.75),
+        (12.0, 0.75),
+        [],
+        step_dist=1.0,
+        robot_radius=0.45,
+        bounds_xy=(0.0, 25.0, 0.0, 20.0),
+        wall_repulsion_range_m=1.4,
+    )
+    assert plan['next_xy'][1] > 0.85, f'Expected inward push off y=0 wall, got {plan["next_xy"]}'
+
+
+def test_bumped_flares_in_mission_state_are_ignored():
+    """ObstacleFieldTracker must automatically ignore flares recorded in mission_state['bumped_flare_cids']."""
+    from uv_task.field_navigator import ObstacleFieldTracker
+
+    subs = {}
+
+    class _Node:
+        mission_state = {'bumped_flare_cids': [1]}
+
+        def create_subscription(self, _m, topic, cb, _q):
+            subs[topic] = cb
+            return topic
+
+        def destroy_subscription(self, _s):
+            pass
+
+    node = _Node()
+    tracker = ObstacleFieldTracker(node, {}, default_ignore_class_ids=(5,))
+    subs['/basic_motion/pose_info'](SimpleNamespace(origin_x=0.0, origin_y=0.0, origin_yaw=0.0))
+    subs['/perception/objects'](SimpleNamespace(objects=[
+        SimpleNamespace(class_id=1, class_name='blue_stick', world_x=3.0, world_y=0.0, confidence=0.9, localization_quality=0.8, ray_residual_m=0.05),
+        SimpleNamespace(class_id=7, class_name='yellow_stick', world_x=5.0, world_y=0.0, confidence=0.9, localization_quality=0.8, ray_residual_m=0.05),
+    ]))
+    obs = tracker.snapshot_obstacles((10.0, 0.0))
+    cids = [o.class_id for o in obs]
+    assert 1 not in cids, 'Already-bumped blue_stick (1) should be ignored'
+    assert 7 in cids, 'Unbumped yellow_stick (7) must still be avoided'
+    tracker.destroy()
