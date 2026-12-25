@@ -131,17 +131,18 @@ def test_alignment_only_uses_cad_offset_and_skips_servo2():
     assert node.mission_state['ball_reacquired'] is False
 
     # WTRAVEL updates node._cmd_yaw to the approach bearing; SET must apply the
-    # body-frame ArmMagnet offset rotated by that exact yaw.
-    set_goals = [g for g in node.goals if g[0] == BasicMotion.Goal.SET and g[2] == 'xyzrz']
-    assert len(set_goals) == 1
-    vals = set_goals[0][1]
+    # body-frame ArmMagnet offset rotated by that exact yaw (split into xyrz + z).
+    xy_goals = [g for g in node.goals if g[0] == BasicMotion.Goal.SET and g[2] == 'xyrz']
+    z_goals = [g for g in node.goals if g[0] == BasicMotion.Goal.SET and g[2] == 'z']
+    assert len(xy_goals) == 1
+    vals = xy_goals[0][1]
     yaw_rad = math.radians(node._cmd_yaw)
     expected_x = 20.2 + 0.0955 * math.cos(yaw_rad) - (-0.0889) * math.sin(yaw_rad)
     expected_y = 2.1 + 0.0955 * math.sin(yaw_rad) + (-0.0889) * math.cos(yaw_rad)
     assert vals[0] == pytest.approx(expected_x, abs=1e-4)
     assert vals[1] == pytest.approx(expected_y, abs=1e-4)
-    assert vals[2] == pytest.approx(0.95, abs=1e-4)
     assert vals[3] == pytest.approx(node._cmd_yaw, abs=1e-4)
+    assert z_goals[-1][1][2] == pytest.approx(0.95, abs=1e-4)
 
     # Also verify exact yaw=90 deg rotation when already holding yaw=90
     node2 = _FakeNode(
@@ -163,7 +164,7 @@ def test_alignment_only_uses_cad_offset_and_skips_servo2():
     )
     r2._navigate_to_drum = lambda tx, ty: True
     assert r2.execute() is True
-    vals2 = [g for g in node2.goals if g[0] == BasicMotion.Goal.SET and g[2] == 'xyzrz'][0][1]
+    vals2 = [g for g in node2.goals if g[0] == BasicMotion.Goal.SET and g[2] == 'xyrz'][0][1]
     assert vals2[0] == pytest.approx(20.2 + 0.0889, abs=1e-4)
     assert vals2[1] == pytest.approx(2.1 + 0.0955, abs=1e-4)
 

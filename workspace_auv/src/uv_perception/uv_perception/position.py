@@ -223,9 +223,9 @@ class PositionNode(Node):
                 '2': [10.0, 14.0],   # gate_green_stick (rule: ~12m ±2m)
                 '3': [10.0, 14.0],   # gate_red_stick (rule: ~12m ±2m)
                 '6': [4.0, 8.0],     # yellow_flag / orange obstacle (rule: 4~8m)
-                '1': [8.0, 22.0],    # blue_stick
-                '5': [8.0, 22.0],    # red_stick
-                '7': [8.0, 22.0],    # yellow_stick
+                '1': [12.5, 22.0],   # blue_stick (past gate, excludes gate posts at 10.9~12.0m)
+                '5': [12.5, 22.0],   # red_stick (past gate)
+                '7': [12.5, 22.0],   # yellow_stick (past gate)
             }),
         )
         self._class_odom_x_bounds: dict[int, tuple[float, float]] = {}

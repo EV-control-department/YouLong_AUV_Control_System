@@ -166,6 +166,26 @@ class GatePasser:
         self._gate_green_cid = int(
             self._params.get('gate_green_class_id', _GATE_GREEN_CLASS_ID)
         )
+        # 弱/零样本 YOLO 常把门柱误标为同色立标（如 gate_red->red_stick, gate_green->yellow_stick）。
+        # 主类别优先，缺检时允许按别名单柱/双柱配合门区 X 围栏与左右几何校验兜底。
+        default_red_aliases = [5] if self._gate_red_cid == 3 else []
+        default_green_aliases = [7] if self._gate_green_cid == 2 else []
+        self._gate_red_alias_cids = tuple(
+            int(c) for c in self._params.get('gate_red_alias_ids', default_red_aliases)
+            if int(c) != self._gate_red_cid
+        )
+        self._gate_green_alias_cids = tuple(
+            int(c) for c in self._params.get('gate_green_alias_ids', default_green_aliases)
+            if int(c) != self._gate_green_cid
+        )
+        raw_x_bounds = self._params.get('gate_x_bounds', None)
+        if isinstance(raw_x_bounds, (list, tuple)) and len(raw_x_bounds) == 2:
+            self._gate_x_bounds: tuple[float, float] | None = (
+                float(raw_x_bounds[0]),
+                float(raw_x_bounds[1]),
+            )
+        else:
+            self._gate_x_bounds = None
         self._require_both_posts = bool(
             self._params.get('require_both_posts', _REQUIRE_BOTH_POSTS)
         )
@@ -438,8 +458,13 @@ class GatePasser:
     def _is_cancelled(self) -> bool:
         return bool(self._stopped or getattr(self._node, 'stopped', False))
 
-    def _best_in_frame(self, msg: DetectionArray, class_id: int):
-        return max(
+    def _best_in_frame(
+        self,
+        msg: DetectionArray,
+        class_id: int,
+        alias_ids: tuple[int, ...] = (),
+    ):
+        primary = max(
             (
                 d for d in msg.detections
                 if d.class_id == class_id and d.confidence >= self._min_confidence
@@ -447,13 +472,99 @@ class GatePasser:
             key=lambda d: d.confidence,
             default=None,
         )
+        if primary is not None or not alias_ids:
+            return primary
+        alias_set = set(alias_ids)
+        return max(
+            (
+                d for d in msg.detections
+                if d.class_id in alias_set and d.confidence >= self._min_confidence
+            ),
+            key=lambda d: d.confidence,
+            default=None,
+        )
+
+    def _candidates_in_frame(
+        self,
+        msg: DetectionArray,
+        class_id: int,
+        alias_ids: tuple[int, ...] = (),
+    ) -> list[tuple[bool, object]]:
+        """返回 (is_alias, det) 列表，主类别优先、置信度降序。"""
+        out: list[tuple[bool, object]] = []
+        alias_set = set(alias_ids)
+        for d in msg.detections:
+            if d.confidence < self._min_confidence:
+                continue
+            if d.class_id == class_id:
+                out.append((False, d))
+            elif d.class_id in alias_set:
+                out.append((True, d))
+        out.sort(key=lambda item: (1 if item[0] else 0, -float(item[1].confidence)))
+        return out
+
+    def _is_valid_gate_post_3d(
+        self,
+        pt: tuple[float, float, float],
+        *,
+        is_alias: bool,
+    ) -> bool:
+        cx, _ = self._current_xy()
+        if pt[0] <= cx + 0.25:
+            return False
+        if self._gate_x_bounds is not None:
+            lo, hi = self._gate_x_bounds
+            if not (lo <= pt[0] <= hi):
+                return False
+        elif is_alias:
+            # 未显式配置 gate_x_bounds 时，别名柱仅接受中近距门柱（<= 8.5 m），防止误锁远端立标
+            if (pt[0] - cx) > 8.5:
+                return False
+        return True
+
+    def _triangulate_post(
+        self,
+        lmsg: DetectionArray,
+        rmsg: DetectionArray,
+        primary_cid: int,
+        alias_cids: tuple[int, ...],
+        lpose,
+        rpose,
+    ) -> tuple[tuple[float, float, float], bool] | None:
+        """从左右目候选中三角测距出最可靠的单侧门柱 (pt3d, is_alias)。"""
+        lcands = self._candidates_in_frame(lmsg, primary_cid, alias_cids)
+        rcands = self._candidates_in_frame(rmsg, primary_cid, alias_cids)
+        if not lcands or not rcands:
+            return None
+        # 先匹配同类别对（主类优先），再允许跨别名匹配（如左目 gate_green、右目 yellow_stick）
+        for same_class_only in (True, False):
+            for l_alias, ld in lcands:
+                for r_alias, rd in rcands:
+                    if same_class_only and ld.class_id != rd.class_id:
+                        continue
+                    pt = self._triangulate_pair(
+                        (ld.pixel_x, ld.pixel_y),
+                        (rd.pixel_x, rd.pixel_y),
+                        lpose,
+                        rpose,
+                    )
+                    if pt is None:
+                        continue
+                    is_alias = bool(l_alias or r_alias)
+                    if self._is_valid_gate_post_3d(pt, is_alias=is_alias):
+                        return pt, is_alias
+        return None
 
     def _frame_has_gate(self, msg: DetectionArray) -> bool:
         """判断单帧前视检测中是否识别到了门。"""
         if self._gate_cid >= 0:
             return self._best_in_frame(msg, self._gate_cid) is not None
-        has_red = self._best_in_frame(msg, self._gate_red_cid) is not None
-        has_green = self._best_in_frame(msg, self._gate_green_cid) is not None
+        has_red = self._best_in_frame(
+            msg, self._gate_red_cid, self._gate_red_alias_cids
+        ) is not None
+        has_green = self._best_in_frame(
+            msg, self._gate_green_cid, self._gate_green_alias_cids
+        ) is not None
         if self._require_both_posts:
             return has_red and has_green
         return has_red or has_green
@@ -525,38 +636,48 @@ class GatePasser:
                 (ld.pixel_x, ld.pixel_y), (rd.pixel_x, rd.pixel_y), lpose, rpose
             )
 
-        # 模式 B：红/绿双门柱组合（优先双柱中点，单柱丢失时按固定门宽推断门中心）
-        l_red = self._best_in_frame(lmsg, self._gate_red_cid)
-        r_red = self._best_in_frame(rmsg, self._gate_red_cid)
-        l_green = self._best_in_frame(lmsg, self._gate_green_cid)
-        r_green = self._best_in_frame(rmsg, self._gate_green_cid)
-
-        p_red = None
-        if l_red is not None and r_red is not None:
-            p_red = self._triangulate_pair(
-                (l_red.pixel_x, l_red.pixel_y),
-                (r_red.pixel_x, r_red.pixel_y),
-                lpose,
-                rpose,
-            )
-        p_green = None
-        if l_green is not None and r_green is not None:
-            p_green = self._triangulate_pair(
-                (l_green.pixel_x, l_green.pixel_y),
-                (r_green.pixel_x, r_green.pixel_y),
-                lpose,
-                rpose,
-            )
+        # 模式 B：红/绿双门柱组合（主类别优先 + 别名类别受门区围栏/间距校验保护）
+        red_res = self._triangulate_post(
+            lmsg, rmsg, self._gate_red_cid, self._gate_red_alias_cids, lpose, rpose
+        )
+        green_res = self._triangulate_post(
+            lmsg, rmsg, self._gate_green_cid, self._gate_green_alias_cids, lpose, rpose
+        )
+        p_red = red_res[0] if red_res is not None else None
+        p_green = green_res[0] if green_res is not None else None
+        red_alias = red_res[1] if red_res is not None else False
+        green_alias = green_res[1] if green_res is not None else False
+        red_sign = 1.0 if self._red_pole_on_left else -1.0
 
         if p_red is not None and p_green is not None:
-            return (
-                0.5 * (p_red[0] + p_green[0]),
-                0.5 * (p_red[1] + p_green[1]),
-                0.5 * (p_red[2] + p_green[2]),
-            )
+            dx_pair = abs(p_red[0] - p_green[0])
+            dy_signed = (p_green[1] - p_red[1]) * red_sign
+            # 双柱物理校验：同一门面 (dx <= 1.5m)、合理门宽 (0.6~2.8m) 且红左绿右顺序正确
+            if dx_pair <= 1.5 and 0.6 <= dy_signed <= 2.8:
+                return (
+                    0.5 * (p_red[0] + p_green[0]),
+                    0.5 * (p_red[1] + p_green[1]),
+                    0.5 * (p_red[2] + p_green[2]),
+                )
+            # 若双柱几何不一致（如一根是误检别名柱），丢弃别名柱或距先验更远的那根
+            if red_alias and not green_alias:
+                p_red = None
+            elif green_alias and not red_alias:
+                p_green = None
+            elif self._fallback_gate_y is not None:
+                err_r = abs((p_red[1] + red_sign * self._gate_half_width) - self._fallback_gate_y)
+                err_g = abs((p_green[1] - red_sign * self._gate_half_width) - self._fallback_gate_y)
+                if err_r <= err_g:
+                    p_green = None
+                else:
+                    p_red = None
 
         # 回退 1：双柱都在视野内但各自单独测距失败时，用像素中点三角测距
-        if l_red and r_red and l_green and r_green:
+        l_red = self._best_in_frame(lmsg, self._gate_red_cid, self._gate_red_alias_cids)
+        r_red = self._best_in_frame(rmsg, self._gate_red_cid, self._gate_red_alias_cids)
+        l_green = self._best_in_frame(lmsg, self._gate_green_cid, self._gate_green_alias_cids)
+        r_green = self._best_in_frame(rmsg, self._gate_green_cid, self._gate_green_alias_cids)
+        if p_red is None and p_green is None and l_red and r_red and l_green and r_green:
             l_mid = (
                 0.5 * (l_red.pixel_x + l_green.pixel_x),
                 0.5 * (l_red.pixel_y + l_green.pixel_y),
@@ -566,12 +687,11 @@ class GatePasser:
                 0.5 * (r_red.pixel_y + r_green.pixel_y),
             )
             mid_3d = self._triangulate_pair(l_mid, r_mid, lpose, rpose)
-            if mid_3d is not None:
+            if mid_3d is not None and self._is_valid_gate_post_3d(mid_3d, is_alias=True):
                 return mid_3d
 
         # 回退 2：单柱几何推断门中心（红柱在左 -> +half_width，绿柱在右 -> -half_width）
         if self._allow_single_pole_align:
-            red_sign = 1.0 if self._red_pole_on_left else -1.0
             if p_red is not None:
                 return (p_red[0], p_red[1] + red_sign * self._gate_half_width, p_red[2])
             if p_green is not None:
@@ -594,8 +714,8 @@ class GatePasser:
                     return True
             else:
                 if (
-                    self._best_in_frame(msg, self._gate_red_cid) is not None
-                    or self._best_in_frame(msg, self._gate_green_cid) is not None
+                    self._best_in_frame(msg, self._gate_red_cid, self._gate_red_alias_cids) is not None
+                    or self._best_in_frame(msg, self._gate_green_cid, self._gate_green_alias_cids) is not None
                 ):
                     return True
         return False

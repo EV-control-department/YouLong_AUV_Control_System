@@ -357,16 +357,28 @@ class BallReacquirer:
             f'+ offset ({self._align_offset_x:+.4f}, {self._align_offset_y:+.4f}) '
             f'-> odom=({req_x:.2f}, {req_y:.2f}, z={target_z:.2f}, yaw={self._node._cmd_yaw:.1f}°)'
         )
-        ok_set, msg_set = self._node._send_action_goal(
+        # 先水平精停 XY+Yaw，再单独切 Z（与 drop_beacon 一致，避免三轴联动容差边缘卡死 25s）
+        ok_xy, msg_xy = self._node._send_action_goal(
             BasicMotion.Goal.SET,
-            [req_x, req_y, target_z, self._node._cmd_yaw],
-            'xyzrz',
-            timeout=25.0,
+            [req_x, req_y, self._node._cmd_z, self._node._cmd_yaw],
+            'xyrz',
+            timeout=15.0,
         )
-        if ok_set:
-            self._node._cmd_x, self._node._cmd_y, self._node._cmd_z = req_x, req_y, target_z
+        if ok_xy:
+            self._node._cmd_x, self._node._cmd_y = req_x, req_y
         else:
-            self._logger.warn(f'reacquire_ball: magnet-align SET failed: {msg_set}')
+            self._logger.warn(f'reacquire_ball: magnet-align XY SET failed: {msg_xy}')
+        if abs(target_z - self._node._cmd_z) > 0.03 and not self._is_cancelled():
+            ok_z, msg_z = self._node._send_action_goal(
+                BasicMotion.Goal.SET,
+                [self._node._cmd_x, self._node._cmd_y, target_z, self._node._cmd_yaw],
+                'z',
+                timeout=10.0,
+            )
+            if ok_z:
+                self._node._cmd_z = target_z
+            else:
+                self._logger.warn(f'reacquire_ball: magnet-align Z SET failed: {msg_z}')
 
         # 5. 可选驱动第二路舵机 servo_id=2（默认关闭，仅做简单对准）
         if self._actuate_servo and not self._is_cancelled():

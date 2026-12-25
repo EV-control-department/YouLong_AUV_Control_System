@@ -44,7 +44,8 @@ _COLOR_TO_CLASS_ID = {
 
 # ── 目标类别与前视相机几何默认参数（均可在 tasks.json 中覆盖）────────────────
 _FLARE_COLOR = 'red'            # 默认撞击颜色：'red' / 'yellow' / 'blue'
-_MIN_CONFIDENCE = 0.50          # 目标立标最低置信度
+_MIN_CONFIDENCE = 0.28          # 目标立标最低置信度（配合先验圆锥+3D围栏，容忍弱/零样本权重）
+_FALLBACK_STICK_CIDS = (1, 5, 7, 2, 3, 6)  # 近距兜底接受的竖直立标类别（优先三杆，再门柱/旗）
 _PERCEPTION_MAX_AGE = 0.8       # 前视检测缓存有效时长 (s)
 
 _FRONT_IMAGE_WIDTH = 1280       # 前视单目宽 (px)
@@ -162,6 +163,15 @@ class FlareBumper:
         default_cid = _COLOR_TO_CLASS_ID.get(self._flare_color, 5)
         self._flare_cid = int(self._params.get('flare_class_id', default_cid))
         self._min_confidence = float(self._params.get('min_confidence', _MIN_CONFIDENCE))
+        self._allow_any_stick_fallback = bool(
+            self._params.get('allow_any_stick_fallback', True)
+        )
+        raw_fb_cids = self._params.get('fallback_stick_class_ids', _FALLBACK_STICK_CIDS)
+        self._fallback_stick_cids = tuple(
+            int(c) for c in raw_fb_cids if int(c) != self._flare_cid
+        )
+        raw_min_x = self._params.get('min_flare_x', None)
+        self._min_flare_x: float | None = float(raw_min_x) if raw_min_x is not None else None
         self._perception_max_age = float(
             self._params.get('perception_max_age', _PERCEPTION_MAX_AGE)
         )
@@ -406,16 +416,31 @@ class FlareBumper:
             for win in self._detect_windows.values():
                 win.clear()
 
-    def _best_in_frame(self, msg: DetectionArray):
+    def _best_in_frame(self, msg: DetectionArray, class_ids: tuple[int, ...] | None = None):
+        allowed = (self._flare_cid,) if class_ids is None else class_ids
         best = None
         for det in msg.detections:
-            if det.class_id != self._flare_cid:
+            if det.class_id not in allowed:
                 continue
             if det.confidence < self._min_confidence:
                 continue
             if best is None or det.confidence > best.confidence:
                 best = det
         return best
+
+    def _candidates_in_frame(
+        self,
+        msg: DetectionArray,
+        class_ids: tuple[int, ...],
+    ) -> list:
+        """返回指定类别中置信度达标的检测框，按优先序+置信度降序排列。"""
+        rank = {cid: idx for idx, cid in enumerate(class_ids)}
+        cands = [
+            det for det in msg.detections
+            if det.class_id in rank and det.confidence >= self._min_confidence
+        ]
+        cands.sort(key=lambda d: (rank[d.class_id], -float(d.confidence)))
+        return cands
 
     def _is_flare_confirmed(self) -> bool:
         with self._lock:
@@ -438,6 +463,9 @@ class FlareBumper:
         now = self._clock()
         w = max(1.0, float(self._front_size[0]))
         cx = w / 2.0
+        cur_x, cur_y, _, cur_yaw = self._current_pose_xyzyaw()
+        rem_dist = math.hypot(self._target_x - cur_x, self._target_y - cur_y)
+        fx = w / (2.0 * math.tan(math.radians(self._front_hfov) / 2.0))
         best_det = None
         with self._lock:
             entries = list(self._front_detections.values())
@@ -445,6 +473,12 @@ class FlareBumper:
             if (now - ts) > self._perception_max_age:
                 continue
             det = self._best_in_frame(msg)
+            if det is None and self._allow_any_stick_fallback and rem_dist <= 4.5:
+                cand = self._best_in_frame(msg, self._fallback_stick_cids)
+                if cand is not None:
+                    dyaw = math.degrees(math.atan2(float(cand.pixel_x) - cx, fx))
+                    if self._is_valid_flare_bearing(_wrap_deg(cur_yaw + dyaw), cur_x, cur_y, tight=True):
+                        det = cand
             if det is not None and (best_det is None or det.confidence > best_det.confidence):
                 best_det = det
         if best_det is None:
@@ -472,8 +506,15 @@ class FlareBumper:
         return getattr(self._node, '_robot_pose', None)
 
     def _is_valid_flare_3d(
-        self, pos3d: tuple[float, float, float], cur_x: float, cur_y: float
+        self,
+        pos3d: tuple[float, float, float],
+        cur_x: float,
+        cur_y: float,
+        *,
+        max_offset: float | None = None,
     ) -> bool:
+        if self._min_flare_x is not None and pos3d[0] < self._min_flare_x:
+            return False
         dist_from_auv = math.hypot(pos3d[0] - cur_x, pos3d[1] - cur_y)
         if dist_from_auv < 0.25:
             return False
@@ -483,7 +524,92 @@ class FlareBumper:
         offset_from_preset = math.hypot(
             pos3d[0] - self._target_x, pos3d[1] - self._target_y
         )
-        return offset_from_preset <= self._max_flare_offset
+        limit = self._max_flare_offset if max_offset is None else float(max_offset)
+        return offset_from_preset <= limit
+
+    def _is_valid_flare_bearing(
+        self,
+        est_yaw: float,
+        cur_x: float,
+        cur_y: float,
+        *,
+        tight: bool = False,
+    ) -> bool:
+        """先验方位圆锥校验：防止弱模型在左/右扫视时误锁远处门柱或其它颜色立标。"""
+        rem_dist = math.hypot(self._target_x - cur_x, self._target_y - cur_y)
+        if rem_dist < 1.3:
+            return True
+        prior_yaw = _wrap_deg(math.degrees(math.atan2(self._target_y - cur_y, self._target_x - cur_x)))
+        if tight:
+            cone = min(35.0, max(18.0, math.degrees(math.atan2(1.4, max(0.5, rem_dist))) + 8.0))
+        else:
+            cone = min(55.0, max(24.0, math.degrees(math.atan2(1.9, max(0.5, rem_dist))) + 14.0))
+        return abs(_angle_diff_deg(est_yaw, prior_yaw)) <= cone
+
+    def _measure_for_classes(
+        self,
+        lmsg: DetectionArray | None,
+        rmsg: DetectionArray | None,
+        class_ids: tuple[int, ...],
+        cur_x: float,
+        cur_y: float,
+        cur_yaw: float,
+        *,
+        strict_fallback: bool,
+    ) -> tuple[float, tuple[float, float, float] | None] | None:
+        lcands = self._candidates_in_frame(lmsg, class_ids) if lmsg is not None else []
+        rcands = self._candidates_in_frame(rmsg, class_ids) if rmsg is not None else []
+        if not lcands and not rcands:
+            return None
+
+        max_off = min(2.6, self._max_flare_offset) if strict_fallback else self._max_flare_offset
+        lpose = self._lookup_pose(lmsg) if (lmsg is not None and lcands) else None
+        rpose = self._lookup_pose(rmsg) if (rmsg is not None and rcands) else None
+
+        stereo_rejected_any = False
+        if lcands and rcands and lpose is not None and rpose is not None:
+            for same_cls in (True, False):
+                for ld in lcands:
+                    for rd in rcands:
+                        if same_cls and ld.class_id != rd.class_id:
+                            continue
+                        tri = triangulate_front(
+                            (ld.pixel_x, ld.pixel_y),
+                            (rd.pixel_x, rd.pixel_y),
+                            lpose,
+                            rpose,
+                            self._front_size,
+                            hfov_deg=self._front_hfov,
+                            offset_x=self._front_offset_x,
+                            half_baseline=self._front_half_baseline,
+                            offset_z=self._front_offset_z,
+                            min_distance=self._min_tri_dist,
+                            max_distance=self._max_tri_dist,
+                            max_ray_gap=self._max_ray_gap,
+                        )
+                        if tri is None:
+                            continue
+                        pos3d = (float(tri[0]), float(tri[1]), float(tri[2]))
+                        if self._is_valid_flare_3d(pos3d, cur_x, cur_y, max_offset=max_off):
+                            dx = pos3d[0] - cur_x
+                            dy = pos3d[1] - cur_y
+                            return _wrap_deg(math.degrees(math.atan2(dy, dx))), pos3d
+                        # 双目已明确三角化出该目标落在合法区域外（如门柱），绝不可穿透到单目兜底！
+                        stereo_rejected_any = True
+
+        if stereo_rejected_any:
+            return None
+
+        # 单目方位兜底（受先验方位圆锥保护）
+        w = float(self._front_size[0])
+        fx = w / (2.0 * math.tan(math.radians(self._front_hfov) / 2.0))
+        mono_pool = sorted(lcands + rcands, key=lambda d: -float(d.confidence))
+        for det in mono_pool:
+            delta_yaw = math.degrees(math.atan2(float(det.pixel_x) - w / 2.0, fx))
+            est_yaw = _wrap_deg(cur_yaw + delta_yaw)
+            if self._is_valid_flare_bearing(est_yaw, cur_x, cur_y, tight=strict_fallback):
+                return est_yaw, None
+        return None
 
     def _measure_flare_bearing_and_pos(
         self,
@@ -495,43 +621,23 @@ class FlareBumper:
 
         lmsg = left_entry[1] if (left_entry and now - left_entry[0] <= self._perception_max_age) else None
         rmsg = right_entry[1] if (right_entry and now - right_entry[0] <= self._perception_max_age) else None
-        ld = self._best_in_frame(lmsg) if lmsg is not None else None
-        rd = self._best_in_frame(rmsg) if rmsg is not None else None
-
         cur_x, cur_y, _, cur_yaw = self._current_pose_xyzyaw()
 
-        if ld is not None and rd is not None:
-            lpose = self._lookup_pose(lmsg)
-            rpose = self._lookup_pose(rmsg)
-            if lpose is not None and rpose is not None:
-                tri = triangulate_front(
-                    (ld.pixel_x, ld.pixel_y),
-                    (rd.pixel_x, rd.pixel_y),
-                    lpose,
-                    rpose,
-                    self._front_size,
-                    hfov_deg=self._front_hfov,
-                    offset_x=self._front_offset_x,
-                    half_baseline=self._front_half_baseline,
-                    offset_z=self._front_offset_z,
-                    min_distance=self._min_tri_dist,
-                    max_distance=self._max_tri_dist,
-                    max_ray_gap=self._max_ray_gap,
-                )
-                if tri is not None:
-                    pos3d = (float(tri[0]), float(tri[1]), float(tri[2]))
-                    if self._is_valid_flare_3d(pos3d, cur_x, cur_y):
-                        dx = pos3d[0] - cur_x
-                        dy = pos3d[1] - cur_y
-                        return _wrap_deg(math.degrees(math.atan2(dy, dx))), pos3d
+        # 1. 优先精确匹配目标颜色类别
+        primary = self._measure_for_classes(
+            lmsg, rmsg, (self._flare_cid,), cur_x, cur_y, cur_yaw, strict_fallback=False
+        )
+        if primary is not None:
+            return primary
 
-        det = ld if (ld is not None and (rd is None or ld.confidence >= rd.confidence)) else rd
-        if det is None:
-            return None
-        w = float(self._front_size[0])
-        fx = w / (2.0 * math.tan(math.radians(self._front_hfov) / 2.0))
-        delta_yaw = math.degrees(math.atan2(float(det.pixel_x) - w / 2.0, fx))
-        return _wrap_deg(cur_yaw + delta_yaw), None
+        # 2. 近距兜底（距目标先验 <= 4.5m，与其它两根杆间隔 > 8m）：
+        #    若弱/零样本 YOLO 把眼前立标判错颜色，允许用先验圆锥+3D围栏锁定任意竖直立标框
+        rem_dist = math.hypot(self._target_x - cur_x, self._target_y - cur_y)
+        if self._allow_any_stick_fallback and self._fallback_stick_cids and rem_dist <= 4.5:
+            return self._measure_for_classes(
+                lmsg, rmsg, self._fallback_stick_cids, cur_x, cur_y, cur_yaw, strict_fallback=True
+            )
+        return None
 
     def _set_depth(self, target_z: float) -> bool:
         cur_x, cur_y, _, cur_yaw = self._current_pose_xyzyaw()
@@ -598,7 +704,7 @@ class FlareBumper:
                 cur_x, cur_y, target_yaw
             )
 
-            if self._any_flare_visible():
+            if self._measure_flare_bearing_and_pos() is not None:
                 hits += 1
                 if hits >= min_hits:
                     _, _, _, hit_yaw = self._current_pose_xyzyaw()

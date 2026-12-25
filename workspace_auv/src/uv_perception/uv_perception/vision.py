@@ -91,7 +91,7 @@ FRONT_DIST_COEFFS = ()               # 留空 = 未标定
 DOWN_CAMERA_MATRIX = ()              # 留空 = 未标定
 DOWN_DIST_COEFFS = ()                # 留空 = 未标定
 
-CONFIDENCE = 0.30                # 上游检测底线阈值（供下游任务按 tasks.json min_confidence 精筛）
+CONFIDENCE = 0.22                # 上游检测底线阈值（供下游任务按几何/规则围栏精筛，容忍弱/零样本权重）
 
 ENABLE_UNDISTORT = True              # 是否执行相机去畸变
 ENABLE_GORTC = True                 # 启动 go2rtc 转发客户端视频
