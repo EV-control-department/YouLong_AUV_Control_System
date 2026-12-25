@@ -69,3 +69,37 @@ def test_stereo_uses_real_image_dimensions_offsets_and_each_frame_pose():
 
 def test_single_eye_direction_matches_original_controller():
     assert single_eye_target((1400,200),(0,0,.2,0,0,0),(1920,1080))[:2]==pytest.approx((.1,.1))
+
+
+def test_early_converge_stops_once_pose_and_target_stabilize():
+    w=World();w.pose=[.95,.18,.2,0.]
+    r=w.run(early_converge_frames=35,converge_std_m=.16,converge_xy_tol_m=.25)
+    assert r['success'] and r['code']=='ALIGNED_CONVERGED'
+    assert 35<=r['updates']<200 and r['measurement_frames']>=35 and w.holds==0
+
+
+def test_flickering_target_preserves_converged_estimate_on_loss():
+    w=World();count={'n':0}
+    def flaky_target():
+        count['n']+=1
+        if count['n']<=18:
+            jitter=0.02 if count['n']%2==0 else -0.02
+            return dict(target_xy=[21.75+jitter,-8.12-jitter],frame_id=count['n'],age_s=0.)
+        return None
+    w.target=flaky_target
+    r=w.run(min_converged_frames=12,converge_std_m=.16,max_missing_s=1.0)
+    assert r['success'] and r['code']=='ALIGNED_PARTIAL'
+    assert r['measurement_frames']==18
+    assert r['filtered_target_xy']==pytest.approx([21.75,-8.12],abs=.05)
+
+
+def test_too_few_or_noisy_frames_still_report_target_lost():
+    w=World();count={'n':0}
+    def noisy_target():
+        count['n']+=1
+        if count['n']<=15:
+            return dict(target_xy=[20.0+count['n']*0.5,-8.0],frame_id=count['n'],age_s=0.)
+        return None
+    w.target=noisy_target
+    r=w.run(min_converged_frames=12,converge_std_m=.16,max_missing_s=1.0)
+    assert not r['success'] and r['code']=='TARGET_LOST' and w.holds==1

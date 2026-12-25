@@ -700,12 +700,16 @@ class TaskRunnerNode(Node):
         if lpose is None or rpose is None:
             return None
 
-        return triangulate((ld.pixel_x,ld.pixel_y),(rd.pixel_x,rd.pixel_y),lpose,rpose,
-                           self._alignment_image_size or (1920,1080),
-                           offset_z=float(self.get_parameter('align_camera_offset_z').value))
+        pt = triangulate((ld.pixel_x,ld.pixel_y),(rd.pixel_x,rd.pixel_y),lpose,rpose,
+                         self._alignment_image_size or (1920,1080),
+                         offset_z=float(self.get_parameter('align_camera_offset_z').value))
+        if pt is None:
+            # 强焦散/散射下双目视差偶发退化时，回退至高置信度单目方位估计，防止无故丢帧
+            return self._single_eye_estimate(class_id, allow_both=True)
+        return pt
 
-    def _single_eye_estimate(self, class_id: int, max_age: float = 1.50):
-        """单目兜底：只有单眼看到时，返回机器人位置 + 视野方位偏置（0.1m）。
+    def _single_eye_estimate(self, class_id: int, max_age: float = 1.50, allow_both: bool = False):
+        """单目兜底：只有单眼看到（或双目三角化退化且 allow_both=True）时，返回机器人位置 + 视野方位偏置（0.1m）。
 
         物体在视野左 → body y-0.1；左上 → body x+0.1, y-0.1（上=前，左=左）。
         都看不到或机器人位姿未知时返回 None。
@@ -730,8 +734,10 @@ class TaskRunnerNode(Node):
             det = bl
         elif br is not None and bl is None:
             det = br
+        elif allow_both and bl is not None and br is not None:
+            det = bl if bl.confidence >= br.confidence else br
         else:
-            return None  # 都看不到（双目都看到时不会走到这里）
+            return None  # 都看不到（双目都看到时默认走三角化）
 
         robot = self._robot_pose
         if robot is None:
@@ -800,7 +806,9 @@ class TaskRunnerNode(Node):
         try:
             result=align_down(target,pose,move,hold,cancelled=lambda:self.stopped,
                               timeout_s=60.,updates=200,depth=self._cmd_z,
-                              max_age_s=1.5,max_missing_s=3.5,
+                              max_age_s=1.5,max_missing_s=4.5,
+                              early_converge_frames=35,min_converged_frames=12,
+                              converge_std_m=0.16,converge_xy_tol_m=0.25,
                               alpha=float(self.get_parameter('align_ema_alpha').value))
             ft=result.get('filtered_target_xy')
             if ft and len(ft)==2:
@@ -2186,6 +2194,7 @@ class TaskRunnerNode(Node):
             else:
                 self.get_logger().warn(f'drop_beacon: align_depth SET failed: {msg}')
 
+        actual_drop_cid = align_cid
         if align_cid >= 0:
             self.get_logger().info(
                 f'🎯 drop_beacon: downward stereo aligning to class_id={align_cid}')
@@ -2294,6 +2303,7 @@ class TaskRunnerNode(Node):
                     aligned = self._align_to_class(
                         fallback_cid, f'fallback red drum (cid={fallback_cid})'
                     )
+                    actual_drop_cid = fallback_cid
             if not aligned:
                 self.get_logger().warn(
                     'drop_beacon: downward align did not fully converge, '
@@ -2395,9 +2405,13 @@ class TaskRunnerNode(Node):
         drop_xy = getattr(self, '_last_align_target_xy', None)
         if drop_xy is None:
             drop_xy = (float(self._cmd_x), float(self._cmd_y))
+        drop_color = (
+            'blue' if actual_drop_cid == 0
+            else ('red' if actual_drop_cid == 4 else f'cid_{actual_drop_cid}')
+        )
         self.update_mission_state(
             dropped_drum_odom=[round(float(drop_xy[0]), 3), round(float(drop_xy[1]), 3)],
-            dropped_drum_color='blue' if align_cid == 0 else f'cid_{align_cid}',
+            dropped_drum_color=drop_color,
         )
         return True
 
