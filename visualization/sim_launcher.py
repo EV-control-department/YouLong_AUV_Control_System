@@ -336,7 +336,7 @@ def sync_tasks_priors_to_scene(
     props: dict[str, tuple[float, float]] = {}
     for elem in list(root.findall(".//static")) + list(root.findall(".//dynamic")):
         nm = elem.get("name", "")
-        if nm in ("navigation_gate", "drum_01_blue", "flare_red", "flare_yellow", "flare_blue", "square_frame"):
+        if nm in ("navigation_gate", "orange_obstacle", "drum_01_blue", "flare_red", "flare_yellow", "flare_blue", "square_frame"):
             wt = elem.find("world_transform")
             if wt is not None and wt.get("xyz"):
                 xyz = wt.get("xyz").split()
