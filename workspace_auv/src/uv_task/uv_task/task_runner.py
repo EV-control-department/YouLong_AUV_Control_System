@@ -1353,9 +1353,11 @@ class TaskRunnerNode(Node):
         return self._do_start()
 
     def _do_start(self) -> bool:
-        """发送 START action goal，初始化 odom 原点（启动竞态自动重试）。"""
+        """发送 START action goal，初始化 odom 原点（启动竞态自动重试，兼容波浪/GPU 慢启动）。"""
         self.light_off()
-        for attempt in range(1, 11):
+        max_attempts = 35
+        msg = ''
+        for attempt in range(1, max_attempts + 1):
             if self.stopped:
                 return False
             success, msg = self._send_action_goal(
@@ -1363,9 +1365,9 @@ class TaskRunnerNode(Node):
             if success:
                 self._cmd_x = self._cmd_y = self._cmd_z = self._cmd_yaw = 0.0
                 return True
-            if attempt < 10 and not self.stopped:
+            if attempt < max_attempts and not self.stopped:
                 self.get_logger().warn(
-                    f'START attempt {attempt}/10 failed ({msg}), retrying in 1.0s...')
+                    f'START attempt {attempt}/{max_attempts} failed ({msg}), retrying in 1.0s...')
                 time.sleep(1.0)
         self.get_logger().error(f'START failed after retries: {msg}')
         return False
