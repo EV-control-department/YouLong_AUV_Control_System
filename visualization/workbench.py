@@ -710,6 +710,9 @@ class WorkbenchHub:
         mode = str(payload.get("mode") or "local").strip()
         remote_host = str(payload.get("remote_host") or "192.168.10.63").strip()
         max_cam_fps = float(payload.get("max_cam_fps") or 5.0)
+        prior_noise_scale = float(
+            payload.get("prior_noise_scale") if payload.get("prior_noise_scale") is not None else 1.0
+        )
 
         if self._recorder is not None and self._recorder.active:
             self._recorder.stop()
@@ -729,6 +732,7 @@ class WorkbenchHub:
             mode=mode,
             remote_host=remote_host,
             max_cam_fps=max_cam_fps,
+            prior_noise_scale=prior_noise_scale,
         )
         scn_path = Path(meta["scenario_path"])
         try:

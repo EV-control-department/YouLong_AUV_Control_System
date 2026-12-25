@@ -415,7 +415,14 @@ def sync_tasks_priors_to_scene(
                 p["target_x"], p["target_y"] = ft["target_x"], ft["target_y"]
         elif name == "surface_in_square" and "square_frame" in props:
             qx, qy = props["square_frame"]
-            p["target_x"], p["target_y"] = jitter(qx, 0.25), jitter(qy, 0.25)
+            sq_mag = min(0.45, 0.25 * max(0.0, prior_noise_scale))
+            if sq_mag <= 1e-6:
+                p["target_x"], p["target_y"] = round(qx, 2), round(qy, 2)
+            else:
+                sx_sign = -1.0 if prng.random() < 0.5 else 1.0
+                sy_sign = -1.0 if prng.random() < 0.5 else 1.0
+                p["target_x"] = round(qx + sx_sign * prng.uniform(0.35 * sq_mag, sq_mag), 2)
+                p["target_y"] = round(qy + sy_sign * prng.uniform(0.35 * sq_mag, sq_mag), 2)
             updated["square_frame"] = [p["target_x"], p["target_y"]]
 
     payload = json.dumps(cfg, indent=2, ensure_ascii=False) + "\n"
@@ -481,6 +488,7 @@ class SimManager:
         mode: str = "local",
         remote_host: str = "192.168.10.63",
         max_cam_fps: float = 5.0,
+        prior_noise_scale: float = 1.0,
     ) -> dict[str, Any]:
         with self._lock:
             if self._proc is not None and self._proc.poll() is None:
@@ -489,7 +497,11 @@ class SimManager:
                 sweep_stray_nodes()
 
             scn_name, scn_path, info = prepare_scenario(base_scenario, seed=seed, env_name=env_name)
-            synced_priors = sync_tasks_priors_to_scene(scn_path, seed=seed)
+            p_scale = max(0.0, float(prior_noise_scale))
+            synced_priors = sync_tasks_priors_to_scene(
+                scn_path, seed=seed, prior_noise_scale=p_scale
+            )
+            info["prior_noise_scale"] = p_scale
             if synced_priors:
                 info["synced_priors"] = synced_priors
             run_dir = RUNS_ROOT / f"workbench_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
