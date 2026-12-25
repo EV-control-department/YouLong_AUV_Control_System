@@ -80,6 +80,17 @@ def test_resolve_drum_class_id():
 
 
 def test_target_resolution_priority_and_missing():
+    node_ball = _FakeNode(
+        mission_state={
+            'dropped_ball_odom': [20.35, -1.05],
+            'dropped_drum_odom': [20.1, -1.2],
+            'dropped_drum_color': 'red',
+        },
+        tracked={0: (19.0, 0.0, 1.8, 0.9)},
+    )
+    r0 = BallReacquirer(node_ball, {'fallback_target_x': 21.0, 'fallback_target_y': 2.0})
+    assert r0._resolve_target() == (20.35, -1.05, 4, 'mission_state_ball')
+
     node = _FakeNode(
         mission_state={'dropped_drum_odom': [20.1, -1.2], 'dropped_drum_color': 'blue'},
         tracked={0: (19.0, 0.0, 1.8, 0.9)},

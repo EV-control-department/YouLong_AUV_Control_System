@@ -969,6 +969,7 @@ class TaskRunnerNode(Node):
             'apriltag_id': None,
             'flare_order': None,
             'bumped_flare_cids': [],
+            'dropped_ball_odom': None,
             'dropped_drum_odom': None,
             'dropped_drum_color': None,
             'ball_reacquired': False,
@@ -2380,9 +2381,18 @@ class TaskRunnerNode(Node):
                 return False
 
         self.set_servo(angle, 'drop beacon', servo_id)
+        # 舵机开仓瞬间用实测位姿反算投球口真实落球坐标 (odom xy)，供 reacquire_ball 精准复访
+        drop_pose = self._robot_pose
+        if drop_pose is not None and len(drop_pose) >= 6:
+            rx, ry, ryaw_deg = float(drop_pose[0]), float(drop_pose[1]), float(drop_pose[5])
+        else:
+            rx, ry, ryaw_deg = float(self._cmd_x), float(self._cmd_y), float(self._cmd_yaw)
+        ryaw_rad = math.radians(ryaw_deg)
+        ball_x = rx - drop_offset_x * math.cos(ryaw_rad) + drop_offset_y * math.sin(ryaw_rad)
+        ball_y = ry - drop_offset_x * math.sin(ryaw_rad) - drop_offset_y * math.cos(ryaw_rad)
         self.get_logger().info(
             f'🔫 Beacon servo command sent (post_open_wait={post_open_wait_s:.1f}s, '
-            f'reset_delay={reset_delay:.1f}s)'
+            f'reset_delay={reset_delay:.1f}s) | ball_odom=({ball_x:.3f}, {ball_y:.3f})'
         )
 
         total_wait = max(reset_delay, post_open_wait_s)
@@ -2410,6 +2420,7 @@ class TaskRunnerNode(Node):
             else ('red' if actual_drop_cid == 4 else f'cid_{actual_drop_cid}')
         )
         self.update_mission_state(
+            dropped_ball_odom=[round(ball_x, 3), round(ball_y, 3)],
             dropped_drum_odom=[round(float(drop_xy[0]), 3), round(float(drop_xy[1]), 3)],
             dropped_drum_color=drop_color,
         )

@@ -178,6 +178,13 @@ class BallReacquirer:
         else:
             cid = _resolve_drum_class_id(state.get('dropped_drum_color'), fallback=0)
 
+        # 优先使用舵机开仓瞬间反算的真实落球坐标 dropped_ball_odom，其次退回 dropped_drum_odom
+        ball_xy = state.get('dropped_ball_odom')
+        if isinstance(ball_xy, (list, tuple)) and len(ball_xy) >= 2:
+            bx, by = float(ball_xy[0]), float(ball_xy[1])
+            if math.isfinite(bx) and math.isfinite(by):
+                return (bx, by, cid, 'mission_state_ball')
+
         odom_xy = state.get('dropped_drum_odom')
         if isinstance(odom_xy, (list, tuple)) and len(odom_xy) >= 2:
             tx, ty = float(odom_xy[0]), float(odom_xy[1])
