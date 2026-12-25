@@ -337,8 +337,9 @@ class DrumApproacher:
             self._down_detections[camera_name] = (self._clock(), msg)
 
     def _has_down_drum(self) -> bool:
-        """任一下视摄像头在有效窗口内看到蓝桶则返回 True。"""
+        """任一下视摄像头在有效窗口内看到蓝桶则返回 True（下视要求略高置信度防蓝色瓷砖误刹）。"""
         now = self._clock()
+        down_min_conf = max(0.42, self._min_confidence)
         with self._lock:
             snap = dict(self._down_detections)
         for cam in ('down_left', 'down_right'):
@@ -348,7 +349,8 @@ class DrumApproacher:
             ts, msg = entry
             if (now - ts) > self._perception_max_age:
                 continue
-            if self._best_in_frame(msg) is not None:
+            det = self._best_in_frame(msg)
+            if det is not None and det.confidence >= down_min_conf:
                 return True
         return False
 

@@ -652,17 +652,18 @@ class TaskRunnerNode(Node):
         (-1.0, 0.0), (-1.0, -1.0), (0.0, -1.0), (1.0, -1.0),
     ]
 
-    def _best_down_detection(self, class_id: int):
+    def _best_down_detection(self, class_id: int, min_confidence: float = 0.35):
         max_age = 0.60; now = time.monotonic(); candidates = []
         with self._perception_lock:
             arrays = list(self._down_detections.items())
         for _n, (t, a) in arrays:
             if now - t > max_age: continue
             for d in a.detections:
-                if d.class_id == class_id: candidates.append(d)
+                if d.class_id == class_id and d.confidence >= min_confidence:
+                    candidates.append(d)
         return max(candidates, key=lambda d: d.confidence) if candidates else None
 
-    def _stereo_pair(self, class_id: int, max_age: float = 1.50):
+    def _stereo_pair(self, class_id: int, max_age: float = 1.50, min_confidence: float = 0.35):
         """返回 (left_stamp_sec, left_det, right_stamp_sec, right_det) 或 None。
 
         左右目各自帧的 header.stamp 用于时间戳对齐位姿。
@@ -674,9 +675,9 @@ class TaskRunnerNode(Node):
         if le is None or re is None: return None
         lt, lm = le; rt, rm = re
         if now - lt > max_age or now - rt > max_age: return None
-        bl = max((d for d in lm.detections if d.class_id == class_id),
+        bl = max((d for d in lm.detections if d.class_id == class_id and d.confidence >= min_confidence),
                  key=lambda d: d.confidence, default=None)
-        br = max((d for d in rm.detections if d.class_id == class_id),
+        br = max((d for d in rm.detections if d.class_id == class_id and d.confidence >= min_confidence),
                  key=lambda d: d.confidence, default=None)
         if not (bl and br): return None
         lt_sec = lm.header.stamp.sec + lm.header.stamp.nanosec * 1e-9
@@ -708,7 +709,13 @@ class TaskRunnerNode(Node):
             return self._single_eye_estimate(class_id, allow_both=True)
         return pt
 
-    def _single_eye_estimate(self, class_id: int, max_age: float = 1.50, allow_both: bool = False):
+    def _single_eye_estimate(
+        self,
+        class_id: int,
+        max_age: float = 1.50,
+        allow_both: bool = False,
+        min_confidence: float = 0.35,
+    ):
         """单目兜底：只有单眼看到（或双目三角化退化且 allow_both=True）时，返回机器人位置 + 视野方位偏置（0.1m）。
 
         物体在视野左 → body y-0.1；左上 → body x+0.1, y-0.1（上=前，左=左）。
@@ -725,7 +732,7 @@ class TaskRunnerNode(Node):
             t, arr = entry
             if now - t > max_age:
                 return None
-            return max((d for d in arr.detections if d.class_id == class_id),
+            return max((d for d in arr.detections if d.class_id == class_id and d.confidence >= min_confidence),
                        key=lambda d: d.confidence, default=None)
 
         bl = _best(le)
@@ -2084,11 +2091,17 @@ class TaskRunnerNode(Node):
             ax, ay = cx, cy
 
         # 若下视正看到红桶，先精细对中到红桶正上方以锁定最准的桶列 x 坐标
+        red_anchor_y: float | None = None
         if self._best_down_detection(ref_cid) is not None:
-            self._align_to_class(ref_cid, f'drum-line red anchor (cid={ref_cid})')
+            if self._align_to_class(ref_cid, f'drum-line red anchor (cid={ref_cid})'):
+                ft_red = getattr(self, '_last_align_target_xy', None)
+                if ft_red is not None:
+                    red_anchor_y = float(ft_red[1])
             cur2 = self._robot_pose
             if cur2 is not None:
                 ax, ay = float(cur2[0]), float(cur2[1])
+                if red_anchor_y is None:
+                    red_anchor_y = ay
 
         # 决定先往哪个 y 方向扫：优先朝蓝桶预测坐标所在一侧
         blue_ref = self._best_tracked_object_odom(target_cid, min_quality=0.05, max_age_s=180.0)
@@ -2111,22 +2124,24 @@ class TaskRunnerNode(Node):
                 return False
             scan_yaw = 90.0 if ty > ay else -90.0
             while not self.stopped and time.monotonic() < deadline:
-                if self._best_down_detection(target_cid) is not None:
+                p = self._robot_pose
+                if p is None:
+                    break
+                cur_y = float(p[1])
+                # SAUVC 桶间距 2.0 m：距离已确认红桶中心 < 1.1 m 处不可能是蓝桶，过滤红桶边缘/蓝瓷砖误检
+                clear_of_red = (red_anchor_y is None) or (abs(cur_y - red_anchor_y) >= 1.1)
+                if clear_of_red and self._best_down_detection(target_cid, min_confidence=0.40) is not None:
                     hits += 1
                     if hits >= min_hits:
                         self._send_action_goal(
                             BasicMotion.Goal.STAY, [0.0, 0.0, 0.0, 0.0], '', timeout=2.0, quiet=True
                         )
                         self.get_logger().info(
-                            f'🎯 Drum-line Y-scan: blue drum spotted (hits={hits})!'
+                            f'🎯 Drum-line Y-scan: blue drum spotted at y={cur_y:.2f}m (hits={hits})!'
                         )
                         return True
                 else:
                     hits = 0
-                p = self._robot_pose
-                if p is None:
-                    break
-                cur_y = float(p[1])
                 if abs(ty - cur_y) <= 0.35:
                     break
                 # 仅沿 y 轴前进，车头顺方向 (±90°) 以获得最大速度
