@@ -196,6 +196,14 @@ class FieldNavigator:
         self._ignore_class_ids = {
             int(c) for c in self._params.get('ignore_class_ids', _IGNORE_CLASS_IDS)
         }
+        # 保守先验障碍圈：当指定 class_id（如共线零视差的橘黄旗 cid=6）尚无高质量视觉定位时，
+        # 先按噪声先验坐标生成虚拟斥力/切线圆，视觉锁定后自动平滑交接给实测位置。
+        self._prior_obstacles = self._parse_prior_obstacles(
+            self._params.get('prior_obstacles', ())
+        )
+        self._prior_override_quality = float(
+            self._params.get('prior_override_quality', 0.35)
+        )
 
         # 提前交接条件
         self._stop_on_class_ids = {
@@ -345,25 +353,47 @@ class FieldNavigator:
         ys = [c[1] for c in corners]
         return (min(xs), max(xs), min(ys), max(ys))
 
+    @staticmethod
+    def _parse_prior_obstacles(raw) -> list[FieldObstacle]:
+        out: list[FieldObstacle] = []
+        if not raw:
+            return out
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            try:
+                x = float(item['x'])
+                y = float(item['y'])
+                r = float(item.get('radius', 1.35))
+                cid = int(item.get('class_id', 6))
+            except (KeyError, TypeError, ValueError):
+                continue
+            if math.isfinite(x) and math.isfinite(y) and r > 0.0:
+                out.append(FieldObstacle(
+                    x=x, y=y, radius=r, quality=1.0, residual_m=0.0,
+                    class_id=cid, label=f'prior_{cid}',
+                ))
+        return out
+
     def _snapshot_obstacles(self) -> list[FieldObstacle]:
         now = self._clock()
+        objs: list = []
+        rx_t = 0.0
         if getattr(self, '_reuse_node_objects', False):
             with self._node._tracked_objects_lock:
                 snap = self._node._tracked_objects
-            if snap is None:
-                return []
-            rx_t, objs = float(snap[0]), list(snap[1])
+            if snap is not None:
+                rx_t, objs = float(snap[0]), list(snap[1])
         else:
             with self._lock:
                 objs = list(self._latest_objects)
                 rx_t = self._latest_objects_rx_t
-        if not objs:
-            return []
         if self._obstacle_max_age_s > 0.0 and rx_t > 0.0 and (now - rx_t) > self._obstacle_max_age_s:
-            return []
+            objs = []
 
         ignored_cids = self._effective_ignore_class_ids()
         result: list[FieldObstacle] = []
+        visual_good_cids: set[int] = set()
         for obj in objs:
             cid = int(obj.class_id)
             if cid in ignored_cids:
@@ -379,6 +409,8 @@ class FieldNavigator:
             if (self._goal_clear_radius_m > 0.0
                     and math.hypot(ox - self._target_x, oy - self._target_y) <= self._goal_clear_radius_m):
                 continue
+            if quality >= self._prior_override_quality:
+                visual_good_cids.add(cid)
             radius = _CLASS_RADIUS_M.get(cid, _DEFAULT_OBSTACLE_RADIUS_M)
             result.append(FieldObstacle(
                 x=ox,
@@ -389,6 +421,14 @@ class FieldNavigator:
                 class_id=cid,
                 label=str(getattr(obj, 'class_name', '')),
             ))
+        # 对尚无高质量视觉定位的先验障碍（如正前方共线橘黄旗），自动补入保守先验绕行圈
+        for pob in self._prior_obstacles:
+            if pob.class_id in ignored_cids or pob.class_id in visual_good_cids:
+                continue
+            if (self._goal_clear_radius_m > 0.0
+                    and math.hypot(pob.x - self._target_x, pob.y - self._target_y) <= self._goal_clear_radius_m):
+                continue
+            result.append(pob)
         return result
 
     # ── 主执行入口 ──────────────────────────────────────────────────────────

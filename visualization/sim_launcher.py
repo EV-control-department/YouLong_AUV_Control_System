@@ -393,6 +393,16 @@ def sync_tasks_priors_to_scene(
             gx, _ = props["navigation_gate"]
             p["target_x"] = round(max(4.0, jitter(gx - 3.8, 0.45)), 2)
             p["target_y"] = gate_noisy_y
+            p["obstacle_max_age_s"] = 60.0
+            if orange_noisy is not None:
+                p["prior_obstacles"] = [
+                    {
+                        "class_id": 6,
+                        "x": orange_noisy[0],
+                        "y": orange_noisy[1],
+                        "radius": 1.35,
+                    }
+                ]
             updated["pre_gate"] = [p["target_x"], p["target_y"]]
         elif name == "pass_gate" and gate_noisy_y is not None:
             p["fallback_gate_y"] = gate_noisy_y

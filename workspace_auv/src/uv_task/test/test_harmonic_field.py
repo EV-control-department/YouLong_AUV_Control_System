@@ -235,3 +235,48 @@ def test_bumped_flares_in_mission_state_are_ignored():
     assert 1 not in cids, 'Already-bumped blue_stick (1) should be ignored'
     assert 7 in cids, 'Unbumped yellow_stick (7) must still be avoided'
     tracker.destroy()
+
+
+def test_prior_obstacles_guard_zero_parallax_and_yield_to_visual_lock():
+    """FieldNavigator must detour around prior_obstacles when visual track is absent/weak,
+    and hand over seamlessly once visual localization reaches prior_override_quality."""
+    import threading
+    import time
+    from uv_task.field_navigator import FieldNavigator
+
+    class _FakeLogger:
+        def info(self, msg): pass
+        def warn(self, msg): pass
+        def error(self, msg): pass
+
+    node = SimpleNamespace(
+        _tracked_objects_lock=threading.Lock(),
+        _tracked_objects=None,
+        _robot_pose=(0.0, 0.0, 0.85, 0.0, 0.0, 0.0),
+        _cmd_x=0.0, _cmd_y=0.0, _cmd_z=0.85, _cmd_yaw=0.0,
+        mission_state={},
+        get_logger=lambda: _FakeLogger(),
+        map_to_odom=lambda x, y: (x, y),
+    )
+    nav = FieldNavigator(
+        node,
+        {
+            'target_x': 7.0,
+            'target_y': 0.0,
+            'prior_obstacles': [{'class_id': 6, 'x': 3.5, 'y': 0.0, 'radius': 1.35}],
+            'prior_override_quality': 0.35,
+        },
+    )
+    try:
+        obs0 = nav._snapshot_obstacles()
+        assert len(obs0) == 1 and obs0[0].class_id == 6 and obs0[0].x == pytest.approx(3.5)
+
+        vis = SimpleNamespace(
+            class_id=6, world_x=3.8, world_y=0.4, confidence=0.8,
+            localization_quality=0.65, ray_residual_m=0.05, class_name='yellow_flag',
+        )
+        node._tracked_objects = (time.monotonic(), [vis])
+        obs1 = nav._snapshot_obstacles()
+        assert len(obs1) == 1 and obs1[0].x == pytest.approx(3.8) and obs1[0].y == pytest.approx(0.4)
+    finally:
+        nav.destroy()

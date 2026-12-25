@@ -1249,7 +1249,15 @@ class FlareBumper:
                             cur_x, cur_y, self._bump_depth
                         )
                 if not aligned_ok:
-                    if pred_yaw is not None and tracked_xy is not None:
+                    if found_yaw is not None:
+                        # 保留扫视/部分对准已捕获的实时航向，不再丢弃并退回误差较大的先验朝向
+                        keep_yaw = aligned_yaw if est_xy is not None else found_yaw
+                        aligned_yaw = keep_yaw
+                        self._logger.warn(
+                            f'FlareBumper[{self._flare_color}]: attempt {attempt} align incomplete, '
+                            f'keeping spotted yaw={aligned_yaw:.1f}° (est_xy={est_xy})'
+                        )
+                    elif pred_yaw is not None and tracked_xy is not None:
                         aligned_yaw = pred_yaw
                         est_xy = tracked_xy
                         self._logger.warn(
