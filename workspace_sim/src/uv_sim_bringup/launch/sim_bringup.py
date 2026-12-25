@@ -65,6 +65,15 @@ def generate_launch_description():
             'Water attenuation coefficient [1/m] for the line laser (laser_sim): '
             '0 disables it, ~0.05 clear ocean, ~0.2 coastal, ~0.5 turbid harbour, '
             '>=1 muddy. Limits the effective range of the laser stripe'),
+        arg('camera_optical_preset', 'clean',
+            'Underwater optical degradation preset in camera_relay: '
+            'clean | pool_daylight | harsh_glare | domain_rand'),
+        arg('camera_sun_azimuth_deg', '30.0',
+            'Sun azimuth angle [deg] for directional solar veiling glare in camera_relay'),
+        arg('camera_sun_elevation_deg', '65.0',
+            'Sun elevation angle [deg] for directional solar veiling glare in camera_relay'),
+        arg('camera_optical_seed', '0',
+            'Deterministic RNG seed for camera_relay underwater optical domain randomization'),
 
         # ── uv_agent (camera-LLM agent, MVP) ──────────────────────────────
         arg('enable_llm_agent', 'false',
@@ -96,8 +105,13 @@ def generate_launch_description():
 
         engine(data_dir),
         include('uv_sim', 'bridge_launch.py',
-                arguments={'laser_attenuation_c': LaunchConfiguration(
-                    'laser_attenuation_c')},
+                arguments={
+                    'laser_attenuation_c': LaunchConfiguration('laser_attenuation_c'),
+                    'camera_optical_preset': LaunchConfiguration('camera_optical_preset'),
+                    'camera_sun_azimuth_deg': LaunchConfiguration('camera_sun_azimuth_deg'),
+                    'camera_sun_elevation_deg': LaunchConfiguration('camera_sun_elevation_deg'),
+                    'camera_optical_seed': LaunchConfiguration('camera_optical_seed'),
+                },
                 when='enable_mcu'),
         include('uv_control', 'control_launch.py', when='enable_motion'),
         include('uv_hm','hm_launch.py',arguments={'enable_agent':'false'},when='enable_motion'),

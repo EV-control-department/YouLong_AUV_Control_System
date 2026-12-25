@@ -37,39 +37,69 @@ _HIDDEN_SUBSTRS = ("_bench_tmp", "_wb_active")
 ENV_PRESETS: dict[str, dict[str, Any]] = {
     "clear_default": {
         "label": "清澈默认 (jerlov=0.00)",
-        "jerlov": 0.0, "particles": False,
+        "jerlov": 0.0, "waves": 0.0, "particles": False,
         "illuminance": 1200, "light_rgb": "1 .97 .91",
         "sun_az": 30, "sun_el": 65,
+        "optical_preset": "clean",
     },
     "light_turbid": {
         "label": "轻度浑浊 (jerlov=0.20)",
-        "jerlov": 0.20, "particles": False,
+        "jerlov": 0.20, "waves": 0.0, "particles": False,
         "illuminance": 1200, "light_rgb": "1 .97 .91",
         "sun_az": 30, "sun_el": 65,
+        "optical_preset": "clean",
     },
     "mid_turbid": {
         "label": "中度浑浊 (jerlov=0.45)",
-        "jerlov": 0.45, "particles": False,
+        "jerlov": 0.45, "waves": 0.0, "particles": False,
         "illuminance": 1200, "light_rgb": "1 .97 .91",
         "sun_az": 30, "sun_el": 65,
+        "optical_preset": "clean",
     },
     "heavy_turbid": {
         "label": "重度浑浊+颗粒 (jerlov=0.70)",
-        "jerlov": 0.70, "particles": True,
+        "jerlov": 0.70, "waves": 0.0, "particles": True,
         "illuminance": 1200, "light_rgb": "1 .97 .91",
         "sun_az": 30, "sun_el": 65,
+        "optical_preset": "clean",
     },
     "dim_cool_turbid": {
         "label": "暗冷光+浑浊 (jerlov=0.35, 250lx)",
-        "jerlov": 0.35, "particles": False,
+        "jerlov": 0.35, "waves": 0.0, "particles": False,
         "illuminance": 250, "light_rgb": "0.72 0.90 1.0",
         "sun_az": 140, "sun_el": 25,
+        "optical_preset": "clean",
     },
     "bright_warm_turbid": {
         "label": "强暖光+浑浊 (jerlov=0.35, 2600lx)",
-        "jerlov": 0.35, "particles": False,
+        "jerlov": 0.35, "waves": 0.0, "particles": False,
         "illuminance": 2600, "light_rgb": "1.0 0.84 0.62",
         "sun_az": 210, "sun_el": 82,
+        "optical_preset": "clean",
+    },
+    "pool_daylight": {
+        "label": "自然光泳池+焦散散射 (jerlov=0.22, waves=0.06)",
+        "jerlov": 0.22, "waves": 0.06, "particles": True,
+        "illuminance": 950, "light_rgb": "0.96 0.99 1.0",
+        "sun_az": 25, "sun_el": 52,
+        "randomize_sun": True,
+        "optical_preset": "pool_daylight",
+    },
+    "outdoor_sun_glare": {
+        "label": "室外强日照+强焦散+逆光雾化 (jerlov=0.28, waves=0.12)",
+        "jerlov": 0.28, "waves": 0.12, "particles": True,
+        "illuminance": 700, "light_rgb": "1.0 0.97 0.90",
+        "sun_az": 15, "sun_el": 36,
+        "randomize_sun": True,
+        "optical_preset": "harsh_glare",
+    },
+    "murky_pool_dr": {
+        "label": "泳池自然光域随机化 DR (浑浊/波纹/焦散/色偏/噪点)",
+        "jerlov": 0.28, "waves": 0.09, "particles": True,
+        "illuminance": 850, "light_rgb": "0.95 0.99 0.98",
+        "sun_az": 60, "sun_el": 45,
+        "domain_rand": True,
+        "optical_preset": "domain_rand",
     },
 }
 
@@ -188,25 +218,58 @@ def prepare_scenario(
         })
 
     if env_cfg:
+        env_rng = random.Random(505000 + int(seed if seed is not None else 0))
+        resolved_jerlov = float(env_cfg["jerlov"])
+        resolved_waves = float(env_cfg.get("waves", 0.0))
+        resolved_particles = bool(env_cfg["particles"])
+        resolved_sun_az = float(env_cfg["sun_az"])
+        resolved_sun_el = float(env_cfg["sun_el"])
+        resolved_illum = float(env_cfg["illuminance"])
+        resolved_rgb = str(env_cfg["light_rgb"])
+        resolved_opt = str(env_cfg.get("optical_preset", "clean"))
+
+        if env_cfg.get("domain_rand"):
+            resolved_jerlov = round(env_rng.uniform(0.18, 0.42), 2)
+            resolved_waves = round(env_rng.uniform(0.04, 0.14), 3)
+            resolved_sun_az = round(env_rng.uniform(0.0, 360.0), 1)
+            resolved_sun_el = round(env_rng.uniform(28.0, 68.0), 1)
+            resolved_illum = round(env_rng.uniform(500.0, 1400.0), 0)
+        elif env_cfg.get("randomize_sun") and seed is not None:
+            resolved_sun_az = round((resolved_sun_az + env_rng.uniform(-45.0, 45.0)) % 360.0, 1)
+            resolved_sun_el = round(max(18.0, min(75.0, resolved_sun_el + env_rng.uniform(-8.0, 8.0))), 1)
+
         water = root.find(".//ocean/water")
         if water is not None:
-            water.set("jerlov", f"{env_cfg['jerlov']:.2f}")
+            water.set("jerlov", f"{resolved_jerlov:.2f}")
+        waves = root.find(".//ocean/waves")
+        if waves is not None:
+            waves.set("height", f"{resolved_waves:.3f}")
         particles = root.find(".//ocean/particles")
         if particles is not None:
-            particles.set("enabled", "true" if env_cfg["particles"] else "false")
+            particles.set("enabled", "true" if resolved_particles else "false")
         sun = root.find(".//atmosphere/sun")
         if sun is not None:
-            sun.set("azimuth", str(env_cfg["sun_az"]))
-            sun.set("elevation", str(env_cfg["sun_el"]))
+            sun.set("azimuth", f"{resolved_sun_az:.1f}")
+            sun.set("elevation", f"{resolved_sun_el:.1f}")
         for light in root.findall(".//light"):
             if not light.get("name", "").startswith("ceiling_"):
                 continue
             specs = light.find("specs")
             if specs is not None:
-                specs.set("illuminance", str(env_cfg["illuminance"]))
+                specs.set("illuminance", f"{resolved_illum:.0f}")
             color = light.find("color")
             if color is not None:
-                color.set("rgb", env_cfg["light_rgb"])
+                color.set("rgb", resolved_rgb)
+
+        info["env_resolved"] = {
+            "jerlov": resolved_jerlov,
+            "waves": resolved_waves,
+            "particles": resolved_particles,
+            "sun_az": resolved_sun_az,
+            "sun_el": resolved_sun_el,
+            "illuminance": resolved_illum,
+            "optical_preset": resolved_opt,
+        }
 
     ET.ElementTree(root).write(ACTIVE_SCN_PATH, encoding="utf-8", xml_declaration=True)
     return ACTIVE_SCN_NAME, ACTIVE_SCN_PATH, info
@@ -440,6 +503,18 @@ class SimManager:
             run_mode = "distributed" if str(mode).strip().lower() == "distributed" else "local"
             agx_ip = str(remote_host or "192.168.10.63").strip()
 
+            env_res = info.get("env_resolved", {})
+            opt_preset = str(env_res.get("optical_preset", "clean"))
+            sun_az = float(env_res.get("sun_az", 30.0))
+            sun_el = float(env_res.get("sun_el", 65.0))
+            opt_seed = int(seed) if seed is not None else 0
+            optical_launch_args = [
+                f"camera_optical_preset:={opt_preset}",
+                f"camera_sun_azimuth_deg:={sun_az:.1f}",
+                f"camera_sun_elevation_deg:={sun_el:.1f}",
+                f"camera_optical_seed:={opt_seed}",
+            ]
+
             if run_mode == "distributed":
                 launch_args = [
                     f"scenario_desc:={scn_name}",
@@ -449,6 +524,7 @@ class SimManager:
                     "enable_ai:=false",
                     "enable_nav:=false",
                     "enable_task:=false",
+                    *optical_launch_args,
                 ]
             else:
                 launch_args = [
@@ -457,6 +533,7 @@ class SimManager:
                     "enable_ai:=true",
                     "enable_task:=true",
                     f"debug_mode:={debug_mode}",
+                    *optical_launch_args,
                 ]
                 if mdl:
                     launch_args.append(f"perception_model_path:={mdl}")

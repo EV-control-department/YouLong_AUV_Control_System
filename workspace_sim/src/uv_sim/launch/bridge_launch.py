@@ -106,6 +106,25 @@ def generate_launch_description():
             'camera_jpeg_quality', default_value='75',
             description='JPEG quality (10-95) for compressed stitched topics',
         ),
+        DeclareLaunchArgument(
+            'camera_optical_preset', default_value='clean',
+            description=(
+                'Underwater optical degradation preset for camera_relay '
+                '(clean | pool_daylight | harsh_glare | domain_rand)'
+            ),
+        ),
+        DeclareLaunchArgument(
+            'camera_sun_azimuth_deg', default_value='30.0',
+            description='Sun azimuth [deg] used for directional solar glare in camera_relay',
+        ),
+        DeclareLaunchArgument(
+            'camera_sun_elevation_deg', default_value='65.0',
+            description='Sun elevation [deg] used for directional solar glare in camera_relay',
+        ),
+        DeclareLaunchArgument(
+            'camera_optical_seed', default_value='0',
+            description='Deterministic RNG seed for camera_relay optical randomization',
+        ),
 
         Node(package='uv_sim',executable='flare_contact_sim',name='flare_contact_sim',output='screen'),
         Node(package='uv_sim',executable='indicator_sim',name='indicator_sim',output='screen'),
@@ -168,6 +187,10 @@ def generate_launch_description():
                 'publish_raw_stitched': LaunchConfiguration('camera_publish_raw_stitched'),
                 'publish_compressed': LaunchConfiguration('camera_publish_compressed'),
                 'jpeg_quality': LaunchConfiguration('camera_jpeg_quality'),
+                'optical_preset': LaunchConfiguration('camera_optical_preset'),
+                'sun_azimuth_deg': LaunchConfiguration('camera_sun_azimuth_deg'),
+                'sun_elevation_deg': LaunchConfiguration('camera_sun_elevation_deg'),
+                'optical_seed': LaunchConfiguration('camera_optical_seed'),
             }],
         ),
         Node(

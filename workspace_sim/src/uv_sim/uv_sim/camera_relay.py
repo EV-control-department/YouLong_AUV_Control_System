@@ -27,14 +27,17 @@ trust is the count on the publishing side (this log) or the minimum stamp interv
 from __future__ import annotations
 
 import array
+import math
 import cv2
 import numpy as np
 from cv_bridge import CvBridge
+from nav_msgs.msg import Odometry
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import CompressedImage, Image
 
 from uv_sim import runner
+from uv_sim.underwater_optics import UnderwaterOpticsFilter
 
 #: Stitch timer: fast enough that the camera frame rate is the limit, not this.
 RELAY_PERIOD_SECONDS = 0.01
@@ -81,6 +84,26 @@ class CameraRelayNode(Node):
         self._publish_compressed = bool(self.get_parameter('publish_compressed').value)
         self.declare_parameter('jpeg_quality', 75)
         self._jpeg_quality = max(10, min(95, int(self.get_parameter('jpeg_quality').value)))
+        # Natural-light underwater optical degradation preset ('clean' = no-op).
+        self.declare_parameter('optical_preset', 'clean')
+        self.declare_parameter('sun_azimuth_deg', 30.0)
+        self.declare_parameter('sun_elevation_deg', 65.0)
+        self.declare_parameter('optical_seed', 0)
+        self._optics = UnderwaterOpticsFilter(
+            str(self.get_parameter('optical_preset').value),
+            sun_azimuth_deg=float(self.get_parameter('sun_azimuth_deg').value),
+            sun_elevation_deg=float(self.get_parameter('sun_elevation_deg').value),
+            seed=int(self.get_parameter('optical_seed').value),
+        )
+        self._robot_yaw_deg = 0.0
+        self._robot_yaw_rate_rad_s = 0.0
+        if self._optics.enabled:
+            self.get_logger().info(
+                f"camera_relay underwater optics enabled: preset={self._optics.profile.name}, "
+                f"sun=(az={self._optics.sun_azimuth_deg:.1f}°, el={self._optics.sun_elevation_deg:.1f}°), "
+                f"caustics={self._optics.profile.caustics_strength:.2f}, "
+                f"glare={self._optics.profile.glare_strength:.2f}"
+            )
 
         self.bridge = CvBridge()
         self._frames: dict[str, Image | None] = {
@@ -115,12 +138,22 @@ class CameraRelayNode(Node):
             Image, "/sim/down_cam/left/image_color", self._down_left_img_cb, 10)
         self.create_subscription(
             Image, "/sim/down_cam/right/image_color", self._down_right_img_cb, 10)
+        if self._optics.enabled:
+            self.create_subscription(
+                Odometry, "/sim/sensor/odom", self._odom_cb, 10)
 
         self.create_timer(RELAY_PERIOD_SECONDS, self._relay_tick)
         if self._log_rates:
             self.create_timer(RATE_LOG_PERIOD_SECONDS, self._log_publish_rates)
 
     # ── inputs ──────────────────────────────────────────────────────────────
+
+    def _odom_cb(self, msg: Odometry) -> None:
+        q = msg.pose.pose.orientation
+        siny = 2.0 * (q.w * q.z + q.x * q.y)
+        cosy = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
+        self._robot_yaw_deg = math.degrees(math.atan2(siny, cosy))
+        self._robot_yaw_rate_rad_s = float(msg.twist.twist.angular.z)
 
     def _front_left_img_cb(self, msg: Image) -> None:
         if self._publish_per_eye:
@@ -195,6 +228,24 @@ class CameraRelayNode(Node):
         try:
             left_array = self._resize_eye(self.bridge.imgmsg_to_cv2(left, "bgr8"))
             right_array = self._resize_eye(self.bridge.imgmsg_to_cv2(right, "bgr8"))
+            if self._optics.enabled:
+                t_s = _stamp_seconds(left)
+                left_array = self._optics.apply(
+                    left_array,
+                    t_s=t_s,
+                    pair=pair,
+                    eye='left',
+                    robot_yaw_deg=self._robot_yaw_deg,
+                    yaw_rate_rad_s=self._robot_yaw_rate_rad_s,
+                )
+                right_array = self._optics.apply(
+                    right_array,
+                    t_s=t_s,
+                    pair=pair,
+                    eye='right',
+                    robot_yaw_deg=self._robot_yaw_deg,
+                    yaw_rate_rad_s=self._robot_yaw_rate_rad_s,
+                )
             stitched = np.hstack((left_array, right_array))
             if self._publish_raw_stitched:
                 out = self.bridge.cv2_to_imgmsg(stitched, "bgr8")
