@@ -201,6 +201,7 @@ def test_pool_walls_repel_inward_with_quartic_field():
         step_dist=1.0,
         robot_radius=0.45,
         bounds_xy=(0.0, 25.0, 0.0, 20.0),
+        planner_mode='quartic',
         wall_repulsion_range_m=1.4,
     )
     assert plan['next_xy'][1] > 0.85, f'Expected inward push off y=0 wall, got {plan["next_xy"]}'

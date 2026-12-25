@@ -24,6 +24,8 @@ from typing import Optional, Sequence
 
 import numpy as np
 
+from .tangent_planner import plan_tangent_visibility_path
+
 
 @dataclass(frozen=True)
 class FieldObstacle:
@@ -688,13 +690,42 @@ def plan_next_waypoint(
     bounds_xy: Optional[tuple[float, float, float, float]] = None,
     max_iter: int = 1200,
     prefer_direct_tangent: bool = True,
+    planner_mode: str = 'tangent_graph',
     repulsion_power: float = 4.0,
     repulsion_range_m: float = 1.6,
     wall_repulsion_range_m: float = 1.4,
     repulsion_gain: float = 0.55,
 ) -> dict:
-    """Solve one receding-horizon step: straight-hugging quartic repulsion + HPF fallback."""
-    if prefer_direct_tangent:
+    """Solve one receding-horizon step: Tangent Visibility Graph / Quartic APF + HPF fallback."""
+    mode = str(planner_mode or 'tangent_graph').strip().lower()
+    if prefer_direct_tangent and mode == 'tangent_graph':
+        disks = [
+            (
+                float(ob.x),
+                float(ob.y),
+                _effective_disk_radius(
+                    robot_xy,
+                    ob,
+                    robot_radius=robot_radius,
+                    adaptive_inflation=adaptive_inflation,
+                    k_sigma=k_sigma,
+                    max_extra_inflate=max_extra_inflate,
+                ),
+            )
+            for ob in obstacles
+        ]
+        tplan = plan_tangent_visibility_path(
+            robot_xy,
+            goal_xy,
+            disks,
+            step_dist=step_dist,
+            bounds_xy=bounds_xy,
+            wall_margin=robot_radius,
+            clear_margin=0.12,
+        )
+        if tplan is not None:
+            return tplan
+    elif prefer_direct_tangent and mode == 'quartic':
         sleek = _try_short_range_quartic_or_straight(
             robot_xy,
             goal_xy,

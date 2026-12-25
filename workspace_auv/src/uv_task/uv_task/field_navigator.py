@@ -50,7 +50,8 @@ _ROBOT_RADIUS_M = 0.45          # AUV 基础安全膨胀半径 (m)
 _ADAPTIVE_INFLATION = True      # 是否根据定位质量/残差启用自适应额外膨胀
 _K_SIGMA = 1.6                  # 不确定度膨胀倍数 (extra = min(k_sigma * sigma, max_extra))
 _MAX_EXTRA_INFLATE_M = 0.45     # 自适应额外膨胀上限 (m，收紧防止杆子膨胀成 3m 大球)
-_REPULSION_POWER = 4.0          # 短程斥力衰减指数（负四次方，远离障碍走直线、贴近再平滑拐开）
+_PLANNER_MODE = 'tangent_graph' # 路径规划器模式：'tangent_graph'（多圆切线可视图全局最短路）| 'quartic'（负四次方短程势场）| 'hpf'（纯调和势场）
+_REPULSION_POWER = 4.0          # 短程斥力衰减指数（仅 quartic 模式使用）
 _REPULSION_RANGE_M = 1.6        # 障碍物斥力截断距离（超出该净空距离斥力严格为 0，m）
 _WALL_REPULSION_RANGE_M = 1.4   # 水池四壁斥力截断距离 (m)
 _REPULSION_GAIN = 0.55          # 短程斥力增益系数
@@ -162,6 +163,7 @@ class FieldNavigator:
             if isinstance(raw_map_bounds, (list, tuple)) and len(raw_map_bounds) == 4
             else None
         )
+        self._planner_mode = str(self._params.get('planner_mode', _PLANNER_MODE)).strip().lower()
         self._repulsion_power = max(2.0, float(self._params.get('repulsion_power', _REPULSION_POWER)))
         self._repulsion_range_m = max(0.3, float(self._params.get('repulsion_range_m', _REPULSION_RANGE_M)))
         self._wall_repulsion_range_m = max(
@@ -519,6 +521,7 @@ class FieldNavigator:
                     max_extra_inflate=eff_extra,
                     bounds_xy=self._effective_bounds_xy(),
                     max_iter=self._max_iter,
+                    planner_mode=self._planner_mode,
                     repulsion_power=self._repulsion_power,
                     repulsion_range_m=self._repulsion_range_m,
                     wall_repulsion_range_m=self._wall_repulsion_range_m,
@@ -633,6 +636,9 @@ class ObstacleFieldTracker:
             if isinstance(raw_map_bounds, (list, tuple)) and len(raw_map_bounds) == 4
             else None
         )
+        self._planner_mode = str(
+            p.get('field_planner_mode', p.get('planner_mode', _PLANNER_MODE))
+        ).strip().lower()
         self._repulsion_power = max(
             2.0, float(p.get('field_repulsion_power', p.get('repulsion_power', _REPULSION_POWER)))
         )
@@ -862,6 +868,7 @@ class ObstacleFieldTracker:
             max_extra_inflate=eff_extra,
             bounds_xy=eff_bounds,
             max_iter=self._max_iter,
+            planner_mode=self._planner_mode,
             repulsion_power=self._repulsion_power,
             repulsion_range_m=self._repulsion_range_m,
             wall_repulsion_range_m=self._wall_repulsion_range_m,
