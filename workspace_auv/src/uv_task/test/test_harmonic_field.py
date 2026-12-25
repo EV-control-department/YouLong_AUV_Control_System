@@ -242,6 +242,7 @@ def test_prior_obstacles_guard_zero_parallax_and_yield_to_visual_lock():
     and hand over seamlessly once visual localization reaches prior_override_quality."""
     import threading
     import time
+    import pytest
     from uv_task.field_navigator import FieldNavigator
 
     class _FakeLogger:
