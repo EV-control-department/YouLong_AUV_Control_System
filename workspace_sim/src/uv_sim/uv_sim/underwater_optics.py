@@ -151,7 +151,7 @@ class UnderwaterOpticsFilter:
         self._grid_cache: Dict[Tuple[int, int], Tuple[np.ndarray, np.ndarray]] = {}
         self._vignette_cache: Dict[Tuple[int, int], np.ndarray] = {}
         # Pre-allocated Gaussian noise tile (rolled per frame for microsecond cost)
-        self._noise_pool = self._rng.standard_normal((512, 640, 3)).astype(np.float32)
+        self._noise_pool = self._rng.standard_normal((768, 960, 3)).astype(np.float32)
 
     @property
     def enabled(self) -> bool:

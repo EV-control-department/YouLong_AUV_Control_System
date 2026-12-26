@@ -73,10 +73,10 @@ def generate_launch_description():
             )),
 
         DeclareLaunchArgument(
-            'camera_eye_width', default_value='640',
+            'camera_eye_width', default_value='960',
             description=(
                 'Per-eye output width [px] for stitched /auv/*_cam/stitched images '
-                '(640 -> 1280x480 front / 1280x360 down, matching YOLO imgsz=640; '
+                '(960 -> 1920x720 front / 1920x540 down, matching YOLO imgsz=960; '
                 '0 keeps native Stonefish resolution)'
             )),
         DeclareLaunchArgument(
