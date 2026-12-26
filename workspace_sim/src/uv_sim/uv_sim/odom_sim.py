@@ -1,4 +1,4 @@
-"""``/auv/odometry`` -> ``/sim/sensor/odom`` (the simulation sensor namespace).
+"""``/auv/odometry`` -> ``/sim/sensor/odom`` (or ``/sim/sensor/odom_raw`` when guarded).
 
 Supports three modes (default = pure zero-overhead passthrough):
 
@@ -10,7 +10,8 @@ Supports three modes (default = pure zero-overhead passthrough):
    ``dvl_calibration_002003.json``, ``数据集说明_20261106.md``, ``prior.py``):
    - Integrates 10 Hz DVL body-frame XY velocity using the INS heading (with
      ``dvl_scale``, ``dvl_yaw_offset_deg``, Gaussian velocity noise, low-altitude
-     bottom-lock hold, and random dropout hold);
+     bottom-lock hold, random dropout hold, and optional empirical
+     :class:`~uv_sim.dvl_fault.DvlFaultInjector` occasional faults);
    - Quantizes depth ``z`` to 1 cm steps (``depth_quant_m``);
    - Applies independent transport lag ring buffers: ``xy_att_lag_s`` (0.18 s)
      for XY/orientation/body-XY-twist, and ``depth_lag_s`` (0.06 s) for Z.
@@ -26,14 +27,20 @@ import time
 
 from nav_msgs.msg import Odometry
 from rclpy.node import Node
+from std_msgs.msg import Bool, Float32
 
 from uv_sim import runner
+from uv_sim.dvl_fault import DvlFaultConfig, DvlFaultInjector
 from uv_sim.odometry import quat_to_rpy
 
 
 class OdomSimNode(Node):
     def __init__(self, node_name: str = 'odom_sim', **kwargs) -> None:
         super().__init__(node_name, **kwargs)
+        # Routing
+        self.declare_parameter('output_topic', '/sim/sensor/odom')
+        output_topic = str(self.get_parameter('output_topic').value or '/sim/sensor/odom')
+
         # Legacy synthetic XY drift parameters
         self.declare_parameter('xy_drift_rate_mps', 0.0)
         self.declare_parameter('scale_error', 0.0)
@@ -52,6 +59,11 @@ class OdomSimNode(Node):
         self.declare_parameter('xy_att_lag_s', 0.0)
         self.declare_parameter('depth_lag_s', 0.0)
 
+        # Empirical occasional DVL fault injector (dropout/ZOH/alt jump/false-lock spikes)
+        self.declare_parameter('dvl_fault_enabled', False)
+        self.declare_parameter('dvl_midwater_spike_rate_hz', 0.0)
+
+        seed = int(self.get_parameter('noise_seed').value)
         self._drift_rate = max(0.0, float(self.get_parameter('xy_drift_rate_mps').value))
         self._scale_error = abs(float(self.get_parameter('scale_error').value))
         self._noise_std = max(0.0, float(self.get_parameter('xy_noise_std').value))
@@ -70,8 +82,26 @@ class OdomSimNode(Node):
         self._xy_att_lag = max(0.0, float(self.get_parameter('xy_att_lag_s').value))
         self._depth_lag = max(0.0, float(self.get_parameter('depth_lag_s').value))
 
+        self._dvl_fault_enabled = bool(self.get_parameter('dvl_fault_enabled').value)
+        mid_spike_rate = max(0.0, float(self.get_parameter('dvl_midwater_spike_rate_hz').value))
+        self._fault_inj: DvlFaultInjector | None = None
+        self._dvl_alt_pub = None
+        self._dvl_valid_pub = None
+        if self._dvl_fault_enabled:
+            self._fault_inj = DvlFaultInjector(
+                DvlFaultConfig(
+                    enabled=True,
+                    seed=707000 + seed,
+                    midwater_spike_rate_hz=mid_spike_rate,
+                )
+            )
+            self._dvl_alt_pub = self.create_publisher(Float32, '/zit6/state/dvl_altitude', 10)
+            self._dvl_valid_pub = self.create_publisher(Bool, '/zit6/state/dvl_valid', 10)
+            self._last_fault_log_t = 0.0
+
         self._ins_mode = (
-            abs(self._dvl_scale - 1.0) > 1e-9
+            self._dvl_fault_enabled
+            or abs(self._dvl_scale - 1.0) > 1e-9
             or abs(self._dvl_yaw_rad) > 1e-9
             or self._dvl_rate_hz > 0.0
             or self._dvl_vel_noise > 0.0
@@ -85,7 +115,7 @@ class OdomSimNode(Node):
             self._drift_rate > 0.0 or self._scale_error > 0.0 or self._noise_std > 0.0
         )
 
-        self._rng = random.Random(505000 + int(self.get_parameter('noise_seed').value))
+        self._rng = random.Random(505000 + seed)
         theta = self._rng.uniform(0.0, 2.0 * math.pi)
         self._drift_vx = self._drift_rate * math.cos(theta)
         self._drift_vy = self._drift_rate * math.sin(theta)
@@ -110,21 +140,22 @@ class OdomSimNode(Node):
         # Entries: (t_s, dr_x, dr_y, orientation_copy, z_held, u_held, v_held, w_true)
         self._ring: deque = deque()
 
-        self.publisher = self.create_publisher(Odometry, '/sim/sensor/odom', 10)
+        self.publisher = self.create_publisher(Odometry, output_topic, 10)
         self.create_subscription(Odometry, '/auv/odometry', self._odom_cb, 10)
         self.count = 0
         if self._ins_mode:
             self.get_logger().info(
-                f"odom_sim real-INS mode: dvl_scale={self._dvl_scale:.4f}, "
+                f"odom_sim real-INS mode -> {output_topic}: dvl_scale={self._dvl_scale:.4f}, "
                 f"yaw_off={math.degrees(self._dvl_yaw_rad):+.2f} deg, "
                 f"rate={self._dvl_rate_hz:.1f} Hz, vel_noise={self._dvl_vel_noise:.3f} m/s, "
                 f"min_alt={self._dvl_min_alt:.2f} m, drop={self._dvl_dropout_prob:.3f}, "
                 f"depth_q={self._depth_quant:.3f} m, lag_xy_att={self._xy_att_lag:.2f}s, "
-                f"lag_z={self._depth_lag:.2f}s, drift={self._drift_rate:.4f} m/s"
+                f"lag_z={self._depth_lag:.2f}s, drift={self._drift_rate:.4f} m/s, "
+                f"fault_inj={self._dvl_fault_enabled} (mid_spike={mid_spike_rate:.3f} Hz)"
             )
         elif self._enabled:
             self.get_logger().info(
-                f"odom_sim drift enabled: rate={self._drift_rate:.4f} m/s "
+                f"odom_sim drift enabled -> {output_topic}: rate={self._drift_rate:.4f} m/s "
                 f"(vx={self._drift_vx:.4f}, vy={self._drift_vy:.4f}), "
                 f"scale=({self._sx:+.4f}, {self._sy:+.4f}), noise_std={self._noise_std:.4f} m"
             )
@@ -136,7 +167,6 @@ class OdomSimNode(Node):
             return ring[-1]
         if target_t <= ring[0][0]:
             return ring[0]
-        # Ring is short (~60 entries max at 30 Hz * 2 s); reverse linear scan is tiny & exact
         best = ring[-1]
         best_err = abs(best[0] - target_t)
         for item in reversed(ring):
@@ -182,10 +212,33 @@ class OdomSimNode(Node):
             alt = self._pool_depth - z_true
             alt_lost = self._dvl_min_alt > 0.0 and alt < self._dvl_min_alt
             dropped = (
-                self._dvl_dropout_prob > 0.0
+                not self._dvl_fault_enabled
+                and self._dvl_dropout_prob > 0.0
                 and self._rng.random() < self._dvl_dropout_prob
             )
-            if not (alt_lost or dropped):
+            if self._fault_inj is not None:
+                u_rot = self._dvl_cos * u_true - self._dvl_sin * v_true
+                v_rot = self._dvl_sin * u_true + self._dvl_cos * v_true
+                nu = self._rng.gauss(0.0, self._dvl_vel_noise) if self._dvl_vel_noise > 0.0 else 0.0
+                nv = self._rng.gauss(0.0, self._dvl_vel_noise) if self._dvl_vel_noise > 0.0 else 0.0
+                u_clean = u_rot * self._dvl_scale + nu
+                v_clean = v_rot * self._dvl_scale + nv
+                fout = self._fault_inj.step(now_t, (u_clean, v_clean, w_true), max(0.0, alt), not alt_lost)
+                self._u_held = fout.velocity[0]
+                self._v_held = fout.velocity[1]
+                if self._dvl_alt_pub is not None and self._dvl_valid_pub is not None:
+                    self._dvl_alt_pub.publish(Float32(data=float(fout.altitude)))
+                    self._dvl_valid_pub.publish(Bool(data=bool(fout.velocity_valid)))
+                if now_t - self._last_fault_log_t >= 10.0:
+                    self._last_fault_log_t = now_t
+                    self.get_logger().info(
+                        f"[DvlFault stats] frames={self._fault_inj.total_frames} "
+                        f"dropouts={self._fault_inj.dropout_events} "
+                        f"drop_frames={self._fault_inj.dropout_frames} "
+                        f"false_lock_spikes={self._fault_inj.false_lock_spikes} "
+                        f"rec_spikes={self._fault_inj.recovery_spikes}"
+                    )
+            elif not (alt_lost or dropped):
                 u_rot = self._dvl_cos * u_true - self._dvl_sin * v_true
                 v_rot = self._dvl_sin * u_true + self._dvl_cos * v_true
                 nu = self._rng.gauss(0.0, self._dvl_vel_noise) if self._dvl_vel_noise > 0.0 else 0.0

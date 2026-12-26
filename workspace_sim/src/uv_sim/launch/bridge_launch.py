@@ -36,7 +36,7 @@ package; the presets only decide whether to include this file.
 
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
-from launch.conditions import UnlessCondition
+from launch.conditions import IfCondition, UnlessCondition
 from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
 
@@ -166,6 +166,9 @@ def generate_launch_description():
         DeclareLaunchArgument('odom_depth_quant_m', default_value='0.0', description='Depth quantization step [m] in odom_sim'),
         DeclareLaunchArgument('odom_xy_att_lag_s', default_value='0.0', description='External INS XY/attitude transport lag [s] in odom_sim'),
         DeclareLaunchArgument('odom_depth_lag_s', default_value='0.0', description='Pressure depth transport lag [s] in odom_sim'),
+        DeclareLaunchArgument('odom_dvl_fault_enabled', default_value='false', description='Enable empirical occasional DVL fault injector in odom_sim'),
+        DeclareLaunchArgument('odom_midwater_spike_rate_hz', default_value='0.0', description='Mid-water false-lock spike rate [Hz] in odom_sim'),
+        DeclareLaunchArgument('enable_dvl_guard', default_value='false', description='Route odom_sim through uv_dvl_mitigation S5LightGuard closed-loop'),
 
         Node(package='uv_sim',executable='flare_contact_sim',name='flare_contact_sim',output='screen'),
         Node(package='uv_sim',executable='indicator_sim',name='indicator_sim',output='screen'),
@@ -175,6 +178,11 @@ def generate_launch_description():
             name='odom_sim',
             output='screen',
             parameters=[{
+                'output_topic': PythonExpression([
+                    "'/sim/sensor/odom_raw' if '",
+                    LaunchConfiguration('enable_dvl_guard'),
+                    "'.lower() == 'true' else '/sim/sensor/odom'"
+                ]),
                 'xy_drift_rate_mps': LaunchConfiguration('odom_xy_drift_mps'),
                 'scale_error': LaunchConfiguration('odom_scale_error'),
                 'xy_noise_std': LaunchConfiguration('odom_xy_noise_std'),
@@ -188,6 +196,19 @@ def generate_launch_description():
                 'depth_quant_m': LaunchConfiguration('odom_depth_quant_m'),
                 'xy_att_lag_s': LaunchConfiguration('odom_xy_att_lag_s'),
                 'depth_lag_s': LaunchConfiguration('odom_depth_lag_s'),
+                'dvl_fault_enabled': LaunchConfiguration('odom_dvl_fault_enabled'),
+                'dvl_midwater_spike_rate_hz': LaunchConfiguration('odom_midwater_spike_rate_hz'),
+            }],
+        ),
+        Node(
+            package='uv_dvl_mitigation',
+            executable='fusion_nav',
+            name='fusion_nav',
+            output='screen',
+            condition=IfCondition(LaunchConfiguration('enable_dvl_guard')),
+            parameters=[{
+                'estimator': 's5',
+                'closed_loop_odom': True,
             }],
         ),
         Node(

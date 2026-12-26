@@ -99,6 +99,9 @@ def generate_launch_description():
         arg('odom_depth_quant_m', '0.0', 'Depth quantization step [m] in odom_sim'),
         arg('odom_xy_att_lag_s', '0.0', 'External INS XY/attitude transport lag [s] in odom_sim'),
         arg('odom_depth_lag_s', '0.0', 'Pressure depth transport lag [s] in odom_sim'),
+        arg('odom_dvl_fault_enabled', 'false', 'Enable empirical occasional DVL fault injector in odom_sim'),
+        arg('odom_midwater_spike_rate_hz', '0.0', 'Mid-water false-lock spike rate [Hz] in odom_sim'),
+        arg('enable_dvl_guard', 'false', 'Route odom_sim through uv_dvl_mitigation S5LightGuard closed-loop'),
 
         # ── uv_agent (camera-LLM agent, MVP) ──────────────────────────────
         arg('enable_llm_agent', 'false',
@@ -153,6 +156,9 @@ def generate_launch_description():
                     'odom_depth_quant_m': LaunchConfiguration('odom_depth_quant_m'),
                     'odom_xy_att_lag_s': LaunchConfiguration('odom_xy_att_lag_s'),
                     'odom_depth_lag_s': LaunchConfiguration('odom_depth_lag_s'),
+                    'odom_dvl_fault_enabled': LaunchConfiguration('odom_dvl_fault_enabled'),
+                    'odom_midwater_spike_rate_hz': LaunchConfiguration('odom_midwater_spike_rate_hz'),
+                    'enable_dvl_guard': LaunchConfiguration('enable_dvl_guard'),
                 },
                 when='enable_mcu'),
         include('uv_control', 'control_launch.py', when='enable_motion'),
