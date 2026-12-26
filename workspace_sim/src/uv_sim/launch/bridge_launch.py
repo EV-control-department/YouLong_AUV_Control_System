@@ -143,7 +143,19 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             'sim_disturb_seed', default_value='0',
-            description='Deterministic RNG seed for dvl_sim/mcu_sim disturbance models',
+            description='Deterministic RNG seed for dvl_sim/mcu_sim/odom_sim disturbance models',
+        ),
+        DeclareLaunchArgument(
+            'odom_xy_drift_mps', default_value='0.0',
+            description='Constant random-direction XY drift rate [m/s] in odom_sim',
+        ),
+        DeclareLaunchArgument(
+            'odom_scale_error', default_value='0.0',
+            description='Max per-axis fractional XY scale bias in odom_sim',
+        ),
+        DeclareLaunchArgument(
+            'odom_xy_noise_std', default_value='0.0',
+            description='Per-sample Gaussian XY jitter std [m] in odom_sim',
         ),
 
         Node(package='uv_sim',executable='flare_contact_sim',name='flare_contact_sim',output='screen'),
@@ -153,6 +165,12 @@ def generate_launch_description():
             executable='odom_sim',
             name='odom_sim',
             output='screen',
+            parameters=[{
+                'xy_drift_rate_mps': LaunchConfiguration('odom_xy_drift_mps'),
+                'scale_error': LaunchConfiguration('odom_scale_error'),
+                'xy_noise_std': LaunchConfiguration('odom_xy_noise_std'),
+                'noise_seed': LaunchConfiguration('sim_disturb_seed'),
+            }],
         ),
         Node(
             package='uv_sim',

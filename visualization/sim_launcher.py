@@ -114,6 +114,38 @@ ENV_PRESETS: dict[str, dict[str, Any]] = {
         "dvl_dropout_prob": 0.03,
         "thruster_gain_jitter": 0.10,
     },
+    "outdoor_extreme_murky": {
+        "label": "室外重度浑浊+强洋流+真实里程计漂移",
+        "jerlov": 0.48, "waves": 0.18, "particles": True,
+        "illuminance": 450, "light_rgb": "0.95 1.0 0.88",
+        "sun_az": 15, "sun_el": 24,
+        "randomize_sun": True,
+        "optical_preset": "extreme_murky",
+        "current_xyz": "0.11 0.11 0.0",
+        "frame_drop_prob": 0.20,
+        "dvl_scale_error": 0.025,
+        "dvl_dropout_prob": 0.08,
+        "thruster_gain_jitter": 0.15,
+        "odom_xy_drift_mps": 0.0018,
+        "odom_scale_error": 0.020,
+        "odom_xy_noise_std": 0.010,
+    },
+    "outdoor_nightmare": {
+        "label": "地狱级全链路劣化 (重浑浊+强逆光+猛流+强漂移+28%掉帧+22%失配)",
+        "jerlov": 0.62, "waves": 0.22, "particles": True,
+        "illuminance": 350, "light_rgb": "0.90 1.0 0.82",
+        "sun_az": 10, "sun_el": 20,
+        "randomize_sun": True,
+        "optical_preset": "extreme_murky",
+        "current_xyz": "0.15 0.15 0.0",
+        "frame_drop_prob": 0.28,
+        "dvl_scale_error": 0.040,
+        "dvl_dropout_prob": 0.15,
+        "thruster_gain_jitter": 0.22,
+        "odom_xy_drift_mps": 0.0032,
+        "odom_scale_error": 0.035,
+        "odom_xy_noise_std": 0.015,
+    },
 }
 
 
@@ -303,6 +335,9 @@ def prepare_scenario(
             "dvl_scale_error": float(env_cfg.get("dvl_scale_error", 0.0)),
             "dvl_dropout_prob": float(env_cfg.get("dvl_dropout_prob", 0.0)),
             "thruster_gain_jitter": float(env_cfg.get("thruster_gain_jitter", 0.0)),
+            "odom_xy_drift_mps": float(env_cfg.get("odom_xy_drift_mps", 0.0)),
+            "odom_scale_error": float(env_cfg.get("odom_scale_error", 0.0)),
+            "odom_xy_noise_std": float(env_cfg.get("odom_xy_noise_std", 0.0)),
         }
 
     ET.ElementTree(root).write(ACTIVE_SCN_PATH, encoding="utf-8", xml_declaration=True)
@@ -568,6 +603,9 @@ class SimManager:
             dvl_scale = float(env_res.get("dvl_scale_error", 0.0))
             dvl_drop = float(env_res.get("dvl_dropout_prob", 0.0))
             thr_jitter = float(env_res.get("thruster_gain_jitter", 0.0))
+            odom_drift = float(env_res.get("odom_xy_drift_mps", 0.0))
+            odom_scale = float(env_res.get("odom_scale_error", 0.0))
+            odom_noise = float(env_res.get("odom_xy_noise_std", 0.0))
             optical_launch_args = [
                 f"camera_optical_preset:={opt_preset}",
                 f"camera_sun_azimuth_deg:={sun_az:.1f}",
@@ -578,6 +616,9 @@ class SimManager:
                 f"dvl_dropout_prob:={dvl_drop:.3f}",
                 f"mcu_thruster_jitter:={thr_jitter:.3f}",
                 f"sim_disturb_seed:={opt_seed}",
+                f"odom_xy_drift_mps:={odom_drift:.5f}",
+                f"odom_scale_error:={odom_scale:.4f}",
+                f"odom_xy_noise_std:={odom_noise:.4f}",
             ]
 
             if run_mode == "distributed":

@@ -141,6 +141,7 @@ DEFAULT_RUNS_ROOT = REPO / "youlong" / "runs"
 
 try:  # Optional so --demo, --replay, and unit tests work without ROS sourced
     import rclpy
+    from nav_msgs.msg import Odometry
     from rcl_interfaces.msg import Log as RosLog
     from rclpy.callback_groups import ReentrantCallbackGroup
     from rclpy.executors import MultiThreadedExecutor
@@ -631,6 +632,7 @@ class WorkbenchHub:
         origin: list[float],
         roll: float = 0.0,
         pitch: float = 0.0,
+        gt_map: Optional[list[float]] = None,
     ) -> None:
         now = time.monotonic()
         try:
@@ -649,6 +651,8 @@ class WorkbenchHub:
             "pitch": round(float(pitch), 2),
             "recv": now,
         }
+        if gt_map is not None and len(gt_map) >= 3:
+            pose_dict["gt_map"] = [round(float(v), 3) for v in gt_map[:3]]
         with self.lock:
             self.pose = pose_dict
             pt = [round(map_pose[0], 3), round(map_pose[1], 3), round(map_pose[2], 3)]
@@ -1001,6 +1005,7 @@ if ROS_AVAILABLE:
             super().__init__("auv_workbench")
             self.hub = hub
             self._cb_group = ReentrantCallbackGroup()
+            self._gt_map_xyz: Optional[list[float]] = None
 
             rosout_qos = QoSProfile(
                 depth=500,
@@ -1014,6 +1019,10 @@ if ROS_AVAILABLE:
             )
             self.create_subscription(
                 PoseInfo, "/basic_motion/pose_info", self._on_pose, 20,
+                callback_group=self._cb_group,
+            )
+            self.create_subscription(
+                Odometry, "/auv/odometry", self._on_gt_odom, 20,
                 callback_group=self._cb_group,
             )
             self.create_subscription(
@@ -1072,6 +1081,10 @@ if ROS_AVAILABLE:
                 node_name, int(msg.level), msg.msg, source="rosout", ts=ts
             )
 
+        def _on_gt_odom(self, msg: Odometry) -> None:
+            p = msg.pose.pose.position
+            self._gt_map_xyz = [float(p.x), float(p.y), float(p.z)]
+
         def _on_pose(self, msg: PoseInfo) -> None:
             self.hub.update_pose(
                 robot=[msg.robot_x, msg.robot_y, msg.robot_z, msg.robot_yaw],
@@ -1079,6 +1092,7 @@ if ROS_AVAILABLE:
                 origin=[msg.origin_x, msg.origin_y, msg.origin_z, msg.origin_yaw],
                 roll=float(msg.robot_roll),
                 pitch=float(msg.robot_pitch),
+                gt_map=self._gt_map_xyz,
             )
 
         def _on_objects(self, msg: ObjectPositionArray) -> None:

@@ -80,6 +80,21 @@ OPTICAL_PRESETS: Dict[str, OpticalProfile] = {
         noise_sigma=3.8,
         motion_blur_scale=1.4,
     ),
+    "extreme_murky": OpticalProfile(
+        name="extreme_murky",
+        caustics_strength=0.92,
+        caustics_scale=1.40,
+        caustics_speed=2.10,
+        ambient_haze=0.26,
+        glare_strength=0.68,
+        water_bgr=(188.0, 210.0, 138.0),
+        awb_drift=0.18,
+        ae_drift=0.16,
+        vignette_strength=0.30,
+        chroma_shift_px=2.2,
+        noise_sigma=6.5,
+        motion_blur_scale=2.0,
+    ),
 }
 
 
