@@ -346,12 +346,13 @@ class McuController:
             prev_iz = pid_vz.integral
             cmd_z = float(pid_vz.step(evz, dt))
             # Anti-windup: freeze vel.z integrator when thrust saturates in the same
-            # direction OR during a large Z step transient (prevents dive overshoot).
+            # direction OR during a large Z step transient (never block unwinding
+            # opposite-sign pre-drop integral back toward zero).
             if (
                 (cmd_z > 1000.0 and evz > 0.0)
                 or (cmd_z < -1000.0 and evz < 0.0)
-                or (ez > 0.15 and evz > 0.0)
-                or (ez < -0.15 and evz < 0.0)
+                or (ez > 0.40 and evz > 0.0 and prev_iz >= 0.0)
+                or (ez < -0.40 and evz < 0.0 and prev_iz <= 0.0)
             ):
                 pid_vz.integral = prev_iz
             return [cmd_x, cmd_y, cmd_z, cmd_rz]

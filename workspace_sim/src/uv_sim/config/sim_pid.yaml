@@ -50,7 +50,7 @@ chassis.pid.pos.yaw_rate: {kp: 28.0, ki: 1.0, kd: 1.5, i_limit: 15.0}
 
 # 柔和化四轴速度内环并加阻尼，消除推进器 ±1.0 猛抽和横滚/纵倾抖动；
 # vel.z 单积分 ±700 居中于 -250（覆盖 -950..+450），稳态零误差覆盖投球前(-500)与投球后(+200)
-chassis.pid.vel.x: {kp: 4500.0, ki: 250.0, kd: 60.0, i_limit: 0.40}
-chassis.pid.vel.y: {kp: 5500.0, ki: 350.0, kd: 60.0, i_limit: 0.40}
-chassis.pid.vel.z: {kp: 11000.0, ki: 550.0, kd: 240.0, i_limit: 0.90, z_thrust_ff: -300.0}
+chassis.pid.vel.x: {kp: 4500.0, ki: 500.0, kd: 60.0, i_limit: 1.00}
+chassis.pid.vel.y: {kp: 5500.0, ki: 600.0, kd: 60.0, i_limit: 1.00}
+chassis.pid.vel.z: {kp: 11000.0, ki: 600.0, kd: 240.0, i_limit: 1.00, z_thrust_ff: -180.0}
 chassis.pid.vel.yaw: {kp: 28.0, ki: 1.0, kd: 1.5, i_limit: 15.0}

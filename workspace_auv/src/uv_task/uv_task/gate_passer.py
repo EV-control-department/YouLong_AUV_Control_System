@@ -1431,6 +1431,31 @@ class GatePasser:
             self._node._cmd_y = base_y
             advance_offset += self._search_retry_advance_m
 
+        if self._blind_pass_on_fail and self._fallback_gate_y is not None:
+            cur_x = base_x + advance_offset
+            self._logger.warn(
+                'GatePasser: search exhausted -> executing blind-pass fallback at '
+                f'y={self._fallback_gate_y:.2f}m, yaw={self._blind_pass_yaw_deg:.1f}°'
+            )
+            self._node._send_action_goal(
+                BasicMotion.Goal.WMOVE,
+                [cur_x, self._fallback_gate_y, fixed_z, self._blind_pass_yaw_deg],
+                'xyrz',
+                timeout=self._return_move_timeout,
+            )
+            pass_dist = max(self._min_pass_distance, self._pass_distance - advance_offset)
+            ok_pass, msg_pass = self._node._send_action_goal(
+                BasicMotion.Goal.BMOVE,
+                [pass_dist, 0.0, 0.0, 0.0],
+                'x',
+                timeout=self._pass_timeout,
+            )
+            self._node._cmd_x = cur_x + pass_dist
+            self._node._cmd_y = self._fallback_gate_y
+            self._node._cmd_yaw = self._blind_pass_yaw_deg
+            if not ok_pass:
+                self._logger.error(f'GatePasser: blind-pass forward move failed: {msg_pass}')
+            return ok_pass
         self._logger.warn('GatePasser: gate not found after all fallback advances')
         return False
 

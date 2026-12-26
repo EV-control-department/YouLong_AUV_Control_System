@@ -417,3 +417,8 @@ def test_dive_step_freezes_vel_z_integral_and_caps_down_speed() -> None:
         controller.step_position(0.1)
     assert controller._last_vz_cmd == pytest.approx(0.10, abs=1e-6)
     assert controller.pids["chassis.pid.vel.z"].integral == pytest.approx(0.0, abs=1e-9)
+
+    # Opposite-sign pre-drop integral must still be allowed to unwind toward zero.
+    controller.pids["chassis.pid.vel.z"].integral = -0.5
+    controller.step_position(0.1)
+    assert controller.pids["chassis.pid.vel.z"].integral > -0.5
