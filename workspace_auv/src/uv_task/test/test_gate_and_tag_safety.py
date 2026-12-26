@@ -200,6 +200,111 @@ def test_flare_bumper_binocular_norm_x_cancels_parallax():
     assert nx < 1e-6
 
 
+def test_flare_bumper_advance_and_turn_for_retry_moves_past_flare_and_turns_back():
+    from uv_task.flare_bumper import FlareBumper
+
+    actions = []
+    pose = [15.0, 0.0, 1.15, 0.0, 0.0, 0.0]
+
+    class _FakeTracker:
+        def _effective_bounds_xy(self):
+            return (0.0, 30.0, -12.0, 12.0)
+
+    def send(gt, tgt, ax, timeout=0.0, quiet=False, update_only=False, tolerance=None):
+        actions.append((gt, list(tgt), str(ax), bool(update_only), tuple(tolerance) if tolerance is not None else None))
+        if ax and 'x' in ax:
+            pose[0] = float(tgt[0])
+        if ax and 'y' in ax:
+            pose[1] = float(tgt[1])
+        if ax and 'rz' in ax:
+            pose[5] = float(tgt[3])
+        return True, 'ok'
+
+    node = SimpleNamespace(
+        _robot_pose=pose,
+        _cmd_x=15.0, _cmd_y=0.0, _cmd_z=1.15, _cmd_yaw=0.0,
+        stopped=False,
+        get_logger=lambda: _DummyLogger(),
+        create_subscription=lambda *_a, **_kw: None,
+        destroy_subscription=lambda *_a, **_kw: None,
+        _send_action_goal=send,
+    )
+    fb = FlareBumper(
+        node,
+        {'flare_color': 'red', 'flare_class_id': 5, 'advance_step': 1.2},
+        clock=(lambda t=[0.0]: (t.__setitem__(0, t[0] + 0.1) or t[0])),
+        sleep=lambda _dt: None,
+    )
+    fb._field_tracker = _FakeTracker()
+    new_yaw = fb._advance_and_turn_for_retry(flare_xy=(16.0, 0.0), yaw_deg=0.0, depth_m=1.15, standoff_m=2.2)
+    # extra_fwd is capped at min(2.5, standoff_m - past_proj) -> 15.0 + 2.5 = 17.5, loop breaks at rem <= 0.25 -> 17.4
+    assert pose[0] >= 17.25
+    assert abs(abs(new_yaw) - 180.0) < 2.0
+    # Must STAY before turning ~180° with relaxed tolerance
+    assert actions[-1][2] == 'xyzrz'
+    assert actions[-1][4] == (0.45, 0.45, 0.15, 12.0)
+    assert any(a[0] == 11 for a in actions)  # BasicMotion.Goal.STAY == 11
+
+
+def test_flare_bumper_signed_fwd_and_near_flare_gate_blocks_false_stall():
+    import math
+    # Verify source-level contract for the signed forward progress & near-flare gate
+    # by running a quick execute scenario where robot drifts backward 0.92m then stops 3m away.
+    from uv_task.flare_bumper import FlareBumper
+
+    t_clock = [0.0]
+    pose = [17.0, 0.0, 1.15, 0.0, 0.0, 0.0]
+    step_i = [0]
+
+    def clock():
+        t_clock[0] += 0.2
+        return t_clock[0]
+
+    def send(gt, tgt, ax, timeout=0.0, quiet=False, update_only=False, tolerance=None):
+        step_i[0] += 1
+        # Simulate backward coasting for first 6 ticks (17.0 -> 16.08m), then stalled 2.92m from flare (19.0, 0.0)
+        if step_i[0] <= 6:
+            pose[0] -= 0.15
+        return True, 'ok'
+
+    node = SimpleNamespace(
+        _robot_pose=pose,
+        _cmd_x=17.0, _cmd_y=0.0, _cmd_z=1.15, _cmd_yaw=0.0,
+        stopped=False,
+        get_logger=lambda: _DummyLogger(),
+        create_subscription=lambda *_a, **_kw: None,
+        destroy_subscription=lambda *_a, **_kw: None,
+        _send_action_goal=send,
+    )
+    fb = FlareBumper(
+        node,
+        {
+            'flare_color': 'red',
+            'flare_class_id': 5,
+            'target_x': 19.0,
+            'target_y': 0.0,
+            'max_bump_attempts': 1,
+            'bump_timeout': 4.0,
+            'spiral_fallback_enabled': False,
+            'align_trigger_dist': 3.0,
+            'unseen_confirm_enabled': False,
+            'jerk_confirm_enabled': False,
+            'stall_confirm_enabled': True,
+            'contact_stall_s': 0.8,
+            'retreat_distance': 0.0,
+            'look_hold_s': 0.1,
+            'yaw_scan_enabled': False,
+        },
+        clock=clock,
+        sleep=lambda _dt: None,
+    )
+    logs = []
+    fb._logger.info = lambda m: logs.append(str(m))
+    fb._logger.warn = lambda m: logs.append(str(m))
+    fb.execute()
+    assert not any('physical contact confirmed' in m for m in logs)
+
+
 class _FakeGateNode:
     def __init__(self, start_x=9.5, start_y=-4.0):
         self._robot_pose = [start_x, start_y, 0.85, 0.0]

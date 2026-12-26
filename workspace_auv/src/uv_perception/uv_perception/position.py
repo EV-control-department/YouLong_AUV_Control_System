@@ -222,11 +222,19 @@ class PositionNode(Node):
                 '4': [18.0, 26.0],   # red_drump (rule: X > 18m)
                 '2': [10.0, 14.0],   # gate_green_stick (rule: ~12m ±2m)
                 '3': [10.0, 14.0],   # gate_red_stick (rule: ~12m ±2m)
-                '6': [4.0, 8.0],     # yellow_flag / orange obstacle (rule: 4~8m)
+                '6': [3.5, 8.5],     # yellow_flag / orange obstacle (rule: 4~8m, ±0.5m margin)
                 '1': [12.5, 22.0],   # blue_stick (past gate, excludes gate posts at 10.9~12.0m)
                 '5': [12.5, 22.0],   # red_stick (past gate)
                 '7': [12.5, 22.0],   # yellow_stick (past gate)
             }),
+        )
+        self.declare_parameter('pre_gate_orange_alias_enabled', True)
+        self._pre_gate_orange_alias_enabled = bool(
+            self.get_parameter('pre_gate_orange_alias_enabled').get_parameter_value().bool_value
+        )
+        self.declare_parameter('pre_gate_orange_alias_max_odom_x', 9.5)
+        self._pre_gate_orange_alias_max_odom_x = float(
+            self.get_parameter('pre_gate_orange_alias_max_odom_x').get_parameter_value().double_value
         )
         self._class_odom_x_bounds: dict[int, tuple[float, float]] = {}
         try:
@@ -498,6 +506,13 @@ class PositionNode(Node):
             self._prior_min_factor
             + (1.0 - self._prior_min_factor) * math.exp(-0.5 * (d / sigma) ** 2)
         )
+
+    def _robot_odom_x(self, det_pos):
+        if self._origin_xyyaw is None or det_pos is None:
+            return None
+        orig_x, orig_y, orig_yaw_deg = self._origin_xyyaw
+        rad = math.radians(orig_yaw_deg)
+        return math.cos(rad) * (float(det_pos[0]) - orig_x) + math.sin(rad) * (float(det_pos[1]) - orig_y)
 
     def _within_class_odom_bounds(self, class_id: int, world_pos) -> bool:
         """Enforce competition-rule odom_x bounds per class when origin is known."""
@@ -812,6 +827,7 @@ class PositionNode(Node):
         # Precompute Gaussian decay sigma for pixel weighting
         R_max = math.hypot(cp['width'] / 2.0, cp['height'] / 2.0)
         sigma = R_max * 0.5
+        rob_ox = self._robot_odom_x(det_pos)
 
         for det in msg.detections:
             # Pixel to camera ray
@@ -836,130 +852,142 @@ class PositionNode(Node):
             offset_world = R_robot @ offset
             ray_origin = det_pos + offset_world
 
-            # Manage ray history — keyed by (class_id, camera_pair, instance_id)
-            class_id = det.class_id
-            instance_id = self._associate_ray(
-                class_id, camera_pair, ray_origin, v_world, now_s=det_t)
-            # PATCH(4b): the association may refuse the ray (bounded instance
-            # count).  Drop it rather than growing a new hypothesis.
-            if instance_id is None:
-                self._ray_dropped_unassociated += 1
-                continue
-            key = (class_id, camera_pair, instance_id)
-            self._cluster_last_seen[key] = det_t
-            history = self.ray_history.setdefault(key, [])
+            # Pre-gate orange obstacle alias: between 4~8m, YOLO often misclassifies the
+            # orange flare as yellow_stick(7) or red_stick(5). Mirror those rays into
+            # yellow_flag(6), whose [3.5, 8.5]m odom_x bound rejects distant gate/flare sticks.
+            target_cids = [int(det.class_id)]
+            if (
+                getattr(self, '_pre_gate_orange_alias_enabled', False)
+                and camera_pair == 'front'
+                and int(det.class_id) in (5, 7)
+                and rob_ox is not None
+                and rob_ox < getattr(self, '_pre_gate_orange_alias_max_odom_x', 9.5)
+            ):
+                target_cids.append(6)
 
-            # Check baseline distance
-            if history:
-                last_origin = history[-1]['origin']
-                dist = np.linalg.norm(ray_origin - last_origin)
-                if dist < MIN_BASELINE:
-                    self._ray_skipped_baseline += 1
-                    continue  # Too close to last ray
+            for class_id in target_cids:
+                instance_id = self._associate_ray(
+                    class_id, camera_pair, ray_origin, v_world, now_s=det_t)
+                # PATCH(4b): the association may refuse the ray (bounded instance
+                # count).  Drop it rather than growing a new hypothesis.
+                if instance_id is None:
+                    self._ray_dropped_unassociated += 1
+                    continue
+                key = (class_id, camera_pair, instance_id)
+                self._cluster_last_seen[key] = det_t
+                history = self.ray_history.setdefault(key, [])
 
-            # Add ray (persist YOLO detection confidence alongside geometry)
-            self._ray_added_total += 1
-            history.append({
-                'origin': ray_origin,
-                'direction': v_world,
-                'weight': weight,
-                'det_conf': float(np.clip(det.confidence, 0.0, 1.0)),
-                'stamp': (int(msg.header.stamp.sec), int(msg.header.stamp.nanosec)),
-            })
+                # Check baseline distance
+                if history:
+                    last_origin = history[-1]['origin']
+                    dist = np.linalg.norm(ray_origin - last_origin)
+                    if dist < MIN_BASELINE:
+                        self._ray_skipped_baseline += 1
+                        continue  # Too close to last ray
 
-            # Prune if too many (pass current consensus position so outlier rays
-            # are evicted first rather than poisoning the estimate indefinitely).
-            if len(history) > self._max_history:
-                mem_entry = self.object_memory.get(key)
-                consensus_pt = (
-                    np.asarray(mem_entry['position'], dtype=float)
-                    if mem_entry is not None and mem_entry.get('position') is not None
-                    else None
-                )
-                self._prune_rays(history, consensus_pt)
+                # Add ray (persist YOLO detection confidence alongside geometry)
+                self._ray_added_total += 1
+                history.append({
+                    'origin': ray_origin,
+                    'direction': v_world,
+                    'weight': weight,
+                    'det_conf': float(np.clip(det.confidence, 0.0, 1.0)),
+                    'stamp': (int(msg.header.stamp.sec), int(msg.header.stamp.nanosec)),
+                })
 
-            # Try intersection
-            if len(history) >= MIN_RAYS_FOR_INTERSECTION:
-                self._intersect_attempts += 1
-                position = self._intersect_rays_pairwise(history)
-                if position is None:
-                    self._intersect_fails += 1
-                else:
-                    # PATCH(5): MAX_DISTANCE must bound the range ALONG the
-                    # ray, not the symmetric Euclidean distance to the vehicle:
-                    # a solution behind the camera (t<0) is always an
-                    # artefact.  The intersection functions already enforce
-                    # t>0; this is the second, cheap belt.
-                    t_fwd = float(np.dot(position - ray_origin, v_world))
-                    if not (0.0 < t_fwd < MAX_DISTANCE):
+                # Prune if too many (pass current consensus position so outlier rays
+                # are evicted first rather than poisoning the estimate indefinitely).
+                if len(history) > self._max_history:
+                    mem_entry = self.object_memory.get(key)
+                    consensus_pt = (
+                        np.asarray(mem_entry['position'], dtype=float)
+                        if mem_entry is not None and mem_entry.get('position') is not None
+                        else None
+                    )
+                    self._prune_rays(history, consensus_pt)
+
+                # Try intersection
+                if len(history) >= MIN_RAYS_FOR_INTERSECTION:
+                    self._intersect_attempts += 1
+                    position = self._intersect_rays_pairwise(history)
+                    if position is None:
                         self._intersect_fails += 1
-                        continue
-                    # Reject triangulations outside the pool arena or above/below
-                    # water (e.g. near-parallel false positives outside pool walls).
-                    if not (
-                        self._min_world_x <= float(position[0]) <= self._max_world_x
-                        and self._min_world_y <= float(position[1]) <= self._max_world_y
-                        and self._min_world_z <= float(position[2]) <= self._max_world_z
-                    ):
-                        self._intersect_fails += 1
-                        continue
-                    # Enforce competition-rule per-class odom_x zones.
-                    if not self._within_class_odom_bounds(det.class_id, position):
-                        self._rejected_rule_bounds += 1
-                        self._intersect_fails += 1
-                        continue
-                    alpha = 0.3  # EMA smoothing factor
-                    is_new = (key not in self.object_memory)
-                    if is_new:
-                        self.object_memory[key] = {
-                            'position': position,
-                            'confidence': det.confidence,
-                            'observations': len(history),
-                        }
                     else:
-                        old_pos = self.object_memory[key]['position']
-                        # PATCH(6): innovation gate.  A single degenerate
-                        # intersection must not drag a good estimate by metres:
-                        # reject updates that jump further than 1 m + 25 % of
-                        # the current range.
-                        old_range = float(np.linalg.norm(old_pos - det_pos))
-                        jump = float(np.linalg.norm(position - old_pos))
-                        # Close-range stereo override: if the old estimate was far
-                        # (> 4 m) and we now have a fresh close-range fix (< 2.5 m)
-                        # with solid geometry, do not let the innovation gate lock
-                        # us onto the stale far-field estimate.
-                        close_override = False
-                        if jump > 1.0 + 0.25 * old_range:
-                            if old_range > 4.0 and t_fwd < 2.5:
-                                cand_geom = localization_geometry(history, position)
-                                if (cand_geom['parallax_deg'] >= 10.0
-                                        and cand_geom['support_ratio'] >= 0.5):
-                                    close_override = True
-                            if not close_override:
-                                continue
-                        eff_alpha = 0.7 if close_override else alpha
-                        smoothed_pos = old_pos * (1.0 - eff_alpha) + position * eff_alpha
-                        self.object_memory[key] = {
-                            'position': smoothed_pos,
-                            'confidence': det.confidence,
-                            'observations': len(history),
-                        }
-                    # Evaluate the point actually published (including EMA),
-                    # not a candidate rejected by the innovation gate above.
-                    geom = localization_geometry(
-                        history, self.object_memory[key]['position'])
-                    self.object_memory[key].update(geom)
-                    self.object_memory[key]['confidence'] = float(
-                        geom.get('det_confidence', det.confidence))
-                    if is_new:
-                        cls_name = self._class_names.get(class_id, str(class_id))
-                        self.get_logger().info(
-                            f'New object: {cls_name} (id={class_id}) '
-                            f'via {camera_pair}, '
-                            f'pos=({position[0]:.2f}, {position[1]:.2f}, {position[2]:.2f}), '
-                            f'dist={t_fwd:.2f}m, rays={len(history)}, '
-                            f'quality={self.object_memory[key]["localization_quality"]:.2f}, '
-                            f'effective_baseline={self.object_memory[key]["effective_baseline_m"]:.2f}m')
+                        # PATCH(5): MAX_DISTANCE must bound the range ALONG the
+                        # ray, not the symmetric Euclidean distance to the vehicle:
+                        # a solution behind the camera (t<0) is always an
+                        # artefact.  The intersection functions already enforce
+                        # t>0; this is the second, cheap belt.
+                        t_fwd = float(np.dot(position - ray_origin, v_world))
+                        if not (0.0 < t_fwd < MAX_DISTANCE):
+                            self._intersect_fails += 1
+                            continue
+                        # Reject triangulations outside the pool arena or above/below
+                        # water (e.g. near-parallel false positives outside pool walls).
+                        if not (
+                            self._min_world_x <= float(position[0]) <= self._max_world_x
+                            and self._min_world_y <= float(position[1]) <= self._max_world_y
+                            and self._min_world_z <= float(position[2]) <= self._max_world_z
+                        ):
+                            self._intersect_fails += 1
+                            continue
+                        # Enforce competition-rule per-class odom_x zones (use target class_id for aliases!).
+                        if not self._within_class_odom_bounds(class_id, position):
+                            self._rejected_rule_bounds += 1
+                            self._intersect_fails += 1
+                            continue
+                        alpha = 0.3  # EMA smoothing factor
+                        is_new = (key not in self.object_memory)
+                        if is_new:
+                            self.object_memory[key] = {
+                                'position': position,
+                                'confidence': det.confidence,
+                                'observations': len(history),
+                            }
+                        else:
+                            old_pos = self.object_memory[key]['position']
+                            # PATCH(6): innovation gate.  A single degenerate
+                            # intersection must not drag a good estimate by metres:
+                            # reject updates that jump further than 1 m + 25 % of
+                            # the current range.
+                            old_range = float(np.linalg.norm(old_pos - det_pos))
+                            jump = float(np.linalg.norm(position - old_pos))
+                            # Close-range stereo override: if the old estimate was far
+                            # (> 4 m) and we now have a fresh close-range fix (< 2.5 m)
+                            # with solid geometry, do not let the innovation gate lock
+                            # us onto the stale far-field estimate.
+                            close_override = False
+                            if jump > 1.0 + 0.25 * old_range:
+                                if old_range > 4.0 and t_fwd < 2.5:
+                                    cand_geom = localization_geometry(history, position)
+                                    if (cand_geom['parallax_deg'] >= 10.0
+                                            and cand_geom['support_ratio'] >= 0.5):
+                                        close_override = True
+                                if not close_override:
+                                    continue
+                            eff_alpha = 0.7 if close_override else alpha
+                            smoothed_pos = old_pos * (1.0 - eff_alpha) + position * eff_alpha
+                            self.object_memory[key] = {
+                                'position': smoothed_pos,
+                                'confidence': det.confidence,
+                                'observations': len(history),
+                            }
+                        # Evaluate the point actually published (including EMA),
+                        # not a candidate rejected by the innovation gate above.
+                        geom = localization_geometry(
+                            history, self.object_memory[key]['position'])
+                        self.object_memory[key].update(geom)
+                        self.object_memory[key]['confidence'] = float(
+                            geom.get('det_confidence', det.confidence))
+                        if is_new:
+                            cls_name = self._class_names.get(class_id, str(class_id))
+                            self.get_logger().info(
+                                f'New object: {cls_name} (id={class_id}) '
+                                f'via {camera_pair}, '
+                                f'pos=({position[0]:.2f}, {position[1]:.2f}, {position[2]:.2f}), '
+                                f'dist={t_fwd:.2f}m, rays={len(history)}, '
+                                f'quality={self.object_memory[key]["localization_quality"]:.2f}, '
+                                f'effective_baseline={self.object_memory[key]["effective_baseline_m"]:.2f}m')
 
     @staticmethod
     def _ray_point_residual(ray: dict, point: np.ndarray) -> float:

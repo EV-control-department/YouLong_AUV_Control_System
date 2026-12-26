@@ -145,7 +145,7 @@ class SurfacingZone:
                 'max_extra_inflate_m': self._params.get('field_max_extra_inflate_m', 0.90),
                 'step_dist_m': self._params.get('field_step_dist_m', 0.65),
                 'replan_period_s': self._params.get('field_replan_period_s', 0.35),
-                'min_obstacle_conf': self._params.get('field_min_obstacle_conf', 0.35),
+                'min_obstacle_conf': self._params.get('field_min_obstacle_conf', 0.22),
                 'min_obstacle_quality': self._params.get('field_min_obstacle_quality', 0.15),
                 'ignore_class_ids': self._params.get('field_ignore_class_ids', [0, 4]),
             }

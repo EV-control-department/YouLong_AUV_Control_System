@@ -55,7 +55,7 @@
         ],
         "step_dist_m": 2.4,
         "replan_period_s": 0.35,
-        "min_obstacle_conf": 0.35,
+        "min_obstacle_conf": 0.22,
         "min_obstacle_quality": 0.15,
         "obstacle_max_age_s": 12.0,
         "goal_clear_radius_m": 0.9,

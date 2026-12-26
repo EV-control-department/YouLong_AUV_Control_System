@@ -67,7 +67,7 @@ _MAX_ITER = 1200                # Red-Black SOR 最大迭代次数
 
 # ── 障碍物过滤与类别物理半径 ──────────────────────────────────────────────
 _OBSTACLE_MAX_AGE_S = 15.0      # 障碍物观测过期时长 (s, 0=不过滤)
-_MIN_OBSTACLE_CONF = 0.35       # 纳入势场障碍物的最小检测置信度
+_MIN_OBSTACLE_CONF = 0.22       # 纳入势场障碍物的最小检测置信度（与 YOLO conf=0.22 对齐）
 _MIN_OBSTACLE_QUALITY = 0.15    # 纳入势场障碍物的最小定位质量（过滤极低质量单射线鬼影）
 _GOAL_CLEAR_RADIUS_M = 0.90     # 目标点周围免排斥半径 (m，防止自身目标或邻近误检把船推离终点)
 _STALL_TIMEOUT_S = 6.0          # 进度停滞触发脱困兜底的时长 (s)

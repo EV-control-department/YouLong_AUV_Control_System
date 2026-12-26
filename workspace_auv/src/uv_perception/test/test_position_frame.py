@@ -53,3 +53,51 @@ def test_no_localization_rays_before_first_actual_pose():
     # No camera parameters or ray buffers exist: the missing-pose guard must return first.
     node=SimpleNamespace(_pose_received=False)
     assert namespace['_process_detection'](node,SimpleNamespace(),'front_left') is None
+
+
+def test_pre_gate_orange_alias_mirrors_warm_sticks_only_before_gate():
+    source = Path(__file__).parents[1] / 'uv_perception' / 'position.py'
+    tree = ast.parse(source.read_text())
+    cls = next(c for c in tree.body if isinstance(c, ast.ClassDef) and c.name == 'PositionNode')
+    methods = {n.name: n for n in cls.body if isinstance(n, ast.FunctionDef)}
+    ns = {
+        'math': math, 'np': np, 'time': __import__('time'),
+        'DetectionArray': object,
+        'MIN_BASELINE': 0.0, 'MIN_RAYS_FOR_INTERSECTION': 99, 'MAX_DISTANCE': 30.0,
+        '_euler_to_rotation_matrix': lambda *_a: np.eye(3),
+    }
+    for name in ('_robot_odom_x', '_process_detection'):
+        exec(compile(ast.Module(body=[methods[name]], type_ignores=[]), str(source), 'exec'), ns)
+
+    def run_at_odom_x(rob_x, cid=7, cam='front_left'):
+        seen = []
+        node = SimpleNamespace(
+            _pose_received=True,
+            _origin_xyyaw=(0.0, 0.0, 0.0),
+            _pre_gate_orange_alias_enabled=True,
+            _pre_gate_orange_alias_max_odom_x=9.5,
+            _cam_params={cam: {
+                'fx': 500.0, 'fy': 500.0, 'cx': 320.0, 'cy': 240.0,
+                'width': 640, 'height': 480,
+                'offset': np.zeros(3), 'optical_to_body': np.eye(3),
+            }},
+            _lookup_pose=lambda _s: (np.array([rob_x, 0.0, 0.8]), 0.0, 0.0, 0.0),
+            _robot_odom_x=lambda pos: ns['_robot_odom_x'](node, pos),
+            _associate_ray=lambda c, *_a, **_kw: (seen.append(c) or 0),
+            _cluster_last_seen={},
+            ray_history={},
+            _ray_added_total=0,
+            _ray_skipped_baseline=0,
+            _ray_dropped_unassociated=0,
+            _max_history=60,
+        )
+        det = SimpleNamespace(class_id=cid, pixel_x=320.0, pixel_y=240.0, confidence=0.6)
+        msg = SimpleNamespace(header=SimpleNamespace(stamp=SimpleNamespace(sec=1, nanosec=0)), detections=[det])
+        ns['_process_detection'](node, msg, cam)
+        return seen
+
+    assert run_at_odom_x(2.0, cid=7) == [7, 6]
+    assert run_at_odom_x(2.0, cid=5) == [5, 6]
+    assert run_at_odom_x(2.0, cid=1) == [1]      # blue stick is never aliased
+    assert run_at_odom_x(2.0, cid=7, cam='down_left') == [7]  # front cam only
+    assert run_at_odom_x(12.0, cid=7) == [7]     # disabled past gate (odom_x >= 9.5)
