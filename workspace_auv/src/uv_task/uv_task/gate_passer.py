@@ -101,6 +101,9 @@ _ALIGN_SETTLE_S = 0.0        # 观测完成后、穿门前的可选稳定延时 
 _ALIGN_TIMEOUT = 30.0        # 对准阶段超时 (s)
 _PASS_DISTANCE = 4.0         # 对准完成后 bmovex 穿门前移距离 (m)
 _PASS_TIMEOUT = 60.0         # 穿门 bmovex 超时 (s)
+_PASS_PRE_ALIGN_ENTER_ERR_M = 0.35  # 边走边对准在门前横向偏差超过此阈值时暂停前移、先横移居中 (m)
+_PASS_PRE_ALIGN_EXIT_ERR_M = 0.22   # 横向偏差收敛至此阈值内后恢复前移直穿 (m)
+_PASS_PRE_ALIGN_MAX_HOLD_S = 10.0   # 门前横向居中暂停最长等待时间 (s)
 
 # ── 感知缓存窗口与三级恢复参数（折返重试 -> 后退扩视野 -> 设 yaw=0 盲穿）──
 _MEMORY_MAX_ENTRIES = 120    # 缓存窗口最多保留的门观测条数
@@ -323,6 +326,15 @@ class GatePasser:
         )
         self._pass_stream_step_m = max(
             0.8, float(self._params.get('pass_stream_step_m', 2.0))
+        )
+        self._pass_pre_align_enter_err_m = max(
+            0.05, float(self._params.get('pass_pre_align_enter_err_m', _PASS_PRE_ALIGN_ENTER_ERR_M))
+        )
+        self._pass_pre_align_exit_err_m = max(
+            0.02, float(self._params.get('pass_pre_align_exit_err_m', _PASS_PRE_ALIGN_EXIT_ERR_M))
+        )
+        self._pass_pre_align_max_hold_s = max(
+            0.0, float(self._params.get('pass_pre_align_max_hold_s', _PASS_PRE_ALIGN_MAX_HOLD_S))
         )
         raw_alpha = float(self._params.get('align_ema_alpha', _ALIGN_EMA_ALPHA))
         self._align_ema_alpha = max(0.01, min(1.0, raw_alpha))
@@ -929,6 +941,8 @@ class GatePasser:
             )
             mw_deadline = self._clock() + max(25.0, float(self._pass_timeout))
             obs_used = 0
+            pre_align_holding = False
+            pre_align_hold_start = None
             while self._clock() < mw_deadline and not self._is_cancelled():
                 tick = self._clock()
                 cur_x, cur_y = self._current_xy()
@@ -958,7 +972,34 @@ class GatePasser:
                                 a = self._align_ema_alpha
                                 filtered_y = a * float(center[1]) + (1.0 - a) * filtered_y
                             obs_used += 1
-                tx = min(pass_goal_x + 0.5, cur_x + self._pass_stream_step_m)
+
+                    # 若门前 3.5m 内横向偏差仍较大（>0.35m），暂停前移先横移居中，避免斜穿超调贴柱
+                    dist_to_gate_x = gate_x_est - cur_x
+                    lat_err = abs(cur_y - filtered_y)
+                    if (
+                        not pre_align_holding
+                        and self._pass_pre_align_max_hold_s > 0.0
+                        and dist_to_gate_x <= 3.5
+                        and lat_err > self._pass_pre_align_enter_err_m
+                    ):
+                        pre_align_holding = True
+                        pre_align_hold_start = tick
+                        self._logger.info(
+                            f'GatePasser: holding x={cur_x:.2f}m to center laterally before gate '
+                            f'(lat_err={lat_err:.2f}m > {self._pass_pre_align_enter_err_m:.2f}m)'
+                        )
+                    elif pre_align_holding:
+                        held_s = tick - (pre_align_hold_start or tick)
+                        if lat_err <= self._pass_pre_align_exit_err_m or held_s >= self._pass_pre_align_max_hold_s:
+                            pre_align_holding = False
+                            self._logger.info(
+                                f'GatePasser: lateral centering done (lat_err={lat_err:.2f}m, '
+                                f'held={held_s:.1f}s) -> resuming straight pass'
+                            )
+                else:
+                    pre_align_holding = False
+
+                tx = cur_x if pre_align_holding else min(pass_goal_x + 0.5, cur_x + self._pass_stream_step_m)
                 ok, msg = self._node._send_action_goal(
                     BasicMotion.Goal.SET,
                     [tx, filtered_y, fixed_z, fixed_yaw],

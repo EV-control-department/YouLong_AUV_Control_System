@@ -175,7 +175,7 @@
           "yellow",
           "blue"
         ],
-        "return_mode": "repass_center",
+        "return_mode": "bypass_side",
         "repass_clear_dist_m": 2.8,
         "bypass_side_offset_m": 2.2
       }

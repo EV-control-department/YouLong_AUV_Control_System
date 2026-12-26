@@ -20,6 +20,16 @@
    当前版本默认 ``actuate_servo=False``（仅对准、不动臂），待实机标定 ``servo2``
    机械限位与正负方向后再打开。
 6. 更新任务黑板 ``mission_state['ball_reacquired']`` 与 ``reacquire_aligned``。
+
+【后续高尔夫球（golf_ball）YOLO 视觉伺服闭环设计思路（当前数据集/权重未含球类，暂以日志占位）】
+1. 提前标定：标定好机械臂展开后永磁铁在机体系下的三维位姿，以及对应下视图像坐标系中的目标捕获像素区域（ROI）。
+2. YOLO 识球 + 双目粗对准：由 YOLO 检测桶内高尔夫球，双目三角化估计球的三维坐标后直接航行对准过去。
+3. 视觉伺服微调（Visual Servoing）：闭环微调水平 X 和 Y，把球稳稳引入下视图像中标定好的目标捕获像素区域内。
+4. 双重收敛判据：同时满足「空间/像素距离进入阈值」且「连续稳定保持时长达标」后，才展开机械臂贴近吸附。
+5. 缓慢上浮 + 缓慢收臂：吸住后先缓慢上浮一小段脱离桶底，再缓慢收起机械臂，防止惯性或水流把球甩脱。
+6. 拾取后视觉复检闭环：收臂后下视相机再次观察桶内是否还能看到球——
+   - 看不到球：确认已拾取离开；
+   - 仍能看到球：判定漏抓/脱落，再来一次（重复步骤 2~6，直至成功或达重试上限）。
 """
 
 from __future__ import annotations
@@ -332,6 +342,17 @@ class BallReacquirer:
                 )
 
         # 4. 计算并平移至机械臂永磁铁正对目标的精确位姿
+        # [后续 golf_ball YOLO 视觉伺服接入点]
+        # 1) 提前标定好机械臂展开后永磁铁对应的下视图像目标捕获区域（ROI）；
+        # 2) YOLO 识别高尔夫球 + 双目三角化得到球三维坐标并粗对准；
+        # 3) X/Y 视觉伺服微调，将球稳稳引入下视目标捕获像素区域；
+        # 4) 满足「距离 + 稳定保持时间」双重判据后，再展开机械臂吸附；
+        # 5) 缓慢上浮脱离桶底 -> 缓慢收起机械臂；
+        # 6) 收臂后复检：看不到球则离开，若仍看到球则重试一次。
+        self._logger.info(
+            '[PLACEHOLDER] golf_ball YOLO class not in current weights -> '
+            'skipping ball-level visual servoing (aligning by drum center + calibrated magnet offset)'
+        )
         target_xy = getattr(self._node, '_last_align_target_xy', None) if aligned else None
         if target_xy is None:
             target_xy = (tx, ty)
@@ -390,6 +411,10 @@ class BallReacquirer:
                 if not self._is_cancelled():
                     self._node.set_servo(
                         self._servo_stow_angle, 'reacquire arm stow', self._servo_id
+                    )
+                    self._logger.info(
+                        '[PLACEHOLDER] post-pickup golf_ball re-check skipped '
+                        '(awaiting golf_ball YOLO class: slow ascent + stow + re-detect -> retry if ball still visible)'
                     )
 
         # 6. 原地稳态悬停

@@ -48,7 +48,7 @@ _IN_PLACE_WAIT_S = 2.0          # 掉头后先在门附近原地观察时长 (s)
 _STOP_X = 2.8                   # 最远回游停止 X (m，不需游回 0m；640x480 下 3~4m 可清晰解码)
 _TIMEOUT_S = 120.0              # 总读牌超时 (s)
 _MIN_HITS = 3                   # 同一 ID 最少投票确认帧数
-_RETURN_MODE = 'repass_center'  # 返程避门策略：'repass_center'（原地 180° 沿门中线直穿回）| 'bypass_side'（先横移绕门再回）
+_RETURN_MODE = 'bypass_side'    # 返程避门策略：'bypass_side'（安全起见默认横移 2.2m 绕门）| 'repass_center'（沿门中线穿回）
 _REPASS_CLEAR_DIST_M = 2.8      # 'repass_center' 模式下先锁死 gate_y 直线穿回多少米确保完全过门
 _BYPASS_SIDE_OFFSET_M = 2.2     # 'bypass_side' 模式下先横移离开门柱的横向距离 (m)
 _ORANGE_FLAG_X = 5.2            # 橘黄旗先验 odom X (m)
@@ -149,13 +149,16 @@ class AprilTagOrderReader:
 
     def _turn_to_tag(self, target_yaw: float) -> None:
         cx, cy, _, _ = self._current_pose_xyzyaw()
+        # 使用 'xyzrz' 显式锁定当前 [cx, cy]：避免 'zrz' 沿用上一任务遗留的前瞻 X/Y 目标
         ok, _ = self._node._send_action_goal(
             BasicMotion.Goal.SET,
             [cx, cy, self._search_depth, target_yaw],
-            'zrz',
+            'xyzrz',
             timeout=self._turn_timeout,
         )
         if ok:
+            self._node._cmd_x = cx
+            self._node._cmd_y = cy
             self._node._cmd_z = self._search_depth
             self._node._cmd_yaw = target_yaw
 
@@ -208,7 +211,7 @@ class AprilTagOrderReader:
 
         # 阶段 0：安全脱离导航门，严禁刚过门就斜向转头擦撞门柱（触门扣分！）
         if self._return_mode == 'bypass_side':
-            # 选择远离橘黄旗的一侧先横移绕开门柱
+            # 选择远离橘黄旗的一侧先横移绕开门柱；使用 'xyzrz' 显式钉住当前 X，清掉前瞻目标
             side = -1.0 if self._orange_y >= gate_exit_y else 1.0
             bypass_y = gate_exit_y + side * self._bypass_side_offset_m
             self._logger.info(
@@ -217,11 +220,13 @@ class AprilTagOrderReader:
             ok_bs, _ = self._node._send_action_goal(
                 BasicMotion.Goal.SET,
                 [gate_exit_x, bypass_y, self._search_depth, 0.0],
-                'yzrz',
+                'xyzrz',
                 timeout=30.0,
             )
             if ok_bs:
-                self._node._cmd_y, self._node._cmd_z, self._node._cmd_yaw = bypass_y, self._search_depth, 0.0
+                self._node._cmd_x, self._node._cmd_y, self._node._cmd_z, self._node._cmd_yaw = (
+                    gate_exit_x, bypass_y, self._search_depth, 0.0
+                )
             corridor_y = bypass_y
             self._turn_to_tag(180.0)
         else:
@@ -279,8 +284,9 @@ class AprilTagOrderReader:
             if rem_x <= 0.25 and abs(cy - self._tag_y) <= 0.6:
                 break
 
-            # 4~8m 橘黄旗危险区内优先贴着 corridor_y，过旗后再收拢到 tag_y
-            if cx >= self._orange_x - 1.2:
+            # 在完全越过门面（gate_exit_x - 2.5）和橘黄旗危险区之前，保持安全走廊 corridor_y，过旗后再收拢到 tag_y
+            clear_gate_and_orange_x = min(gate_exit_x - 2.5, self._orange_x - 1.2)
+            if cx >= clear_gate_and_orange_x:
                 goal_y = corridor_y
             else:
                 goal_y = self._tag_y
