@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import math
 from types import SimpleNamespace
 import numpy as np
 
+from uv_task import apriltag_order_reader as aor_mod
 from uv_task.apriltag_order_reader import AprilTagOrderReader
 from uv_task.gate_passer import GatePasser
 
@@ -32,6 +34,9 @@ class _FakeAprilTagNode:
     def create_subscription(self, *_a, **_kw):
         return None
 
+    def destroy_subscription(self, *_a, **_kw):
+        return None
+
     def get_latest_apriltag(self):
         # Simulate tag confirmed as soon as approach phase starts
         return (1 if len(self.calls) < 2 else 2), ([] if len(self.calls) < 2 else [2])
@@ -52,29 +57,100 @@ class _FakeAprilTagNode:
         return True, 'ok'
 
 
-def test_apriltag_defaults_to_bypass_side_and_pins_xy_on_turn():
+def test_apriltag_smart_bypass_side_and_obs_x_clearance():
     node = _FakeAprilTagNode(pose=(12.8, -4.8, 0.85, 0.0))
+    # Case 1: orange far away (+1.59), gate_exit_y=-4.8 -> pick -2.6 (closer to tag_y=0.0)
+    r1 = AprilTagOrderReader(node, {
+        'orange_flag_x': 4.9,
+        'orange_flag_y': 1.59,
+        'bypass_side_offset_m': 2.2,
+        'stop_x': 1.2,
+    })
+    assert abs(r1._choose_bypass_y(-4.8) - (-2.6)) < 1e-6
+    obs_x_seed10 = r1._compute_obs_x(12.8)
+    assert math.hypot(obs_x_seed10 - 4.9, 0.0 - 1.59) >= r1._orange_prior_radius + 0.80 - 1e-6
+
+    # Case 2: orange at -3.0 (too close to -2.6) -> pick -7.0 (away from orange)
+    r2 = AprilTagOrderReader(node, {
+        'orange_flag_x': 5.2,
+        'orange_flag_y': -3.0,
+        'bypass_side_offset_m': 2.2,
+    })
+    assert abs(r2._choose_bypass_y(-4.8) - (-7.0)) < 1e-6
+
+    # Case 3: collinear orange (5.2, 0.0) -> obs_x pulled back strictly outside safety circle
+    r3 = AprilTagOrderReader(node, {
+        'orange_flag_x': 5.2,
+        'orange_flag_y': 0.0,
+        'stop_x': 1.2,
+        'cruise_stop_x': 3.8,
+    })
+    obs_x_col = r3._compute_obs_x(12.8)
+    assert math.hypot(obs_x_col - 5.2, 0.0) >= r3._orange_prior_radius + 0.80 - 1e-6
+
+
+def test_apriltag_bypass_side_uses_tangent_field_navigator_and_early_stops(monkeypatch):
+    node = _FakeAprilTagNode(pose=(12.8, -4.8, 0.85, 0.0))
+    # Tag confirmed as soon as early_stop_fn polls during FieldNavigator cruise
+    votes = {'n': 0}
+
+    def fake_get_tag():
+        votes['n'] += 1
+        return (votes['n'], [2] if votes['n'] >= 2 else [])
+
+    node.get_latest_apriltag = fake_get_tag
+
+    captured = {}
+
+    class _FakeFieldNav:
+        def __init__(self, n, params, *, clock=None, sleep=None, early_stop_fn=None):
+            captured['params'] = dict(params)
+            captured['early_stop_fn'] = early_stop_fn
+            self._n = n
+
+        def execute(self):
+            # Trigger early_stop_fn until tag votes reach min_hits=3
+            for _ in range(5):
+                if captured['early_stop_fn']():
+                    captured['early_stopped'] = True
+                    return True
+            return True
+
+        def destroy(self):
+            captured['destroyed'] = True
+
+    monkeypatch.setattr(aor_mod, 'FieldNavigator', _FakeFieldNav)
+
     reader = AprilTagOrderReader(node, {
         'pre_wait_s': 0.0,
         'in_place_wait_s': 0.0,
-        'orange_flag_x': 5.2,
-        'orange_flag_y': -4.0,  # >= gate_exit_y (-4.8) -> sidestep -2.2m to -7.0m
+        'orange_flag_x': 4.9,
+        'orange_flag_y': 1.59,
         'bypass_side_offset_m': 2.2,
+        'min_hits': 3,
     })
     assert reader._return_mode == 'bypass_side'
     ok = reader.execute()
     assert ok is True
 
-    # First call: sidestep 2.2m away from gate & orange using 'xyzrz' (never 'yzrz')
+    # First call: sidestep toward -2.6 using 'xyzrz'
     _, t0, ax0, _ = node.calls[0]
     assert ax0 == 'xyzrz'
     assert abs(t0[0] - 12.8) < 1e-6
-    assert abs(t0[1] - (-7.0)) < 1e-6
+    assert abs(t0[1] - (-2.6)) < 1e-6
 
-    # Second call: _turn_to_tag(180.0) must use 'xyzrz' so stale lookahead X is overwritten
-    _, t1, ax1, _ = node.calls[1]
-    assert ax1 == 'xyzrz'
-    assert abs(t1[3] - 180.0) < 1e-6
+    # FieldNavigator configured with tangent_graph, yaw_mode='tangent', 3 gate barriers + orange prior
+    p = captured['params']
+    assert p['planner_mode'] == 'tangent_graph'
+    assert p['yaw_mode'] == 'tangent'
+    assert abs(p['target_y'] - 0.0) < 1e-6
+    priors = p['prior_obstacles']
+    cids = {ob['class_id'] for ob in priors}
+    assert cids == {97, 98, 99, 6}
+    assert captured.get('early_stopped') is True
+    assert captured.get('destroyed') is True
+    assert node.mission_updates[-1]['apriltag_id'] == 2
+    assert node.mission_updates[-1]['flare_order'] == ['yellow', 'red', 'blue']
 
 
 class _FakeGateNode:
@@ -92,6 +168,9 @@ class _FakeGateNode:
         return _DummyLogger()
 
     def create_subscription(self, *_a, **_kw):
+        return None
+
+    def destroy_subscription(self, *_a, **_kw):
         return None
 
     def _send_action_goal(self, goal_type, target, axes, timeout=0.0, quiet=False, update_only=False):

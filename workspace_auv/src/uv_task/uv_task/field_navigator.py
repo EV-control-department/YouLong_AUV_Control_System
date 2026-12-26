@@ -95,11 +95,12 @@ _STOP_MIN_HITS = 4              # 窗口内至少命中帧数
 class FieldNavigator:
     """基于在线滚动调和势场（HPF）的避障/转场导航子任务。"""
 
-    def __init__(self, node, params: dict, *, clock=time.monotonic, sleep=time.sleep):
+    def __init__(self, node, params: dict, *, clock=time.monotonic, sleep=time.sleep, early_stop_fn=None):
         self._node = node
         self._params = dict(params or {})
         self._clock = clock
         self._sleep = sleep
+        self._early_stop_fn = early_stop_fn
         self._logger = node.get_logger()
         self._stopped = False
 
@@ -469,6 +470,13 @@ class FieldNavigator:
                 self._logger.info(
                     f'FieldNavigator: early stop triggered by classes '
                     f'{sorted(self._stop_on_class_ids)} at ({rx:.2f}, {ry:.2f})'
+                )
+                return True
+
+            if callable(self._early_stop_fn) and self._early_stop_fn():
+                rx, ry = self._current_xy()
+                self._logger.info(
+                    f'FieldNavigator: early stop triggered by callback at ({rx:.2f}, {ry:.2f})'
                 )
                 return True
 

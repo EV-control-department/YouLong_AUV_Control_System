@@ -25,6 +25,8 @@ from typing import TYPE_CHECKING
 
 from uv_msgs.action import BasicMotion
 
+from .field_navigator import FieldNavigator
+
 if TYPE_CHECKING:
     from .task_runner import TaskRunnerNode
 
@@ -51,9 +53,13 @@ _MIN_HITS = 3                   # 同一 ID 最少投票确认帧数
 _RETURN_MODE = 'bypass_side'    # 返程避门策略：'bypass_side'（安全起见默认横移 2.2m 绕门）| 'repass_center'（沿门中线穿回）
 _REPASS_CLEAR_DIST_M = 2.8      # 'repass_center' 模式下先锁死 gate_y 直线穿回多少米确保完全过门
 _BYPASS_SIDE_OFFSET_M = 2.2     # 'bypass_side' 模式下先横移离开门柱的横向距离 (m)
+_CRUISE_STOP_X = 3.8            # 'bypass_side' 下 FieldNavigator 高速正飞返程交接给近距读牌的 X (m)
 _ORANGE_FLAG_X = 5.2            # 橘黄旗先验 odom X (m)
 _ORANGE_FLAG_Y = -4.0           # 橘黄旗先验 odom Y (m)
 _ORANGE_CLEARANCE_M = 2.6       # 与橘黄旗的安全横向避让距离 (m)
+_ORANGE_PRIOR_RADIUS_M = 1.85   # FieldNavigator 中橘黄旗先验障碍圈半径 (m)
+_GATE_BARRIER_RADIUS_M = 0.85   # FieldNavigator 中虚拟门柱隔离圆半径 (m)
+_USE_FIELD_NAV = True           # 'bypass_side' 是否使用 FieldNavigator tangent_graph 全速正飞返程
 _ADVANCE_STEP_M = 0.70          # 流式靠近每步前瞻量 (m)
 _STEP_PERIOD_S = 0.12           # 主循环周期 (s)
 _TURN_TIMEOUT_S = 18.0          # 原地转向超时 (s)
@@ -90,9 +96,13 @@ class AprilTagOrderReader:
         self._return_mode = str(self._p.get('return_mode', _RETURN_MODE)).strip().lower()
         self._repass_clear_dist_m = max(1.5, float(self._p.get('repass_clear_dist_m', _REPASS_CLEAR_DIST_M)))
         self._bypass_side_offset_m = max(1.5, float(self._p.get('bypass_side_offset_m', _BYPASS_SIDE_OFFSET_M)))
+        self._cruise_stop_x = max(self._stop_x + 0.5, float(self._p.get('cruise_stop_x', _CRUISE_STOP_X)))
         self._orange_x = float(self._p.get('orange_flag_x', _ORANGE_FLAG_X))
         self._orange_y = float(self._p.get('orange_flag_y', _ORANGE_FLAG_Y))
         self._orange_clearance = max(1.5, float(self._p.get('orange_clearance_m', _ORANGE_CLEARANCE_M)))
+        self._orange_prior_radius = max(0.8, float(self._p.get('orange_prior_radius_m', _ORANGE_PRIOR_RADIUS_M)))
+        self._gate_barrier_radius = max(0.4, float(self._p.get('gate_barrier_radius_m', _GATE_BARRIER_RADIUS_M)))
+        self._use_field_nav = bool(self._p.get('use_field_nav', _USE_FIELD_NAV))
         self._advance_step = max(0.25, float(self._p.get('advance_step_m', _ADVANCE_STEP_M)))
         self._step_period = max(0.05, float(self._p.get('step_period_s', _STEP_PERIOD_S)))
         self._turn_timeout = max(5.0, float(self._p.get('turn_timeout_s', _TURN_TIMEOUT_S)))
@@ -146,6 +156,32 @@ class AprilTagOrderReader:
         if abs(cur_y - self._orange_y) >= self._orange_clearance:
             return self._tag_y if abs(self._tag_y - self._orange_y) >= self._orange_clearance else safe_y
         return safe_y
+
+    def _choose_bypass_y(self, gate_exit_y: float) -> float:
+        """选择绕门横移方向：优先避开橘黄旗，若两侧均安全则选更靠近 tag_y 的一侧。"""
+        cand_plus = gate_exit_y + self._bypass_side_offset_m
+        cand_minus = gate_exit_y - self._bypass_side_offset_m
+        safe_plus = abs(cand_plus - self._orange_y) >= 1.8
+        safe_minus = abs(cand_minus - self._orange_y) >= 1.8
+        if safe_plus and not safe_minus:
+            return cand_plus
+        if safe_minus and not safe_plus:
+            return cand_minus
+        dist_plus = abs(cand_plus - self._tag_y)
+        dist_minus = abs(cand_minus - self._tag_y)
+        if abs(dist_plus - dist_minus) > 1e-6:
+            return cand_plus if dist_plus < dist_minus else cand_minus
+        return cand_minus if self._orange_y >= gate_exit_y else cand_plus
+
+    def _compute_obs_x(self, gate_exit_x: float) -> float:
+        """计算 FieldNavigator 切线巡航终点 X，确保严格位于橘黄旗安全膨胀圆外。"""
+        obs_x = max(self._stop_x + 0.5, min(self._cruise_stop_x, gate_exit_x - 3.5))
+        dy = abs(self._tag_y - self._orange_y)
+        min_d = self._orange_prior_radius + 0.80
+        if math.hypot(obs_x - self._orange_x, dy) < min_d and dy < min_d:
+            dx_need = math.sqrt(max(0.0, min_d * min_d - dy * dy))
+            obs_x = min(obs_x, self._orange_x - dx_need - 0.10)
+        return max(self._stop_x + 0.3, obs_x)
 
     def _turn_to_tag(self, target_yaw: float) -> None:
         cx, cy, _, _ = self._current_pose_xyzyaw()
@@ -210,25 +246,104 @@ class AprilTagOrderReader:
         )
 
         # 阶段 0：安全脱离导航门，严禁刚过门就斜向转头擦撞门柱（触门扣分！）
+        safe_corridor_y = corridor_y
+        bypass_y: float | None = None
+        used_field_nav = False
         if self._return_mode == 'bypass_side':
-            # 选择远离橘黄旗的一侧先横移绕开门柱；使用 'xyzrz' 显式钉住当前 X，清掉前瞻目标
-            side = -1.0 if self._orange_y >= gate_exit_y else 1.0
-            bypass_y = gate_exit_y + side * self._bypass_side_offset_m
+            bypass_y = self._choose_bypass_y(gate_exit_y)
+            obs_x = self._compute_obs_x(gate_exit_x)
             self._logger.info(
-                f'AprilTagOrderReader: sidestepping clear of gate y={gate_exit_y:.2f} -> {bypass_y:.2f}m'
+                f'AprilTagOrderReader: sidestepping clear of gate y={gate_exit_y:.2f} -> {bypass_y:.2f}m '
+                f'(obs_target=({obs_x:.2f}, {self._tag_y:.2f}))'
             )
             ok_bs, _ = self._node._send_action_goal(
                 BasicMotion.Goal.SET,
                 [gate_exit_x, bypass_y, self._search_depth, 0.0],
                 'xyzrz',
-                timeout=30.0,
+                timeout=25.0,
             )
             if ok_bs:
                 self._node._cmd_x, self._node._cmd_y, self._node._cmd_z, self._node._cmd_yaw = (
                     gate_exit_x, bypass_y, self._search_depth, 0.0
                 )
-            corridor_y = bypass_y
-            self._turn_to_tag(180.0)
+
+            if self._use_field_nav and not self._is_cancelled():
+                gate_x = gate_exit_x - 2.0
+                prior_obstacles = [
+                    {
+                        'class_id': 97,
+                        'x': gate_x,
+                        'y': gate_exit_y - 0.75,
+                        'radius': self._gate_barrier_radius,
+                    },
+                    {
+                        'class_id': 98,
+                        'x': gate_x,
+                        'y': gate_exit_y,
+                        'radius': self._gate_barrier_radius,
+                    },
+                    {
+                        'class_id': 99,
+                        'x': gate_x,
+                        'y': gate_exit_y + 0.75,
+                        'radius': self._gate_barrier_radius,
+                    },
+                    {
+                        'class_id': 6,
+                        'x': self._orange_x,
+                        'y': self._orange_y,
+                        'radius': self._orange_prior_radius,
+                    },
+                ]
+                end_yaw = _wrap_deg(math.degrees(math.atan2(0.0, self._tag_x - obs_x)))
+                remaining = max(0.0, deadline - time.monotonic())
+                nav_timeout = max(12.0, min(95.0, remaining - 15.0))
+                early_tag: list[int | None] = [None]
+
+                def _check_tag() -> bool:
+                    tid = self._poll_tag_vote()
+                    if tid is not None:
+                        early_tag[0] = tid
+                        return True
+                    return False
+
+                nav_params = {
+                    'target_x': obs_x,
+                    'target_y': self._tag_y,
+                    'target_z': self._search_depth,
+                    'arrive_tol_m': 0.50,
+                    'arrive_settle_s': 0.20,
+                    'timeout_s': nav_timeout,
+                    'yaw_mode': 'tangent',
+                    'end_yaw_deg': end_yaw,
+                    'planner_mode': 'tangent_graph',
+                    'step_dist_m': 2.4,
+                    'replan_period_s': 0.25,
+                    'robot_radius_m': 0.45,
+                    'adaptive_inflation': True,
+                    'k_sigma': 1.4,
+                    'max_extra_inflate_m': 0.40,
+                    'ignore_class_ids': [0, 4],
+                    'goal_clear_radius_m': 0.90,
+                    'obstacle_max_age_s': 20.0,
+                    'stall_timeout_s': 6.0,
+                    'prior_obstacles': prior_obstacles,
+                }
+                nav = FieldNavigator(self._node, nav_params, early_stop_fn=_check_tag)
+                try:
+                    nav.execute()
+                finally:
+                    nav.destroy()
+
+                if early_tag[0] is not None:
+                    return self._finish_with_tag(
+                        early_tag[0],
+                        f'during_tangent_return_x={self._current_pose_xyzyaw()[0]:.2f}',
+                    )
+                corridor_y = self._tag_y
+                used_field_nav = True
+            else:
+                self._turn_to_tag(180.0)
         else:
             # 默认 'repass_center'：原地掉头 180° 后锁死 gate_exit_y 沿门中线笔直穿回
             self._turn_to_tag(180.0)
@@ -264,15 +379,16 @@ class AprilTagOrderReader:
         if self._is_cancelled():
             return False
 
-        # 阶段 1：完全脱离门区后先观察一小会儿，浑水够清时无需继续回游
-        obs_end = min(deadline, time.monotonic() + self._in_place_wait_s)
-        while time.monotonic() < obs_end and not self._is_cancelled():
-            tid = self._poll_tag_vote()
-            if tid is not None:
-                return self._finish_with_tag(tid, 'after_clearing_gate')
-            time.sleep(0.08)
+        # 阶段 1：完全脱离门区后先观察一小会儿，浑水够清时无需继续回游（FieldNavigator 巡航期间已持续投票，跳过原地等待）
+        if not used_field_nav:
+            obs_end = min(deadline, time.monotonic() + self._in_place_wait_s)
+            while time.monotonic() < obs_end and not self._is_cancelled():
+                tid = self._poll_tag_vote()
+                if tid is not None:
+                    return self._finish_with_tag(tid, 'after_clearing_gate')
+                time.sleep(0.08)
 
-        # 阶段 2：先横向避开橘黄旗走廊，再朝 tag 方向靠近直到看清或抵达 stop_x
+        # 阶段 2：近距面向 tag 直线逼近（若未走 FieldNavigator 兜底时，分阶段过门/避橘旗后收敛到 tag_y）
         while time.monotonic() < deadline and not self._is_cancelled():
             tick = time.monotonic()
             cx, cy, _, _ = self._current_pose_xyzyaw()
@@ -284,10 +400,12 @@ class AprilTagOrderReader:
             if rem_x <= 0.25 and abs(cy - self._tag_y) <= 0.6:
                 break
 
-            # 在完全越过门面（gate_exit_x - 2.5）和橘黄旗危险区之前，保持安全走廊 corridor_y，过旗后再收拢到 tag_y
-            clear_gate_and_orange_x = min(gate_exit_x - 2.5, self._orange_x - 1.2)
-            if cx >= clear_gate_and_orange_x:
-                goal_y = corridor_y
+            if used_field_nav:
+                goal_y = self._tag_y
+            elif bypass_y is not None and cx >= gate_exit_x - 2.5:
+                goal_y = bypass_y
+            elif cx >= self._orange_x - 1.2:
+                goal_y = safe_corridor_y
             else:
                 goal_y = self._tag_y
             goal_x = max(self._stop_x, cx - self._advance_step)
@@ -325,7 +443,7 @@ class AprilTagOrderReader:
             self._node._send_action_goal(
                 BasicMotion.Goal.SET,
                 [cx, cy, self._search_depth, syaw],
-                'zrz',
+                'xyzrz',
                 timeout=8.0,
                 quiet=True,
             )
