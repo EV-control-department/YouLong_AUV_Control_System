@@ -390,3 +390,76 @@ def test_light_guard_rejects_full_midwater_false_lock_spike_at_10hz_dvl_30hz_odo
     assert len(rec_dvl_outs) >= 2
     assert rec_dvl_outs[1] == (False, "dvl_pass"), f"did not recover within 2 DVL ticks: {rec_dvl_outs}"
 
+
+def test_light_guard_rejects_sustained_false_lock_spike_even_without_camera() -> None:
+    guard = S5LightGuard(
+        nav_gap_timeout_s=0.25,
+        of_cross_check_max_age_s=0.25,
+        of_cross_check_max_streak=6,
+    )
+    dt = 0.10
+    # Warm up 20 frames @ 10 Hz hovering with no camera
+    for k in range(20):
+        out = guard.step(
+            Observation(
+                t_s=k * dt,
+                dvl_vel_body=(0.0, 0.0, 0.0),
+                dvl_altitude_m=1.1,
+                dvl_valid=True,
+                has_dvl=True,
+                depth_m=0.9,
+                down_left_gray=None,
+            )
+        )
+        assert out.rejected_dvl is False
+
+    # Inject 5 ticks (0.5 s) of +0.78 m/s false-lock spike (no camera)
+    spike_outs = []
+    for k in range(20, 25):
+        out = guard.step(
+            Observation(
+                t_s=k * dt,
+                dvl_vel_body=(0.78, 0.0, 0.0),
+                dvl_altitude_m=1.1,
+                dvl_valid=True,
+                has_dvl=True,
+                depth_m=0.9,
+                down_left_gray=None,
+            )
+        )
+        spike_outs.append(out)
+    assert all(o.rejected_dvl for o in spike_outs), f"spike leaked without camera: {spike_outs}"
+
+    # Immediately followed by 15 ticks (1.5 s) of 0x0d dropout
+    for k in range(25, 40):
+        out = guard.step(
+            Observation(
+                t_s=k * dt,
+                dvl_vel_body=(0.78, 0.0, 0.0),
+                dvl_altitude_m=1.1,
+                dvl_valid=False,
+                has_dvl=True,
+                depth_m=0.9,
+                down_left_gray=None,
+            )
+        )
+        assert out.rejected_dvl is True
+
+    # Total XY drift across spike + dropout must stay negligible
+    assert np.hypot(guard._pos[0], guard._pos[1]) < 0.10
+
+    # Recovery with 5 clean hovering ticks returns to dvl_pass
+    for k in range(40, 45):
+        out = guard.step(
+            Observation(
+                t_s=k * dt,
+                dvl_vel_body=(0.0, 0.0, 0.0),
+                dvl_altitude_m=1.1,
+                dvl_valid=True,
+                has_dvl=True,
+                depth_m=0.9,
+                down_left_gray=None,
+            )
+        )
+    assert out.rejected_dvl is False and out.source == "dvl_pass"
+

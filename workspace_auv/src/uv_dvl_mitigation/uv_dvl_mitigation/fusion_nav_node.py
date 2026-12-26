@@ -24,6 +24,7 @@ from nav_msgs.msg import Odometry
 import numpy as np
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import CompressedImage, Image, Imu
 from std_msgs.msg import Bool, Float32, Float32MultiArray, String
 
@@ -126,6 +127,7 @@ class FusionNavNode(Node):
         self._spawn_xy: tuple[float, float] | None = None
         self._stat_total = 0
         self._stat_rejected = 0
+        self._stat_down_frames = 0
         self._stat_sources: Counter = Counter()
         self._last_stat_log = time.monotonic()
 
@@ -144,11 +146,12 @@ class FusionNavNode(Node):
         if self._closed_loop:
             self._odom_pub = self.create_publisher(Odometry, "/sim/sensor/odom", 10)
             self.create_subscription(Odometry, "/sim/sensor/odom_raw", self._odom_raw_cb, 10)
+            compressed_qos = QoSProfile(depth=2, reliability=ReliabilityPolicy.BEST_EFFORT)
             self.create_subscription(
                 CompressedImage,
                 "/auv/down_cam/stitched/compressed",
                 self._down_stitched_cb,
-                5,
+                compressed_qos,
             )
             self.get_logger().info(
                 f"fusion_nav CLOSED-LOOP started: estimator={self.estimator.name} "
@@ -213,6 +216,7 @@ class FusionNavNode(Node):
                 return
             self._left_gray = cv2.resize(gray[:, :half], (self.target_w, self.target_h), interpolation=cv2.INTER_AREA)
             self._right_gray = cv2.resize(gray[:, half:], (self.target_w, self.target_h), interpolation=cv2.INTER_AREA)
+            self._stat_down_frames += 1
         except Exception:
             pass
 
@@ -227,7 +231,8 @@ class FusionNavNode(Node):
             top = dict(self._stat_sources.most_common(6))
             self.get_logger().info(
                 f"[S5LightGuard stats] total={self._stat_total} "
-                f"rejected={self._stat_rejected} sources={top}"
+                f"rejected={self._stat_rejected} down_frames={self._stat_down_frames} "
+                f"sources={top}"
             )
 
     def _odom_raw_cb(self, msg: Odometry) -> None:

@@ -71,6 +71,7 @@ class S5LightGuard(EstimatorBase):
         self._smooth_raw_streak: int = 0
         self._was_spike: bool = False
         self._spike_start_t: float | None = None
+        self._spike_raw_vel: tuple[float, float] | None = None
         self._last_of_vel: tuple[float, float] | None = None
         self._last_of_conf: float = 0.0
         self._last_of_t: float = -1e9
@@ -219,6 +220,26 @@ class S5LightGuard(EstimatorBase):
                 if d_to_guarded <= 0.18:
                     vel_spike = False
 
+            # Camera-free plateau guard: keep rejecting a constant false-lock spike
+            # while its magnitude stays near the initial jumped velocity.
+            if (
+                (not vel_spike)
+                and self._was_spike
+                and self._spike_raw_vel is not None
+                and self._spike_start_t is not None
+                and (obs.t_s - self._spike_start_t) <= 0.80
+            ):
+                d_to_spike = math.hypot(
+                    obs.dvl_vel_body[0] - self._spike_raw_vel[0],
+                    obs.dvl_vel_body[1] - self._spike_raw_vel[1],
+                )
+                d_to_guarded = math.hypot(
+                    obs.dvl_vel_body[0] - self._vel[0],
+                    obs.dvl_vel_body[1] - self._vel[1],
+                )
+                if d_to_spike <= 0.15 and d_to_guarded > 0.25:
+                    vel_spike = True
+
             # Also catch spike contradicting freshly-measured optical flow (never locks out sustained smooth cruise)
             of_very_fresh = (
                 self._last_of_vel is not None
@@ -301,8 +322,9 @@ class S5LightGuard(EstimatorBase):
                 self._was_spike = True
                 self._recovery_streak = 0
             elif vel_spike:
-                if not self._was_spike or self._spike_start_t is None:
+                if not self._was_spike:
                     self._spike_start_t = obs.t_s
+                    self._spike_raw_vel = (obs.dvl_vel_body[0], obs.dvl_vel_body[1])
                 reason, severe = "vel_spike", True
                 self._was_spike = True
                 self._recovery_streak = 0
@@ -317,6 +339,7 @@ class S5LightGuard(EstimatorBase):
                     else:
                         self._was_spike = False
                         self._spike_start_t = None
+                        self._spike_raw_vel = None
                         self._in_0x0d_since = None
                 else:
                     self._in_0x0d_since = None
