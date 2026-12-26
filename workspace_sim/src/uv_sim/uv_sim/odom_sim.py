@@ -137,7 +137,12 @@ class OdomSimNode(Node):
         self._u_held = 0.0
         self._v_held = 0.0
         self._z_held = 0.0
-        # Entries: (t_s, dr_x, dr_y, orientation_copy, z_held, u_held, v_held, w_true)
+        self._dvl_alt_held: float = 0.0
+        self._dvl_valid_held: bool = True
+        self._dvl_tick_id: int = 0
+        self._last_pub_dvl_tick_id: int = -1
+        # Entries: (t_s, dr_x, dr_y, orientation_copy, z_held, u_held, v_held, w_true,
+        #           dvl_alt_held, dvl_valid_held, dvl_tick_id)
         self._ring: deque = deque()
 
         self.publisher = self.create_publisher(Odometry, output_topic, 10)
@@ -209,6 +214,7 @@ class OdomSimNode(Node):
         )
         if dvl_due:
             self._last_dvl_t = now_t
+            self._dvl_tick_id += 1
             alt = self._pool_depth - z_true
             alt_lost = self._dvl_min_alt > 0.0 and alt < self._dvl_min_alt
             dropped = (
@@ -226,9 +232,8 @@ class OdomSimNode(Node):
                 fout = self._fault_inj.step(now_t, (u_clean, v_clean, w_true), max(0.0, alt), not alt_lost)
                 self._u_held = fout.velocity[0]
                 self._v_held = fout.velocity[1]
-                if self._dvl_alt_pub is not None and self._dvl_valid_pub is not None:
-                    self._dvl_alt_pub.publish(Float32(data=float(fout.altitude)))
-                    self._dvl_valid_pub.publish(Bool(data=bool(fout.velocity_valid)))
+                self._dvl_alt_held = float(fout.altitude)
+                self._dvl_valid_held = bool(fout.velocity_valid)
                 if now_t - self._last_fault_log_t >= 10.0:
                     self._last_fault_log_t = now_t
                     self.get_logger().info(
@@ -238,13 +243,16 @@ class OdomSimNode(Node):
                         f"false_lock_spikes={self._fault_inj.false_lock_spikes} "
                         f"rec_spikes={self._fault_inj.recovery_spikes}"
                     )
-            elif not (alt_lost or dropped):
-                u_rot = self._dvl_cos * u_true - self._dvl_sin * v_true
-                v_rot = self._dvl_sin * u_true + self._dvl_cos * v_true
-                nu = self._rng.gauss(0.0, self._dvl_vel_noise) if self._dvl_vel_noise > 0.0 else 0.0
-                nv = self._rng.gauss(0.0, self._dvl_vel_noise) if self._dvl_vel_noise > 0.0 else 0.0
-                self._u_held = u_rot * self._dvl_scale + nu
-                self._v_held = v_rot * self._dvl_scale + nv
+            else:
+                if not (alt_lost or dropped):
+                    u_rot = self._dvl_cos * u_true - self._dvl_sin * v_true
+                    v_rot = self._dvl_sin * u_true + self._dvl_cos * v_true
+                    nu = self._rng.gauss(0.0, self._dvl_vel_noise) if self._dvl_vel_noise > 0.0 else 0.0
+                    nv = self._rng.gauss(0.0, self._dvl_vel_noise) if self._dvl_vel_noise > 0.0 else 0.0
+                    self._u_held = u_rot * self._dvl_scale + nu
+                    self._v_held = v_rot * self._dvl_scale + nv
+                self._dvl_alt_held = max(0.0, alt)
+                self._dvl_valid_held = not (alt_lost or dropped)
             self._z_held = (
                 round(z_true / self._depth_quant) * self._depth_quant
                 if self._depth_quant > 0.0 else z_true
@@ -258,6 +266,7 @@ class OdomSimNode(Node):
         self._ring.append((
             now_t, self._dr_x, self._dr_y, ori_copy,
             self._z_held, self._u_held, self._v_held, w_true,
+            self._dvl_alt_held, self._dvl_valid_held, self._dvl_tick_id,
         ))
         keep_after = now_t - max(2.0, self._xy_att_lag + 0.5, self._depth_lag + 0.5)
         while len(self._ring) > 1 and self._ring[0][0] < keep_after:
@@ -274,6 +283,14 @@ class OdomSimNode(Node):
         out.twist.twist.linear.x = s_xy[5]
         out.twist.twist.linear.y = s_xy[6]
         out.twist.twist.linear.z = s_z[7]
+        if (
+            self._dvl_alt_pub is not None
+            and self._dvl_valid_pub is not None
+            and s_xy[10] != self._last_pub_dvl_tick_id
+        ):
+            self._last_pub_dvl_tick_id = s_xy[10]
+            self._dvl_alt_pub.publish(Float32(data=float(s_xy[8])))
+            self._dvl_valid_pub.publish(Bool(data=bool(s_xy[9])))
         self.publisher.publish(out)
         self.count += 1
 

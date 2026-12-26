@@ -253,3 +253,140 @@ def test_light_guard_bridges_nav_gap_using_floor_map_optical_flow() -> None:
     dx_est = guard._pos[0] - p_start[0]
     dx_gt = seq[239]["gt_pos"][0] - gt_start[0]
     assert abs(dx_est - dx_gt) < 0.08
+
+
+def test_light_guard_rejects_sustained_midwater_false_lock_spike_at_10hz() -> None:
+    # Generate 20 Hz synthetic sequence (16 s) and subsample to 10 Hz DVL + 5 Hz camera
+    seq = generate_synthetic_sequence(duration_s=16.0, rate_hz=20.0, seed=31)
+    guard = S5LightGuard(nav_gap_timeout_s=0.28)
+
+    # Warm up for 10 s (frames 0..200)
+    for i in range(0, 200, 2):
+        f = seq[i]
+        cam = f["left"] if (i % 4 == 0) else None
+        guard.step(
+            Observation(
+                t_s=f["t_s"],
+                dvl_vel_body=f["gt_vel"],
+                dvl_altitude_m=f["alt_m"],
+                dvl_valid=True,
+                has_dvl=True,
+                depth_m=f["depth_m"],
+                imu_gyro_body=f["imu_gyro"],
+                down_left_gray=cam,
+                down_right_gray=None,
+                intrinsics=f["intrinsics"],
+            )
+        )
+
+    p_start = guard._pos
+    gt_start = seq[198]["gt_pos"]
+
+    # Inject a 0.5 s (+0.70 m/s) mid-water false-lock spike (5 consecutive 10 Hz ticks)
+    spike_indices = [200, 202, 204, 206, 208]
+    spike_rejected = []
+    for i in range(200, 218, 2):
+        f = seq[i]
+        cam = f["left"] if (i % 4 == 0) else None
+        vx, vy, vz = f["gt_vel"]
+        if i in spike_indices:
+            vx += 0.70
+        out = guard.step(
+            Observation(
+                t_s=f["t_s"],
+                dvl_vel_body=(vx, vy, vz),
+                dvl_altitude_m=f["alt_m"],
+                dvl_valid=True,
+                has_dvl=True,
+                depth_m=f["depth_m"],
+                imu_gyro_body=f["imu_gyro"],
+                down_left_gray=cam,
+                down_right_gray=None,
+                intrinsics=f["intrinsics"],
+            )
+        )
+        if i in spike_indices:
+            spike_rejected.append(out.rejected_dvl)
+        last_out = out
+
+    assert all(spike_rejected), f"Some spike ticks leaked: {spike_rejected}"
+    assert last_out.rejected_dvl is False and last_out.source == "dvl_pass"
+    dx_est = guard._pos[0] - p_start[0]
+    dx_gt = seq[216]["gt_pos"][0] - gt_start[0]
+    assert abs(dx_est - dx_gt) < 0.15
+
+
+def test_light_guard_rejects_full_midwater_false_lock_spike_at_10hz_dvl_30hz_odom() -> None:
+    seq = generate_synthetic_sequence(duration_s=13.0, rate_hz=30.0, seed=29)
+    guard = S5LightGuard(nav_gap_timeout_s=0.28)
+
+    # Warm up for 10.0 s (300 frames at 30 Hz; DVL & down_cam arrive at 10 Hz every 3rd frame)
+    for i, f in enumerate(seq[:300]):
+        is_10hz = (i % 3) == 0
+        guard.step(
+            Observation(
+                t_s=f["t_s"],
+                dvl_vel_body=f["gt_vel"],
+                dvl_altitude_m=f["alt_m"],
+                dvl_valid=True,
+                has_dvl=is_10hz,
+                depth_m=f["depth_m"],
+                imu_gyro_body=f["imu_gyro"],
+                down_left_gray=f["left"] if is_10hz else None,
+                down_right_gray=None,
+                intrinsics=f["intrinsics"],
+            )
+        )
+
+    # Inject a 0.45 s mid-water 0.70 m/s false-lock spike (14 frames @ 30 Hz, 5 DVL ticks)
+    spike_dvl_rejected = []
+    for i in range(300, 314):
+        f = seq[i]
+        is_10hz = (i % 3) == 0
+        spiked_vel = (f["gt_vel"][0] + 0.70, f["gt_vel"][1], f["gt_vel"][2])
+        out = guard.step(
+            Observation(
+                t_s=f["t_s"],
+                dvl_vel_body=spiked_vel,
+                dvl_altitude_m=f["alt_m"],
+                dvl_valid=True,
+                has_dvl=is_10hz,
+                depth_m=f["depth_m"],
+                imu_gyro_body=f["imu_gyro"],
+                down_left_gray=f["left"] if is_10hz else None,
+                down_right_gray=None,
+                intrinsics=f["intrinsics"],
+            )
+        )
+        if is_10hz:
+            spike_dvl_rejected.append((i, out.rejected_dvl, out.source))
+        assert out.vel_body[0] < f["gt_vel"][0] + 0.25, f"spike leaked at frame {i}: {out}"
+
+    assert len(spike_dvl_rejected) >= 4
+    assert all(rej for _, rej, _ in spike_dvl_rejected), f"not all spike ticks rejected: {spike_dvl_rejected}"
+
+    # After spike ends, DVL must re-lock cleanly to dvl_pass within 2 DVL ticks
+    rec_dvl_outs = []
+    for i in range(314, 327):
+        f = seq[i]
+        is_10hz = (i % 3) == 0
+        out = guard.step(
+            Observation(
+                t_s=f["t_s"],
+                dvl_vel_body=f["gt_vel"],
+                dvl_altitude_m=f["alt_m"],
+                dvl_valid=True,
+                has_dvl=is_10hz,
+                depth_m=f["depth_m"],
+                imu_gyro_body=f["imu_gyro"],
+                down_left_gray=f["left"] if is_10hz else None,
+                down_right_gray=None,
+                intrinsics=f["intrinsics"],
+            )
+        )
+        if is_10hz:
+            rec_dvl_outs.append((out.rejected_dvl, out.source))
+
+    assert len(rec_dvl_outs) >= 2
+    assert rec_dvl_outs[1] == (False, "dvl_pass"), f"did not recover within 2 DVL ticks: {rec_dvl_outs}"
+

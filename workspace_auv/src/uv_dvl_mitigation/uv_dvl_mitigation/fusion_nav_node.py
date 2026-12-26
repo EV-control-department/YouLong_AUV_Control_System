@@ -81,8 +81,15 @@ class FusionNavNode(Node):
         est_key = str(self.get_parameter("estimator").value).lower()
         if est_key not in _ESTIMATORS:
             raise ValueError(f"Unknown estimator {est_key!r}; choose from {list(_ESTIMATORS)}")
-        self.estimator = _ESTIMATORS[est_key]()
         self._closed_loop = bool(self.get_parameter("closed_loop_odom").value)
+        if self._closed_loop and est_key in ("s5", "light_guard"):
+            self.estimator = S5LightGuard(
+                nav_gap_timeout_s=0.25,
+                of_cross_check_max_age_s=0.25,
+                of_cross_check_max_streak=6,
+            )
+        else:
+            self.estimator = _ESTIMATORS[est_key]()
 
         self.target_w = int(self.get_parameter("image_width").value)
         self.target_h = int(self.get_parameter("image_height").value)
@@ -110,6 +117,8 @@ class FusionNavNode(Node):
         self._left_gray: np.ndarray | None = None
         self._right_gray: np.ndarray | None = None
         self._has_dvl = False
+        self._dvl_seq = 0
+        self._last_consumed_dvl_seq = 0
         self._last_dvl_mono: float | None = None
         self._t0 = time.monotonic()
 
@@ -168,6 +177,7 @@ class FusionNavNode(Node):
     def _alt_cb(self, msg: Float32) -> None:
         self._dvl_alt = float(msg.data)
         self._has_dvl = True
+        self._dvl_seq += 1
         self._last_dvl_mono = time.monotonic()
 
     def _valid_cb(self, msg: Bool) -> None:
@@ -241,7 +251,14 @@ class FusionNavNode(Node):
         vz = float(msg.twist.twist.linear.z)
         stamp_t = float(msg.header.stamp.sec) + float(msg.header.stamp.nanosec) * 1e-9
         t_s = stamp_t if stamp_t > 0.0 else (time.monotonic() - self._t0)
-        dvl_fresh = self._last_dvl_mono is not None and (time.monotonic() - self._last_dvl_mono) <= 0.25
+        new_dvl = self._dvl_seq != self._last_consumed_dvl_seq
+        if new_dvl:
+            self._last_consumed_dvl_seq = self._dvl_seq
+
+        left_gray = self._left_gray
+        right_gray = self._right_gray
+        self._left_gray = None
+        self._right_gray = None
 
         obs = Observation(
             t_s=t_s,
@@ -254,9 +271,9 @@ class FusionNavNode(Node):
             roll_rad=roll,
             pitch_rad=pitch,
             depth_m=z,
-            has_dvl=dvl_fresh,
-            down_left_gray=self._left_gray,
-            down_right_gray=self._right_gray,
+            has_dvl=new_dvl,
+            down_left_gray=left_gray,
+            down_right_gray=right_gray,
             roi_mask=self.roi_mask,
             intrinsics=self.intrinsics,
         )
@@ -299,6 +316,10 @@ class FusionNavNode(Node):
         now_mono = time.monotonic()
         t_s = now_mono - self._t0
         dvl_fresh = self._last_dvl_mono is not None and (now_mono - self._last_dvl_mono) <= 0.15
+        left_gray = self._left_gray
+        right_gray = self._right_gray
+        self._left_gray = None
+        self._right_gray = None
         obs = Observation(
             t_s=t_s,
             dvl_vel_body=(self._vel[0], self._vel[1], self._vel[2]),
@@ -311,8 +332,8 @@ class FusionNavNode(Node):
             pitch_rad=math.radians(self._pos[4]),
             depth_m=float(self._pos[2]),
             has_dvl=dvl_fresh,
-            down_left_gray=self._left_gray,
-            down_right_gray=self._right_gray,
+            down_left_gray=left_gray,
+            down_right_gray=right_gray,
             roi_mask=self.roi_mask,
             intrinsics=self.intrinsics,
         )

@@ -168,3 +168,45 @@ def test_real_ins_depth_quant_lag_and_altitude_hold(ros_context) -> None:
         assert rec.messages[-1].twist.twist.linear.x == pytest.approx(1.0, abs=1e-6)
     finally:
         node.destroy_node()
+
+
+def test_real_ins_fault_alt_and_valid_aligned_with_xy_lag(ros_context) -> None:
+    node = OdomSimNode(
+        node_name="odom_sim_real_ins_fault_lag",
+        parameter_overrides=[
+            Parameter("dvl_rate_hz", value=10.0),
+            Parameter("dvl_min_altitude_m", value=0.40),
+            Parameter("pool_depth_m", value=2.0),
+            Parameter("xy_att_lag_s", value=0.18),
+            Parameter("dvl_fault_enabled", value=True),
+            Parameter("dvl_midwater_spike_rate_hz", value=0.0),
+            Parameter("noise_seed", value=10),
+        ],
+    )
+    try:
+        rec = _Recorder()
+        alt_rec = _Recorder()
+        valid_rec = _Recorder()
+        node.publisher = rec
+        node._dvl_alt_pub = alt_rec
+        node._dvl_valid_pub = valid_rec
+
+        # Drive 30 Hz odom for 1.5 s, dipping below min_altitude (z=1.75 -> alt=0.25) at t=1.50 s
+        aligned_events = []
+        for i in range(46):
+            t = 1.0 + i * (1.0 / 30.0)
+            z = 1.75 if t >= 1.50 else 0.85
+            prev_n = len(valid_rec.messages)
+            node._odom_cb(_odom(0.0, 0.0, z, t, u=0.2))
+            if len(valid_rec.messages) > prev_n:
+                aligned_events.append((t, valid_rec.messages[-1].data, alt_rec.messages[-1].data))
+
+        # 10 Hz DVL tick emission -> ~15 events across 1.5 s, NOT 46
+        assert 12 <= len(aligned_events) <= 18
+        # First invalid altitude event (alt=0.25) must appear lagged by ~0.18 s (t >= 1.66 s)
+        first_low_alt_t = next((t for t, v, a in aligned_events if (not v) and a < 0.40), None)
+        assert first_low_alt_t is not None
+        assert first_low_alt_t >= 1.66
+    finally:
+        node.destroy_node()
+

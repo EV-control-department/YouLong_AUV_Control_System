@@ -40,6 +40,8 @@ class S5LightGuard(EstimatorBase):
         nav_gap_timeout_s: float = 0.15,
         short_0x0d_hold_s: float = 0.25,
         max_of_alt_m: float = 2.50,
+        of_cross_check_max_age_s: float = 0.10,
+        of_cross_check_max_streak: int = 3,
     ) -> None:
         super().__init__()
         self.floor_map = PoolFloorMap(cell_size_m=cell_size_m)
@@ -50,6 +52,8 @@ class S5LightGuard(EstimatorBase):
         self.nav_gap_timeout_s = nav_gap_timeout_s
         self.short_0x0d_hold_s = short_0x0d_hold_s
         self.max_of_alt_m = max_of_alt_m
+        self.of_cross_check_max_age_s = of_cross_check_max_age_s
+        self.of_cross_check_max_streak = of_cross_check_max_streak
         self.reset()
 
     def reset(self) -> None:
@@ -66,6 +70,7 @@ class S5LightGuard(EstimatorBase):
         self._recovery_streak: int = 0
         self._smooth_raw_streak: int = 0
         self._was_spike: bool = False
+        self._spike_start_t: float | None = None
         self._last_of_vel: tuple[float, float] | None = None
         self._last_of_conf: float = 0.0
         self._last_of_t: float = -1e9
@@ -104,7 +109,7 @@ class S5LightGuard(EstimatorBase):
                 self._last_of_conf = of_conf
                 self._last_of_t = obs.t_s
 
-        of_fresh = (self._last_of_vel is not None) and ((obs.t_s - self._last_of_t) <= 0.25)
+        of_fresh = (self._last_of_vel is not None) and ((obs.t_s - self._last_of_t) <= 0.35)
 
         if not self._initialized:
             if has_dvl and obs.dvl_valid and obs.dvl_altitude_m >= self.min_alt_m:
@@ -206,13 +211,23 @@ class S5LightGuard(EstimatorBase):
                 self._smooth_raw_streak = 0
             step_thresh = 0.18 if (self._in_0x0d_since is not None) else self.vel_step_thresh_m_s
             vel_spike = dv_step > step_thresh
+            if self._was_spike and vel_spike:
+                d_to_guarded = math.hypot(
+                    obs.dvl_vel_body[0] - self._vel[0],
+                    obs.dvl_vel_body[1] - self._vel[1],
+                )
+                if d_to_guarded <= 0.18:
+                    vel_spike = False
 
             # Also catch spike contradicting freshly-measured optical flow (never locks out sustained smooth cruise)
-            of_very_fresh = (self._last_of_vel is not None) and ((obs.t_s - self._last_of_t) <= 0.10)
+            of_very_fresh = (
+                self._last_of_vel is not None
+                and (obs.t_s - self._last_of_t) <= self.of_cross_check_max_age_s
+            )
             if (
                 (not vel_spike)
                 and of_very_fresh
-                and self._smooth_raw_streak < 3
+                and self._smooth_raw_streak < self.of_cross_check_max_streak
                 and (scale_alt is not None)
                 and (scale_alt <= self.max_of_alt_m)
             ):
@@ -227,6 +242,35 @@ class S5LightGuard(EstimatorBase):
                 )
                 if d_dvl_of > 0.25 and d_dvl_last > 0.18:
                     vel_spike = True
+
+            # Multi-tick false-lock plateau guard & clean falling-edge recovery
+            if self._was_spike and self._spike_start_t is not None:
+                if (
+                    (not vel_spike)
+                    and self._last_of_vel is not None
+                    and self._last_of_t > self._spike_start_t
+                    and (obs.t_s - self._last_of_t) <= 0.35
+                    and (obs.t_s - self._spike_start_t) <= 1.5
+                    and (scale_alt is not None)
+                    and (scale_alt <= self.max_of_alt_m)
+                ):
+                    d_dvl_of = math.hypot(
+                        obs.dvl_vel_body[0] - self._last_of_vel[0],
+                        obs.dvl_vel_body[1] - self._last_of_vel[1],
+                    )
+                    d_dvl_last = math.hypot(
+                        obs.dvl_vel_body[0] - self._vel[0],
+                        obs.dvl_vel_body[1] - self._vel[1],
+                    )
+                    if d_dvl_of > 0.25 and d_dvl_last > 0.18:
+                        vel_spike = True
+                elif vel_spike and of_fresh and (self._last_of_vel is not None):
+                    d_dvl_of = math.hypot(
+                        obs.dvl_vel_body[0] - self._last_of_vel[0],
+                        obs.dvl_vel_body[1] - self._last_of_vel[1],
+                    )
+                    if d_dvl_of < 0.15:
+                        vel_spike = False
 
             # Prolonged ZOH freeze confirmed by optical flow showing motion
             if self._prev_raw_dvl is not None and obs.dvl_vel_body == self._prev_raw_dvl:
@@ -257,6 +301,8 @@ class S5LightGuard(EstimatorBase):
                 self._was_spike = True
                 self._recovery_streak = 0
             elif vel_spike:
+                if not self._was_spike or self._spike_start_t is None:
+                    self._spike_start_t = obs.t_s
                 reason, severe = "vel_spike", True
                 self._was_spike = True
                 self._recovery_streak = 0
@@ -270,6 +316,7 @@ class S5LightGuard(EstimatorBase):
                         reason, severe = "spike_settle", True
                     else:
                         self._was_spike = False
+                        self._spike_start_t = None
                         self._in_0x0d_since = None
                 else:
                     self._in_0x0d_since = None
