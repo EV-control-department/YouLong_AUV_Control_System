@@ -44,8 +44,8 @@ class _FakeAprilTagNode:
     def update_mission_state(self, **kw):
         self.mission_updates.append(kw)
 
-    def _send_action_goal(self, goal_type, target, axes, timeout=0.0, quiet=False, update_only=False):
-        self.calls.append((goal_type, list(target), str(axes), bool(update_only)))
+    def _send_action_goal(self, goal_type, target, axes, timeout=0.0, quiet=False, update_only=False, tolerance=None):
+        self.calls.append((goal_type, list(target), str(axes), bool(update_only), tuple(tolerance) if tolerance is not None else None))
         if axes and 'x' in axes:
             self._robot_pose[0] = float(target[0])
         if axes and 'y' in axes:
@@ -133,24 +133,71 @@ def test_apriltag_bypass_side_uses_tangent_field_navigator_and_early_stops(monke
     ok = reader.execute()
     assert ok is True
 
-    # First call: sidestep toward -2.6 using 'xyzrz'
-    _, t0, ax0, _ = node.calls[0]
+    # First call: sidestep toward -2.6 using 'xyzrz' with relaxed bypass_tolerance
+    _, t0, ax0, _, tol0 = node.calls[0]
     assert ax0 == 'xyzrz'
     assert abs(t0[0] - 12.8) < 1e-6
     assert abs(t0[1] - (-2.6)) < 1e-6
+    assert tol0 == (0.45, 0.45, 0.15, 15.0)
 
-    # FieldNavigator configured with tangent_graph, yaw_mode='tangent', 3 gate barriers + orange prior
+    # FieldNavigator configured with tangent_graph, default yaw_mode='look_at', look_at_xy, keep_prior_with_visual=True
     p = captured['params']
     assert p['planner_mode'] == 'tangent_graph'
-    assert p['yaw_mode'] == 'tangent'
+    assert p['yaw_mode'] == 'look_at'
+    assert p['look_at_xy'] == [0.4, 0.0]
+    assert p['keep_prior_with_visual'] is True
     assert abs(p['target_y'] - 0.0) < 1e-6
     priors = p['prior_obstacles']
     cids = {ob['class_id'] for ob in priors}
     assert cids == {97, 98, 99, 6}
+    orange_p = next(ob for ob in priors if ob['class_id'] == 6)
+    assert abs(orange_p['radius'] - 2.25) < 1e-6
+    assert orange_p.get('keep_with_visual') is True
     assert captured.get('early_stopped') is True
     assert captured.get('destroyed') is True
     assert node.mission_updates[-1]['apriltag_id'] == 2
     assert node.mission_updates[-1]['flare_order'] == ['yellow', 'red', 'blue']
+
+    # prefer_fast_return=True switches FieldNavigator yaw_mode to 'tangent'
+    captured.clear()
+    votes['n'] = 0
+    node2 = _FakeAprilTagNode(pose=(12.8, -4.8, 0.85, 0.0))
+    node2.get_latest_apriltag = fake_get_tag
+    r_fast = AprilTagOrderReader(node2, {
+        'pre_wait_s': 0.0,
+        'in_place_wait_s': 0.0,
+        'prefer_fast_return': True,
+        'min_hits': 3,
+    })
+    assert r_fast.execute() is True
+    assert captured['params']['yaw_mode'] == 'tangent'
+
+
+def test_flare_bumper_binocular_norm_x_cancels_parallax():
+    import threading
+    from uv_task.flare_bumper import FlareBumper
+
+    node = SimpleNamespace(
+        _robot_pose=(10.0, 0.0, 1.15, 0.0, 0.0, 0.0),
+        _cmd_x=10.0, _cmd_y=0.0, _cmd_z=1.15, _cmd_yaw=0.0,
+        stopped=False,
+        get_logger=lambda: _DummyLogger(),
+        create_subscription=lambda *_a, **_kw: None,
+        destroy_subscription=lambda *_a, **_kw: None,
+    )
+    fb = FlareBumper(
+        node,
+        {'flare_color': 'yellow', 'flare_class_id': 7, 'front_image_width': 1280},
+        clock=lambda: 100.0,
+    )
+    msg_l = SimpleNamespace(detections=[SimpleNamespace(class_id=7, confidence=0.8, pixel_x=960.0)])
+    msg_r = SimpleNamespace(detections=[SimpleNamespace(class_id=7, confidence=0.8, pixel_x=320.0)])
+    with fb._lock:
+        fb._front_detections['front_left'] = (100.0, msg_l)
+        fb._front_detections['front_right'] = (100.0, msg_r)
+    nx = fb._best_visible_norm_x()
+    assert nx is not None
+    assert nx < 1e-6
 
 
 class _FakeGateNode:

@@ -66,7 +66,8 @@
           4,
           2,
           3
-        ]
+        ],
+        "keep_prior_with_visual": true
       }
     },
     {
@@ -177,7 +178,9 @@
         ],
         "return_mode": "bypass_side",
         "repass_clear_dist_m": 2.8,
-        "bypass_side_offset_m": 2.2
+        "bypass_side_offset_m": 2.2,
+        "return_yaw_mode": "look_at",
+        "orange_prior_radius_m": 2.25
       }
     },
     {
@@ -238,7 +241,7 @@
           12.5
         ],
         "field_min_obstacle_quality": 0.15,
-        "field_obstacle_max_age_s": 12.0,
+        "field_obstacle_max_age_s": 60.0,
         "field_stall_timeout_s": 6.0
       }
     },
@@ -299,11 +302,11 @@
         "bump_overshoot": 0.45,
         "unseen_confirm_enabled": true,
         "unseen_confirm_dist_m": 1.0,
-        "unseen_center_norm_x": 0.35,
+        "unseen_center_norm_x": 0.55,
         "bump_servo_enabled": true,
         "bump_servo_gain": 0.25,
         "jerk_confirm_enabled": true,
-        "jerk_ratio_thresh": 8.0,
+        "jerk_ratio_thresh": 5.0,
         "jerk_window_s": 1.0,
         "jerk_min_decel": 0.18,
         "jerk_min_prev_speed": 0.08,
@@ -335,7 +338,7 @@
           12.5
         ],
         "field_min_obstacle_quality": 0.15,
-        "field_obstacle_max_age_s": 12.0,
+        "field_obstacle_max_age_s": 60.0,
         "field_stall_timeout_s": 6.0,
         "order_index": 0,
         "flare_targets": {
@@ -388,11 +391,11 @@
         "bump_overshoot": 0.45,
         "unseen_confirm_enabled": true,
         "unseen_confirm_dist_m": 1.0,
-        "unseen_center_norm_x": 0.35,
+        "unseen_center_norm_x": 0.55,
         "bump_servo_enabled": true,
         "bump_servo_gain": 0.25,
         "jerk_confirm_enabled": true,
-        "jerk_ratio_thresh": 8.0,
+        "jerk_ratio_thresh": 5.0,
         "jerk_window_s": 1.0,
         "jerk_min_decel": 0.18,
         "jerk_min_prev_speed": 0.08,
@@ -424,7 +427,7 @@
           12.5
         ],
         "field_min_obstacle_quality": 0.15,
-        "field_obstacle_max_age_s": 12.0,
+        "field_obstacle_max_age_s": 60.0,
         "field_stall_timeout_s": 6.0,
         "order_index": 1,
         "flare_targets": {
@@ -477,11 +480,11 @@
         "bump_overshoot": 0.45,
         "unseen_confirm_enabled": true,
         "unseen_confirm_dist_m": 1.0,
-        "unseen_center_norm_x": 0.35,
+        "unseen_center_norm_x": 0.55,
         "bump_servo_enabled": true,
         "bump_servo_gain": 0.25,
         "jerk_confirm_enabled": true,
-        "jerk_ratio_thresh": 8.0,
+        "jerk_ratio_thresh": 5.0,
         "jerk_window_s": 1.0,
         "jerk_min_decel": 0.18,
         "jerk_min_prev_speed": 0.08,
@@ -513,7 +516,7 @@
           12.5
         ],
         "field_min_obstacle_quality": 0.15,
-        "field_obstacle_max_age_s": 12.0,
+        "field_obstacle_max_age_s": 60.0,
         "field_stall_timeout_s": 6.0,
         "order_index": 2,
         "flare_targets": {

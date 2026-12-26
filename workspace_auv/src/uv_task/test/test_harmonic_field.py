@@ -281,3 +281,81 @@ def test_prior_obstacles_guard_zero_parallax_and_yield_to_visual_lock():
         assert len(obs1) == 1 and obs1[0].x == pytest.approx(3.8) and obs1[0].y == pytest.approx(0.4)
     finally:
         nav.destroy()
+
+
+def test_field_navigator_look_at_prefer_fast_dual_circle_and_inflated_radii():
+    import threading
+    import time
+    import pytest
+    from uv_task.field_navigator import FieldNavigator, _CLASS_RADIUS_M
+
+    # Inflated obstacle radii (with r_robot=0.50m) must exceed physical object radius by >= 1.0m
+    assert _CLASS_RADIUS_M[2] + 0.50 >= 1.15  # gate green stick
+    assert _CLASS_RADIUS_M[3] + 0.50 >= 1.15  # gate red stick
+    assert _CLASS_RADIUS_M[1] + 0.50 >= 1.15  # blue stick
+    assert _CLASS_RADIUS_M[5] + 0.50 >= 1.15  # red stick
+    assert _CLASS_RADIUS_M[7] + 0.50 >= 1.15  # yellow stick
+    assert _CLASS_RADIUS_M[6] + 0.50 >= 1.50  # orange flag
+
+    class _FakeLogger:
+        def info(self, msg): pass
+        def warn(self, msg): pass
+        def error(self, msg): pass
+
+    calls = []
+    node = SimpleNamespace(
+        _tracked_objects_lock=threading.Lock(),
+        _tracked_objects=None,
+        _robot_pose=(10.0, 0.0, 0.85, 0.0, 0.0, 0.0),
+        _cmd_x=10.0, _cmd_y=0.0, _cmd_z=0.85, _cmd_yaw=0.0,
+        stopped=False,
+        mission_state={},
+        get_logger=lambda: _FakeLogger(),
+        map_to_odom=lambda x, y: (x, y),
+        _send_action_goal=lambda _gt, tgt, ax, **_kw: (calls.append((list(tgt), str(ax))) or True, 'ok'),
+    )
+
+    # 1. keep_prior_with_visual=True retains BOTH prior and visually localized orange flag
+    vis = SimpleNamespace(
+        class_id=6, world_x=3.8, world_y=0.4, confidence=0.8,
+        localization_quality=0.65, ray_residual_m=0.05, class_name='yellow_flag',
+    )
+    node._tracked_objects = (time.monotonic(), [vis])
+    nav = FieldNavigator(
+        node,
+        {
+            'target_x': 2.0,
+            'target_y': 0.0,
+            'yaw_mode': 'look_at',
+            'look_at_xy': [0.0, 0.0],
+            'keep_prior_with_visual': True,
+            'prior_obstacles': [{'class_id': 6, 'x': 3.5, 'y': 0.0, 'radius': 2.25}],
+            'arrive_tol_m': 0.5,
+            'arrive_settle_s': 0.0,
+        },
+        early_stop_fn=lambda: len(calls) >= 1,
+    )
+    try:
+        obs = nav._snapshot_obstacles()
+        assert len(obs) == 2
+        assert nav.execute() is True
+        assert calls[0][1] == 'xyzrz'
+        assert abs(calls[0][0][3]) == pytest.approx(180.0, abs=1.0)
+    finally:
+        nav.destroy()
+
+    # 2. prefer_fast_yaw=True overrides look_at to tangent
+    nav_fast = FieldNavigator(
+        node,
+        {
+            'target_x': 2.0,
+            'target_y': 0.0,
+            'yaw_mode': 'look_at',
+            'look_at_xy': [0.0, 0.0],
+            'prefer_fast_yaw': True,
+        },
+    )
+    try:
+        assert nav_fast._yaw_mode == 'tangent'
+    finally:
+        nav_fast.destroy()

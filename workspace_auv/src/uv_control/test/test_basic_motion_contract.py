@@ -1352,3 +1352,15 @@ def test_origin_generation_loss_invalidates_motion_and_no_duplicate_refresh(ros_
         assert not node.pub_setpoint.messages
     finally:
         node.destroy_node()
+
+
+def test_resolve_tolerances_defaults_overrides_and_validation() -> None:
+    bm = _load_basic_motion()
+    defaults = (bm.TOL_X, bm.TOL_Y, bm.TOL_Z, bm.TOL_RZ)
+    assert bm.resolve_tolerances(None) == defaults
+    assert bm.resolve_tolerances([]) == defaults
+    assert bm.resolve_tolerances([0.45, 0.45, 0.15, 15.0]) == (0.45, 0.45, 0.15, 15.0)
+    assert bm.resolve_tolerances([0.50, 0.0, 0.12, 0.0]) == (0.50, bm.TOL_Y, 0.12, bm.TOL_RZ)
+    for bad in ([0.5], [0.5, 0.5, 0.1, -1.0], [0.5, 0.5, float('nan'), 10.0]):
+        with pytest.raises(ValueError):
+            bm.resolve_tolerances(bad)

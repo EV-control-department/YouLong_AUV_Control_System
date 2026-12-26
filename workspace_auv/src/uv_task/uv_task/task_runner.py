@@ -1091,7 +1091,8 @@ class TaskRunnerNode(Node):
             return False
 
     def _send_action_goal(self, cmd_type, target, axes='', timeout=60.0,
-                          quiet=False, duration=0.0,update_only=False):
+                          quiet=False, duration=0.0, update_only=False,
+                          tolerance=None):
         """Send a BasicMotion action goal and wait for completion (blocking).
 
         Polls the future in a loop since this runs in a daemon thread while
@@ -1143,6 +1144,11 @@ class TaskRunnerNode(Node):
         goal.timeout = float(effective_timeout)
         goal.duration = float(duration)
         goal.update_only=bool(update_only)
+        if tolerance is not None:
+            try:
+                goal.tolerance = [float(v) for v in tolerance]
+            except AttributeError:
+                pass
         if getattr(self, '_task_hold_on_timeout', False):
             try:
                 goal.hold_on_timeout = True

@@ -571,7 +571,8 @@ def sync_tasks_priors_to_scene(
                         "class_id": 6,
                         "x": orange_noisy[0],
                         "y": orange_noisy[1],
-                        "radius": 2.05,
+                        "radius": 2.25,
+                        "keep_with_visual": True,
                     }
                 ]
             updated["pre_gate"] = [p["target_x"], p["target_y"]]

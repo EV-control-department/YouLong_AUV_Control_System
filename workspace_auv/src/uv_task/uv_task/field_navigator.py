@@ -73,15 +73,15 @@ _GOAL_CLEAR_RADIUS_M = 0.90     # 目标点周围免排斥半径 (m，防止自�
 _STALL_TIMEOUT_S = 6.0          # 进度停滞触发脱困兜底的时长 (s)
 _STALL_MIN_MOVE_M = 0.20        # 停滞判据：该时长内净位移小于此值 (m)
 _IGNORE_CLASS_IDS = ()          # 忽略不作为障碍物的 class_id 列表（例如目标自身或门柱）
-_CLASS_RADIUS_M = {             # SAUVC 2027 各类别物理半径 (m)
+_CLASS_RADIUS_M = {             # SAUVC 2027 各类别基础安全半径 (m；加上 r_robot=0.50m 后均比实体多 >=1.05m)
     0: 0.30,  # blue_drump
-    1: 0.12,  # blue_stick
-    2: 0.10,  # gate_green_stick
-    3: 0.10,  # gate_red_stick
+    1: 0.65,  # blue_stick (0.65+0.50=1.15m)
+    2: 0.65,  # gate_green_stick (0.65+0.50=1.15m)
+    3: 0.65,  # gate_red_stick (0.65+0.50=1.15m)
     4: 0.30,  # red_drump
-    5: 0.12,  # red_stick
-    6: 0.18,  # yellow_flag (orange avoidance flare)
-    7: 0.12,  # yellow_stick
+    5: 0.65,  # red_stick (0.65+0.50=1.15m)
+    6: 1.00,  # yellow_flag (orange avoidance flare: 1.00+0.50=1.50m)
+    7: 0.65,  # yellow_stick (0.65+0.50=1.15m)
 }
 _DEFAULT_OBSTACLE_RADIUS_M = 0.18
 
@@ -112,10 +112,21 @@ class FieldNavigator:
         self._arrive_tol_m = max(0.10, float(self._params.get('arrive_tol_m', _ARRIVE_TOL_M)))
         self._timeout_s = max(5.0, float(self._params.get('timeout_s', _TIMEOUT_S)))
 
-        # 航向策略
+        # 航向策略：'tangent'（最快正飞）| 'look_at'（盯住 look_at_xy）| 'keep'（保持 fixed_yaw_deg）
         self._yaw_mode = str(self._params.get('yaw_mode', _YAW_MODE)).strip().lower()
+        raw_look = self._params.get('look_at_xy', None)
+        self._look_at_xy = (
+            (float(raw_look[0]), float(raw_look[1]))
+            if isinstance(raw_look, (list, tuple)) and len(raw_look) >= 2
+            else None
+        )
         raw_yaw = self._params.get('fixed_yaw_deg', _FIXED_YAW_DEG)
         self._fixed_yaw_deg = float(raw_yaw) if raw_yaw is not None else None
+        raw_fast = self._params.get('prefer_fast_yaw', None)
+        if raw_fast is True:
+            self._yaw_mode = 'tangent'
+        elif raw_fast is False:
+            self._yaw_mode = 'look_at' if self._look_at_xy is not None else 'keep'
         raw_end_yaw = self._params.get('end_yaw_deg', _END_YAW_DEG)
         self._end_yaw_deg = float(raw_end_yaw) if raw_end_yaw is not None else None
         self._end_yaw_timeout_s = max(
@@ -202,6 +213,14 @@ class FieldNavigator:
         self._prior_obstacles = self._parse_prior_obstacles(
             self._params.get('prior_obstacles', ())
         )
+        self._keep_prior_with_visual = bool(
+            self._params.get('keep_prior_with_visual', False)
+        )
+        self._keep_prior_cids = {
+            int(item['class_id'])
+            for item in (self._params.get('prior_obstacles', ()) or ())
+            if isinstance(item, dict) and item.get('keep_with_visual') and 'class_id' in item
+        }
         self._prior_override_quality = float(
             self._params.get('prior_override_quality', 0.35)
         )
@@ -422,9 +441,16 @@ class FieldNavigator:
                 class_id=cid,
                 label=str(getattr(obj, 'class_name', '')),
             ))
-        # 对尚无高质量视觉定位的先验障碍（如正前方共线橘黄旗），自动补入保守先验绕行圈
+        # 对尚无高质量视觉定位的先验障碍（如正前方共线橘黄旗），自动补入保守先验绕行圈；
+        # 若开启 keep_prior_with_visual 或条目指定 keep_with_visual，则与视觉估计圆取并集同时避让
         for pob in self._prior_obstacles:
-            if pob.class_id in ignored_cids or pob.class_id in visual_good_cids:
+            if pob.class_id in ignored_cids:
+                continue
+            if (
+                pob.class_id in visual_good_cids
+                and not self._keep_prior_with_visual
+                and pob.class_id not in self._keep_prior_cids
+            ):
                 continue
             if (self._goal_clear_radius_m > 0.0
                     and math.hypot(pob.x - self._target_x, pob.y - self._target_y) <= self._goal_clear_radius_m):
@@ -485,10 +511,15 @@ class FieldNavigator:
             if dist <= self._arrive_tol_m:
                 if arrived_since is None:
                     arrived_since = tick
+                arr_axes = (
+                    'xyzrz'
+                    if (self._yaw_mode in ('tangent', 'look_at') or self._fixed_yaw_deg is not None)
+                    else 'xyz'
+                )
                 self._node._send_action_goal(
                     BasicMotion.Goal.SET,
                     [goal_xy[0], goal_xy[1], fixed_z, last_cmd_yaw],
-                    'xyzrz' if self._yaw_mode == 'tangent' else 'xyz',
+                    arr_axes,
                     timeout=self._step_timeout_s,
                     quiet=True,
                     update_only=True,
@@ -579,9 +610,18 @@ class FieldNavigator:
             if self._yaw_mode == 'tangent':
                 cmd_yaw = last_cmd_yaw if dist <= 0.8 else plan['tangent_yaw_deg']
                 last_cmd_yaw = cmd_yaw
+                axes = 'xyzrz'
+            elif self._yaw_mode == 'look_at' and self._look_at_xy is not None:
+                lx, ly = self._look_at_xy
+                if math.hypot(lx - rx, ly - ry) >= 0.30:
+                    cmd_yaw = (math.degrees(math.atan2(ly - ry, lx - rx)) + 180.0) % 360.0 - 180.0
+                else:
+                    cmd_yaw = last_cmd_yaw
+                last_cmd_yaw = cmd_yaw
+                axes = 'xyzrz'
             else:
                 cmd_yaw = hold_yaw
-            axes = 'xyzrz' if self._yaw_mode == 'tangent' else 'xyz'
+                axes = 'xyzrz' if self._fixed_yaw_deg is not None else 'xyz'
 
             ok, msg = self._node._send_action_goal(
                 BasicMotion.Goal.SET,
@@ -597,7 +637,7 @@ class FieldNavigator:
                 self._node._cmd_x = nx
                 self._node._cmd_y = ny
                 self._node._cmd_z = fixed_z
-                if self._yaw_mode == 'tangent':
+                if axes == 'xyzrz':
                     self._node._cmd_yaw = cmd_yaw
 
             step_count += 1

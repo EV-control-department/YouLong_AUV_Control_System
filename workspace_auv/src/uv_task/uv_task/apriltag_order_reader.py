@@ -57,9 +57,12 @@ _CRUISE_STOP_X = 3.8            # 'bypass_side' 下 FieldNavigator 高速正飞�
 _ORANGE_FLAG_X = 5.2            # 橘黄旗先验 odom X (m)
 _ORANGE_FLAG_Y = -4.0           # 橘黄旗先验 odom Y (m)
 _ORANGE_CLEARANCE_M = 2.6       # 与橘黄旗的安全横向避让距离 (m)
-_ORANGE_PRIOR_RADIUS_M = 1.85   # FieldNavigator 中橘黄旗先验障碍圈半径 (m)
+_ORANGE_PRIOR_RADIUS_M = 2.25   # FieldNavigator 中橘黄旗先验障碍圈半径 (m；覆盖1.6x先验偏心)
 _GATE_BARRIER_RADIUS_M = 0.85   # FieldNavigator 中虚拟门柱隔离圆半径 (m)
-_USE_FIELD_NAV = True           # 'bypass_side' 是否使用 FieldNavigator tangent_graph 全速正飞返程
+_USE_FIELD_NAV = True           # 'bypass_side' 是否使用 FieldNavigator tangent_graph 返程
+_RETURN_YAW_MODE = 'look_at'    # 返程航向策略：'look_at'(全程盯Tag) | 'tangent'(最快正飞) | 'keep'(固定角)
+_RETURN_FIXED_YAW_DEG = 180.0   # 'keep' 模式下的固定偏航角 (deg)
+_BYPASS_TOLERANCE = (0.45, 0.45, 0.15, 15.0)  # 绕门横移长距离过点放宽容差
 _ADVANCE_STEP_M = 0.70          # 流式靠近每步前瞻量 (m)
 _STEP_PERIOD_S = 0.12           # 主循环周期 (s)
 _TURN_TIMEOUT_S = 18.0          # 原地转向超时 (s)
@@ -103,6 +106,21 @@ class AprilTagOrderReader:
         self._orange_prior_radius = max(0.8, float(self._p.get('orange_prior_radius_m', _ORANGE_PRIOR_RADIUS_M)))
         self._gate_barrier_radius = max(0.4, float(self._p.get('gate_barrier_radius_m', _GATE_BARRIER_RADIUS_M)))
         self._use_field_nav = bool(self._p.get('use_field_nav', _USE_FIELD_NAV))
+        raw_yaw_mode = str(self._p.get('return_yaw_mode', _RETURN_YAW_MODE)).strip().lower()
+        raw_fast = self._p.get('prefer_fast_return', None)
+        if raw_fast is True:
+            self._return_yaw_mode = 'tangent'
+        elif raw_fast is False:
+            self._return_yaw_mode = 'look_at'
+        else:
+            self._return_yaw_mode = raw_yaw_mode
+        self._return_fixed_yaw_deg = float(self._p.get('return_fixed_yaw_deg', _RETURN_FIXED_YAW_DEG))
+        raw_btol = self._p.get('bypass_tolerance', _BYPASS_TOLERANCE)
+        self._bypass_tolerance = (
+            tuple(float(v) for v in raw_btol)
+            if isinstance(raw_btol, (list, tuple)) and len(raw_btol) == 4
+            else _BYPASS_TOLERANCE
+        )
         self._advance_step = max(0.25, float(self._p.get('advance_step_m', _ADVANCE_STEP_M)))
         self._step_period = max(0.05, float(self._p.get('step_period_s', _STEP_PERIOD_S)))
         self._turn_timeout = max(5.0, float(self._p.get('turn_timeout_s', _TURN_TIMEOUT_S)))
@@ -256,12 +274,21 @@ class AprilTagOrderReader:
                 f'AprilTagOrderReader: sidestepping clear of gate y={gate_exit_y:.2f} -> {bypass_y:.2f}m '
                 f'(obs_target=({obs_x:.2f}, {self._tag_y:.2f}))'
             )
-            ok_bs, _ = self._node._send_action_goal(
-                BasicMotion.Goal.SET,
-                [gate_exit_x, bypass_y, self._search_depth, 0.0],
-                'xyzrz',
-                timeout=25.0,
-            )
+            try:
+                ok_bs, _ = self._node._send_action_goal(
+                    BasicMotion.Goal.SET,
+                    [gate_exit_x, bypass_y, self._search_depth, 0.0],
+                    'xyzrz',
+                    timeout=25.0,
+                    tolerance=self._bypass_tolerance,
+                )
+            except TypeError:
+                ok_bs, _ = self._node._send_action_goal(
+                    BasicMotion.Goal.SET,
+                    [gate_exit_x, bypass_y, self._search_depth, 0.0],
+                    'xyzrz',
+                    timeout=25.0,
+                )
             if ok_bs:
                 self._node._cmd_x, self._node._cmd_y, self._node._cmd_z, self._node._cmd_yaw = (
                     gate_exit_x, bypass_y, self._search_depth, 0.0
@@ -293,6 +320,7 @@ class AprilTagOrderReader:
                         'x': self._orange_x,
                         'y': self._orange_y,
                         'radius': self._orange_prior_radius,
+                        'keep_with_visual': True,
                     },
                 ]
                 end_yaw = _wrap_deg(math.degrees(math.atan2(0.0, self._tag_x - obs_x)))
@@ -314,7 +342,9 @@ class AprilTagOrderReader:
                     'arrive_tol_m': 0.50,
                     'arrive_settle_s': 0.20,
                     'timeout_s': nav_timeout,
-                    'yaw_mode': 'tangent',
+                    'yaw_mode': self._return_yaw_mode,
+                    'look_at_xy': [self._tag_x, self._tag_y],
+                    'fixed_yaw_deg': self._return_fixed_yaw_deg,
                     'end_yaw_deg': end_yaw,
                     'planner_mode': 'tangent_graph',
                     'step_dist_m': 2.4,
@@ -327,6 +357,7 @@ class AprilTagOrderReader:
                     'goal_clear_radius_m': 0.90,
                     'obstacle_max_age_s': 20.0,
                     'stall_timeout_s': 6.0,
+                    'keep_prior_with_visual': True,
                     'prior_obstacles': prior_obstacles,
                 }
                 nav = FieldNavigator(self._node, nav_params, early_stop_fn=_check_tag)

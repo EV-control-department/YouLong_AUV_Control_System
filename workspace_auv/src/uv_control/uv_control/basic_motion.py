@@ -206,6 +206,19 @@ TOL_Y = 0.20    # Y 轴容差 (米)
 TOL_Z = 0.06    # Z 轴容差 (米；适配实机慢动力学与投球后浮力变化，6cm 内判定到位)
 TOL_RZ = 7.0    # Yaw 轴容差 (度)
 
+
+def resolve_tolerances(raw_tol):
+    """解析可选 4 元到位容差 [tol_x, tol_y, tol_z, tol_rz]；空列表返回默认严格容差。"""
+    defaults = (TOL_X, TOL_Y, TOL_Z, TOL_RZ)
+    if raw_tol is None or len(raw_tol) == 0:
+        return defaults
+    if len(raw_tol) != 4:
+        raise ValueError('tolerance must be empty or 4 floats [x, y, z, rz]')
+    vals = [float(v) for v in raw_tol]
+    if any((not math.isfinite(v)) or v < 0.0 for v in vals):
+        raise ValueError('tolerance values must be finite and >= 0')
+    return tuple(v if v > 0.0 else d for v, d in zip(vals, defaults))
+
 # ═════════════════════════════════════════════════════════════════════════════
 # 步进控制参数
 # ═════════════════════════════════════════════════════════════════════════════
@@ -830,7 +843,7 @@ class BasicMotionNode(Node):
         return False
 
     def _cmd_and_wait(self, target_x, target_y, target_z, target_yaw_degree,
-                      timeout, axes: str = 'xyzrz'):
+                      timeout, axes: str = 'xyzrz', tolerance=None):
         """完成步进移动的最后一步，等待到达目标位置。"""
         p, _, _ = self.get_state()
         dist = math.sqrt((target_x-p.x)**2 + (target_y-p.y)**2 + (target_z-p.z)**2)
@@ -839,7 +852,12 @@ class BasicMotionNode(Node):
             f'当前位置=({p.x:.2f}, {p.y:.2f}, {p.z:.2f}, {p.rz:.1f}°), '
             f'距离={dist:.2f}m')
         self.set_world(target_x, target_y, target_z, target_yaw_degree)
-        return self._wait_reached(timeout=timeout, axes=axes)
+        tol_x, tol_y, tol_z, tol_rz = (
+            tolerance if tolerance is not None else (TOL_X, TOL_Y, TOL_Z, TOL_RZ)
+        )
+        return self._wait_reached(
+            tol_x=tol_x, tol_y=tol_y, tol_z=tol_z, tol_rz=tol_rz,
+            timeout=timeout, axes=axes)
     
     
     def _wait_reached(self,
@@ -976,7 +994,8 @@ class BasicMotionNode(Node):
 
     def _step_move_world(self, target_x: float, target_y: float,
                          target_z: float, target_yaw_degree: float,
-                         timeout: float = 60.0) -> bool:
+                         timeout: float = 60.0,
+                         tolerance=None) -> bool:
         """步进移动：odom 系目标，拆成小段逐段发送。"""
         step_no = 0
         start = time.monotonic()
@@ -1053,7 +1072,7 @@ class BasicMotionNode(Node):
         self.get_logger().info(f'步进完成, 共{step_no}步, 发送最终目标等待到达')
         return self._cmd_and_wait(
             target_x, target_y, target_z, target_yaw_degree,
-            timeout=remaining)
+            timeout=remaining, tolerance=tolerance)
 
     # ═════════════════════════════════════════════════════════════════════════
     # Layer 5: 对外高级 API
@@ -1062,10 +1081,12 @@ class BasicMotionNode(Node):
     # --- SET 系列 (绝对定位) ------------------------------------------------
 
     def setxyzrz(self, x: float, y: float, z: float, rz: float,
-                 timeout: float = 60.0, axes: str = 'xyzrz') -> bool:
+                 timeout: float = 60.0, axes: str = 'xyzrz',
+                 tolerance=None) -> bool:
         """odom 系绝对位置 + 偏航。rz 单位为度。"""
+        kw = {'tolerance': tolerance} if tolerance is not None else {}
         return self._cmd_and_wait(x, y, z, rz,
-                                  timeout=timeout, axes=axes)
+                                  timeout=timeout, axes=axes, **kw)
 
     def setxyz(self, x: float, y: float, z: float,
                timeout: float = 60.0) -> bool:
@@ -1107,8 +1128,9 @@ class BasicMotionNode(Node):
     # --- WMOVE 系列 (世界系步进) --------------------------------------------
 
     def wmovexyzrz(self, x: float, y: float, z: float, rz: float,
-                   timeout: float = 60.0) -> bool:
-        return self._step_move_world(x, y, z, rz, timeout)
+                   timeout: float = 60.0, tolerance=None) -> bool:
+        kw = {'tolerance': tolerance} if tolerance is not None else {}
+        return self._step_move_world(x, y, z, rz, timeout, **kw)
 
     def wmovexyz(self, x: float, y: float, z: float,
                  timeout: float = 60.0) -> bool:
@@ -1143,15 +1165,16 @@ class BasicMotionNode(Node):
     # --- BMOVE 系列 (机体系步进) --------------------------------------------
 
     def bmovexyzrz(self, dx: float, dy: float, dz: float, drz: float,
-                   timeout: float = 60.0) -> bool:
+                   timeout: float = 60.0, tolerance=None) -> bool:
         # BMOVE is measured-pose relative, matching the action target and the
         # skill safety predictor. A previous target can be stale after START
         # or a partially completed action; accumulating from it is unsafe.
         p, _, _ = self.get_state()
         off = p.body_to_world(dx, dy)
+        kw = {'tolerance': tolerance} if tolerance is not None else {}
         return self._step_move_world(
             p.x + off.x, p.y + off.y, p.z + dz,
-            p.rz + drz, timeout)
+            p.rz + drz, timeout, **kw)
 
     def bmovexyz(self, dx: float, dy: float, dz: float,
                  timeout: float = 60.0) -> bool:
@@ -1197,7 +1220,7 @@ class BasicMotionNode(Node):
     # --- TRAVEL 系列 (直线移动) ---------------------------------------------
 
     def _travel_world(self, x_w: float, y_w: float, z: float = 0.0, rz: float = 0.0,
-                      timeout: float = 60.0) -> bool:
+                      timeout: float = 60.0, tolerance=None) -> bool:
         """直线移动基础函数：先转向目标方向，再沿 body-X 步进前进。
 
         IMPORTANT: the heading must be computed from the CURRENT POSE, not from
@@ -1227,17 +1250,19 @@ class BasicMotionNode(Node):
             self.get_logger().info(
                 f'直线移动 第二阶段(前进): 目标=({target_x:.2f}, {target_y:.2f}), '
                 f'距离={dist_xy:.2f}m')
+            kw = {'tolerance': tolerance} if tolerance is not None else {}
             return self._step_move_world(
                 target_x, target_y, target_z, target_yaw,
-                timeout=remaining)
+                timeout=remaining, **kw)
         else:
             self.get_logger().info(
                 f'直线移动: 距离过短({dist_xy:.3f}m), 直发深度/偏航')
         self.get_logger().info(
             f'开始最终定位: 目标=({target_x:.2f}, {target_y:.2f}, {target_z:.2f}, {rz:.1f}°)')
+        kw = {'tolerance': tolerance} if tolerance is not None else {}
         return self._step_move_world(
             target_x, target_y, target_z, rz,
-            timeout=timeout)
+            timeout=timeout, **kw)
 
 
     # ═════════════════════════════════════════════════════════════════════════
@@ -1413,6 +1438,12 @@ class BasicMotionNode(Node):
             goal_handle.abort()
             return self._make_result(BasicMotion.Result.INVALID,False,
                                      'update_only requires SET',start_time)
+        try:
+            tols = resolve_tolerances(getattr(req, 'tolerance', ()))
+        except ValueError as exc:
+            goal_handle.abort()
+            return self._make_result(BasicMotion.Result.INVALID, False,
+                                     str(exc), start_time)
         timeout = self.effective_timeout(req.timeout)
         if req.timeout <= 0:
             self.get_logger().info(
@@ -1456,13 +1487,13 @@ class BasicMotionNode(Node):
                 self.set_world(tx,ty,tz,tyaw)
                 success=True
             else:
-                success = self.setxyzrz(tx, ty, tz, tyaw, timeout=timeout, axes=req.axes)
+                success = self.setxyzrz(tx, ty, tz, tyaw, timeout=timeout, axes=req.axes, tolerance=tols)
 
         elif req.cmd_type == BasicMotion.Goal.WMOVE:
             tx, ty, tz, trz = fuse_target_axes(
                 req.axes, (x, y, z, yaw), (t.x, t.y, t.z, t.rz))
             self._action_target = {'x': tx, 'y': ty, 'z': tz, 'yaw': trz}
-            success = self.wmovexyzrz(tx, ty, tz, trz, timeout=timeout)
+            success = self.wmovexyzrz(tx, ty, tz, trz, timeout=timeout, tolerance=tols)
         elif req.cmd_type == BasicMotion.Goal.BMOVE:
             off = p.body_to_world(x, y)
             self._action_target = {'x': p.x + off.x, 'y': p.y + off.y,
@@ -1471,7 +1502,7 @@ class BasicMotionNode(Node):
                 f'BMOVE坐标变换: body偏移=({x:.2f}, {y:.2f}) '
                 f'→ world偏移=({off.x:.2f}, {off.y:.2f}) '
                 f'当前yaw={p.rz:.1f}°')
-            success = self.bmovexyzrz(x, y, z, yaw, timeout=timeout)
+            success = self.bmovexyzrz(x, y, z, yaw, timeout=timeout, tolerance=tols)
         elif req.cmd_type == BasicMotion.Goal.WTRAVEL:
             tx, ty, tz, trz = fuse_target_axes(
                 req.axes, (x, y, z, yaw), (t.x, t.y, t.z, t.rz))
@@ -1480,7 +1511,7 @@ class BasicMotionNode(Node):
             self.get_logger().info(
                 f'WTRAVEL: 目标=({tx:.2f}, {ty:.2f}, {tz:.2f}), '
                 f'方向角={math.degrees(math.atan2(ty - t.y, tx - t.x)):.1f}°')
-            success = self._travel_world(tx, ty, tz, trz, timeout=timeout)
+            success = self._travel_world(tx, ty, tz, trz, timeout=timeout, tolerance=tols)
         elif req.cmd_type == BasicMotion.Goal.BTRAVEL:
             off = p.body_to_world(x, y)
             tx_w = p.x + off.x
@@ -1491,7 +1522,7 @@ class BasicMotionNode(Node):
             self.get_logger().info(
                 f'BTRAVEL: body偏移=({x:.2f}, {y:.2f}) '
                 f'→ world偏移=({off.x:.2f}, {off.y:.2f})')
-            success = self._travel_world(tx_w, ty_w, tz_w, p.rz, timeout=timeout)
+            success = self._travel_world(tx_w, ty_w, tz_w, p.rz, timeout=timeout, tolerance=tols)
         elif req.cmd_type in (BasicMotion.Goal.WVELOCITY,
                               BasicMotion.Goal.BVELOCITY):
             world = req.cmd_type == BasicMotion.Goal.WVELOCITY

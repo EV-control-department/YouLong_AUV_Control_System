@@ -947,6 +947,29 @@ class DrumApproacher:
                     look = min(rem_fwd, self._forward_lookahead_m)
                     tx = start_x + (proj + look) * math.cos(rad)
                     ty = start_y + (proj + look) * math.sin(rad)
+                    bounds = (
+                        self._field_tracker._effective_bounds_xy()
+                        if self._field_tracker is not None
+                        else None
+                    )
+                    if bounds is not None:
+                        bxmin, bxmax, bymin, bymax = bounds
+                        margin = 0.65
+                        cxmin, cxmax = bxmin + margin, bxmax - margin
+                        cymin, cymax = bymin + margin, bymax - margin
+                        if cxmin < cxmax and cymin < cymax:
+                            clamped_tx = max(cxmin, min(cxmax, tx))
+                            clamped_ty = max(cymin, min(cymax, ty))
+                            if (
+                                (clamped_tx != tx or clamped_ty != ty)
+                                and math.hypot(clamped_tx - rx, clamped_ty - ry) < 0.30
+                            ):
+                                self._logger.warn(
+                                    f'DrumApproacher: forward cruise reached pool wall safety boundary '
+                                    f'at ({rx:.2f}, {ry:.2f}) -> breaking to fallback anchor'
+                                )
+                                break
+                            tx, ty = clamped_tx, clamped_ty
                     self._node._send_action_goal(
                         BasicMotion.Goal.SET,
                         [tx, ty, self._lift_depth, aligned_yaw],

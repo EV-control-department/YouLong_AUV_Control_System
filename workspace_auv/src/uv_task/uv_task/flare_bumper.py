@@ -76,13 +76,13 @@ _MAX_YAW_STEP_DEG = 8.0         # 单次观测允许的最大航向跳变角 (de
 _BUMP_OVERSHOOT = 0.45          # 撞击穿透余量 (m)：在测距距离上多前冲该距离确保实撞
 _UNSEEN_CONFIRM_ENABLED = True  # 实机撞杆判据：一直前进直至前视连续 unseen_confirm_dist_m 看不到该标杆
 _UNSEEN_CONFIRM_DIST_M = 1.0    # 前视连续丢失标杆的前进确认距离 (m，实机杆会被撞倒)
-_UNSEEN_CENTER_NORM_X = 0.35    # 消失时 |px-cx|/(w/2) <= 此值视为从正中消失（撞倒/正撞），否则疑似侧偏漏撞
+_UNSEEN_CENTER_NORM_X = 0.55    # 消失时 |px-cx|/(w/2) <= 此值视为从正中消失（撞倒/正撞），否则疑似侧偏漏撞
 _BUMP_SERVO_ENABLED = True      # 撞击途中保留弱闭环视觉锁中，减少侧偏擦过
 _BUMP_SERVO_GAIN = 0.20         # 撞击途中微调 yaw 的 EMA 系数
 _STALL_CONFIRM_ENABLED = True   # 仿真刚性杆兜底判据：贴近后受阻停滞即判定实撞成功
 _STALL_MIN_ADVANCE_M = 0.40     # 起冲后至少推进该距离才允许判定物理停滞，避免起步惯性误触发
 _JERK_CONFIRM_ENABLED = True    # 动力学撞击判据：前向速度导数 |dv/dt| 超过过去 1s 平均值 jerk_ratio_thresh 倍且速度骤降达标即判撞上
-_JERK_RATIO_THRESH = 8.0        # |dv/dt| / mean_1s(|dv/dt|) 触发阈值（用户指定 8.0）
+_JERK_RATIO_THRESH = 5.0        # |dv/dt| / mean_1s(|dv/dt|) 触发阈值
 _JERK_WINDOW_S = 1.0            # 过去基线平均窗口时长 (s)
 _JERK_MIN_DECEL = 0.18          # 最小负向减速度下限 (m/s^2)，过滤悬停/噪声抖动
 _JERK_MIN_PREV_SPEED = 0.08     # 触发前须处于前进运动状态 (m/s)，避免原地转向误报
@@ -459,17 +459,17 @@ class FlareBumper:
         return False
 
     def _best_visible_norm_x(self) -> float | None:
-        """Return normalized horizontal offset |px - cx| / (w/2) in [0, 1] if visible."""
+        """Return normalized horizontal offset in [0, 1]; averages left/right when both see the flare to cancel stereo parallax."""
         now = self._clock()
         w = max(1.0, float(self._front_size[0]))
         cx = w / 2.0
         cur_x, cur_y, _, cur_yaw = self._current_pose_xyzyaw()
         rem_dist = math.hypot(self._target_x - cur_x, self._target_y - cur_y)
         fx = w / (2.0 * math.tan(math.radians(self._front_hfov) / 2.0))
-        best_det = None
+        cam_dets = {}
         with self._lock:
-            entries = list(self._front_detections.values())
-        for ts, msg in entries:
+            items = list(self._front_detections.items())
+        for cam_name, (ts, msg) in items:
             if (now - ts) > self._perception_max_age:
                 continue
             det = self._best_in_frame(msg)
@@ -479,10 +479,15 @@ class FlareBumper:
                     dyaw = math.degrees(math.atan2(float(cand.pixel_x) - cx, fx))
                     if self._is_valid_flare_bearing(_wrap_deg(cur_yaw + dyaw), cur_x, cur_y, tight=True):
                         det = cand
-            if det is not None and (best_det is None or det.confidence > best_det.confidence):
-                best_det = det
-        if best_det is None:
+            if det is not None:
+                cam_dets[cam_name] = det
+        if not cam_dets:
             return None
+        if 'front_left' in cam_dets and 'front_right' in cam_dets:
+            snx_l = (float(cam_dets['front_left'].pixel_x) - cx) / cx
+            snx_r = (float(cam_dets['front_right'].pixel_x) - cx) / cx
+            return abs(0.5 * (snx_l + snx_r))
+        best_det = max(cam_dets.values(), key=lambda d: float(d.confidence))
         return abs(float(best_det.pixel_x) - cx) / cx
 
     def _current_pose_xyzyaw(self) -> tuple[float, float, float, float]:
