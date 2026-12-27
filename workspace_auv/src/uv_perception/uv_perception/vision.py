@@ -76,6 +76,59 @@ PIPE_CONFIDENCE = 0.7            # pipe 单独的高置信度阈值 (巡线目�
 DEFAULT_IMGSZ = 640              # 模型未自带 train_args['imgsz'] 时的回退推理尺寸
 
 
+def build_apriltag_detector():
+    """构建面向水下散射/强逆光优化的 ArUco DICT_4X4_50 检测器（兼容 ID 0..5）。"""
+    aruco = getattr(cv2, 'aruco')
+    at_dict = aruco.getPredefinedDictionary(aruco.DICT_4X4_50)
+    at_params = aruco.DetectorParameters()
+    at_params.adaptiveThreshWinSizeMin = 3
+    at_params.adaptiveThreshWinSizeMax = 53
+    at_params.adaptiveThreshWinSizeStep = 6
+    at_params.adaptiveThreshConstant = 5
+    at_params.minMarkerPerimeterRate = 0.015
+    at_params.polygonalApproxAccuracyRate = 0.05
+    at_params.errorCorrectionRate = 0.8
+    if hasattr(aruco, 'CORNER_REFINE_SUBPIX'):
+        at_params.cornerRefinementMethod = aruco.CORNER_REFINE_SUBPIX
+    return aruco.ArucoDetector(at_dict, at_params)
+
+
+def detect_apriltags_multipass(detector, clahe, gray, valid_ids=(0, 1, 2, 3, 4, 5)):
+    """三级强光/浑浊鲁棒 AprilTag 解码：原图 -> CLAHE -> 拉伸+轻度锐化。"""
+    if detector is None or gray is None:
+        return set()
+    valid = set(valid_ids)
+
+    def _extract(img):
+        _, ids, _ = detector.detectMarkers(img)
+        if ids is None:
+            return set()
+        return {int(m) for m in ids.flatten() if int(m) in valid}
+
+    # Pass 1: clean raw frame (zero overhead when marker is clear)
+    found = _extract(gray)
+    if found:
+        return found
+
+    # Pass 2: local contrast enhancement for underwater glare / turbidity
+    if clahe is None:
+        clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
+    clahe_gray = clahe.apply(gray)
+    found = _extract(clahe_gray)
+    if found:
+        return found
+
+    # Pass 3: global contrast stretch + mild unsharp mask on CLAHE image
+    norm_gray = cv2.normalize(gray, None, 0, 255, cv2.NORM_MINMAX)
+    found = _extract(norm_gray)
+    if found:
+        return found
+    sharp = cv2.addWeighted(
+        clahe_gray, 1.5, cv2.GaussianBlur(clahe_gray, (0, 0), 2.0), -0.5, 0
+    )
+    return _extract(sharp)
+
+
 # ── 相机标定（待重新标定，当前留空）─────────────────────────────────
 # 换了新摄像头后，旧的内参矩阵与畸变系数全部作废，因此这里留空。
 # 留空时 vision 会跳过去畸变（cv2.undistort），检测/定位不受影响。
@@ -657,6 +710,7 @@ class VisionNode(Node):
         # ── ArUco detection (DICT_4X4_50 6x6 含黑边，兼容 ID 0..5) ─────────
         self._aruco_detector = None
         self._apriltag_detector = None
+        self._apriltag_clahe = None
         self._aruco_lock = threading.Lock()
         self._aruco_frames = None
         self._aruco_stop = threading.Event()
@@ -672,10 +726,8 @@ class VisionNode(Node):
             except (AttributeError, cv2.error) as e:
                 self.get_logger().warn(f'OpenCV ArUco unavailable, marker detection disabled: {e}')
             try:
-                aruco = getattr(cv2, 'aruco')
-                at_dict = aruco.getPredefinedDictionary(aruco.DICT_4X4_50)
-                at_params = aruco.DetectorParameters()
-                self._apriltag_detector = aruco.ArucoDetector(at_dict, at_params)
+                self._apriltag_detector = build_apriltag_detector()
+                self._apriltag_clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
             except (AttributeError, cv2.error) as e:
                 self.get_logger().warn(f'OpenCV ArUco 4x4_50 unavailable: {e}')
             self._aruco_pub = self.create_publisher(Int32MultiArray, '/perception/aruco/ids', 10)
@@ -685,6 +737,11 @@ class VisionNode(Node):
                 self._aruco_thread.start()
         else:
             self.get_logger().warn('ArUco/AprilTag detection disabled (no front camera)')
+
+    def _detect_apriltags_on_gray(self, gray):
+        return detect_apriltags_multipass(
+            self._apriltag_detector, self._apriltag_clahe, gray
+        )
 
     def _aruco_loop(self):
         """Background thread: detect ArUco & AprilTag 36h11 markers on front camera halves."""
@@ -707,9 +764,7 @@ class VisionNode(Node):
                     if self._apriltag_detector is not None:
                         at_ids = set()
                         for gray in grays:
-                            _, ids, _ = self._apriltag_detector.detectMarkers(gray)
-                            if ids is not None:
-                                at_ids.update(int(m) for m in ids.flatten() if 0 <= int(m) <= 5)
+                            at_ids.update(self._detect_apriltags_on_gray(gray))
                         if at_ids:
                             at_msg = Int32MultiArray()
                             at_msg.data = sorted(at_ids)
