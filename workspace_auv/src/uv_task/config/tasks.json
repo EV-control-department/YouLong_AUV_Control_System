@@ -162,7 +162,7 @@
         "search_depth": 0.85,
         "pre_wait_s": 1.5,
         "in_place_wait_s": 0.4,
-        "stop_x": 1.2,
+        "stop_x": 1.6,
         "timeout_s": 165.0,
         "min_hits": 3,
         "orange_flag_x": 5.2,

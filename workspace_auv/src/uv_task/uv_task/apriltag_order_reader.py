@@ -464,17 +464,19 @@ class AprilTagOrderReader:
         if self._is_cancelled():
             return False
 
-        # 阶段 3：抵达 stop_x 仍未确认时，小幅度左右扫视兜底
+        # 阶段 3：抵达 stop_x 仍未确认时，锚定安全读牌距离（防滑行过近 <0.6m 导致裁切）并先正对再左右微扫兜底
         cx, cy, _, _ = self._current_pose_xyzyaw()
-        base_yaw = _wrap_deg(math.degrees(math.atan2(self._tag_y - cy, self._tag_x - cx)))
-        for delta in (-self._scan_angle, self._scan_angle, 0.0):
+        scan_x = max(cx, self._tag_x + 1.35)
+        scan_y = self._tag_y
+        base_yaw = _wrap_deg(math.degrees(math.atan2(self._tag_y - scan_y, self._tag_x - scan_x)))
+        for delta in (0.0, -self._scan_angle, self._scan_angle):
             if self._is_cancelled() or time.monotonic() >= deadline:
                 break
             syaw = _wrap_deg(base_yaw + delta)
             try:
                 self._node._send_action_goal(
                     BasicMotion.Goal.SET,
-                    [cx, cy, self._search_depth, syaw],
+                    [scan_x, scan_y, self._search_depth, syaw],
                     'xyzrz',
                     timeout=8.0,
                     quiet=True,
@@ -483,12 +485,13 @@ class AprilTagOrderReader:
             except TypeError:
                 self._node._send_action_goal(
                     BasicMotion.Goal.SET,
-                    [cx, cy, self._search_depth, syaw],
+                    [scan_x, scan_y, self._search_depth, syaw],
                     'xyzrz',
                     timeout=8.0,
                     quiet=True,
                 )
-            wait_end = min(deadline, time.monotonic() + 2.0)
+            hold_s = 3.0 if delta == 0.0 else 2.0
+            wait_end = min(deadline, time.monotonic() + hold_s)
             while time.monotonic() < wait_end and not self._is_cancelled():
                 tid = self._poll_tag_vote()
                 if tid is not None:
