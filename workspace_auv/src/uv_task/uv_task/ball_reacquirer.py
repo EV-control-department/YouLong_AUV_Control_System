@@ -311,7 +311,7 @@ class BallReacquirer:
                     BasicMotion.Goal.SET,
                     [cx, cy, self._align_depth, self._node._cmd_yaw],
                     'z',
-                    timeout=8.0,
+                    timeout=14.0,
                     tolerance=(0.45, 0.45, 0.12, 15.0),
                 )
             except TypeError:
@@ -319,7 +319,7 @@ class BallReacquirer:
                     BasicMotion.Goal.SET,
                     [cx, cy, self._align_depth, self._node._cmd_yaw],
                     'z',
-                    timeout=8.0,
+                    timeout=14.0,
                 )
             if ok_z:
                 self._node._cmd_z = self._align_depth
@@ -362,7 +362,18 @@ class BallReacquirer:
             '[PLACEHOLDER] golf_ball YOLO class not in current weights -> '
             'skipping ball-level visual servoing (aligning by drum center + calibrated magnet offset)'
         )
-        target_xy = getattr(self._node, '_last_align_target_xy', None) if aligned else None
+        partial_xy = getattr(self._node, '_last_align_target_xy', None)
+        partial_frames = int(getattr(self._node, '_last_align_frames', 0) or 0)
+        if aligned:
+            target_xy = partial_xy
+        elif partial_xy is not None and partial_frames >= 5:
+            target_xy = partial_xy
+            self._logger.warn(
+                f'reacquire_ball: align interrupted after {partial_frames} frames, '
+                f'using partial visual target ({partial_xy[0]:.2f}, {partial_xy[1]:.2f})'
+            )
+        else:
+            target_xy = None
         if target_xy is None:
             target_xy = (tx, ty)
             self._logger.warn(
@@ -404,7 +415,7 @@ class BallReacquirer:
                     BasicMotion.Goal.SET,
                     [self._node._cmd_x, self._node._cmd_y, target_z, self._node._cmd_yaw],
                     'z',
-                    timeout=10.0,
+                    timeout=18.0,
                     tolerance=(0.30, 0.30, 0.10, 15.0),
                 )
             except TypeError:
@@ -412,7 +423,7 @@ class BallReacquirer:
                     BasicMotion.Goal.SET,
                     [self._node._cmd_x, self._node._cmd_y, target_z, self._node._cmd_yaw],
                     'z',
-                    timeout=10.0,
+                    timeout=18.0,
                 )
             if ok_z:
                 self._node._cmd_z = target_z

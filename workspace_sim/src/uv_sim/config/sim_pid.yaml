@@ -42,7 +42,7 @@ chassis.pid.pos.x: {kp: 0.60, ki: 0.0, kd: 0.0, i_limit: 0.3}
 chassis.pid.pos.y: {kp: 0.65, ki: 0.0, kd: 0.0, i_limit: 0.2}
 # 位置外环必须纯 P（ki=0.0），避免与 vel.z 积分串联形成 180° 相位滞后极限环振荡；
 # kp=0.40 配合平方根减速曲线与 MAX_VZ_MPS=0.16 / MAX_AZ_MPS2=0.09 防止下潜超调擦底
-chassis.pid.pos.z: {kp: 0.40, ki: 0.0, kd: 0.0, i_limit: 0.2, z_thrust_ff: 0.0}
+chassis.pid.pos.z: {kp: 0.35, ki: 0.0, kd: 0.0, i_limit: 0.2, z_thrust_ff: 0.0}
 chassis.pid.pos.yaw: {kp: 1.10, ki: 0.0, kd: 0.0, i_limit: 20.0}
 
 # yaw 串级的内环；配合阻力前馈、制动增益与积分泄放消除大角转向超调抖动
@@ -52,5 +52,5 @@ chassis.pid.pos.yaw_rate: {kp: 32.0, ki: 1.5, kd: 2.5, i_limit: 15.0}
 # vel.z 单积分 ±600 居中于实测悬停配平 -450（覆盖 -1050..+150）
 chassis.pid.vel.x: {kp: 6000.0, ki: 400.0, kd: 70.0, i_limit: 0.45}
 chassis.pid.vel.y: {kp: 6500.0, ki: 400.0, kd: 70.0, i_limit: 0.45}
-chassis.pid.vel.z: {kp: 11000.0, ki: 600.0, kd: 240.0, i_limit: 1.00, z_thrust_ff: -450.0}
+chassis.pid.vel.z: {kp: 11000.0, ki: 600.0, kd: 380.0, i_limit: 0.60, z_thrust_ff: -450.0}
 chassis.pid.vel.yaw: {kp: 32.0, ki: 1.5, kd: 2.5, i_limit: 15.0}

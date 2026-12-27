@@ -809,6 +809,7 @@ class TaskRunnerNode(Node):
             return ok
         previous=self._indicator_state
         self._last_align_target_xy=None
+        self._last_align_frames=0
         self.set_indicator(INDICATOR_ALIGNING)
         try:
             result=align_down(target,pose,move,hold,cancelled=lambda:self.stopped,
@@ -820,6 +821,7 @@ class TaskRunnerNode(Node):
             ft=result.get('filtered_target_xy')
             if ft and len(ft)==2:
                 self._last_align_target_xy=(float(ft[0]),float(ft[1]))
+            self._last_align_frames=int(result.get('measurement_frames',0) or 0)
             self.get_logger().info(f'Align [{label}]: {result}')
             return result['success']
         finally:self.set_indicator(previous)

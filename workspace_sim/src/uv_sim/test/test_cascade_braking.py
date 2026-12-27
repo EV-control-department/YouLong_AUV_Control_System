@@ -348,3 +348,49 @@ def test_real_vehicle_plant_stability():
     assert xy_over < 0.05, f'real-vehicle XY overshoot too large: {xy_over:.3f}m'
     assert yaw_over < 3.0, f'real-vehicle yaw overshoot too large: {yaw_over:.2f}deg'
     assert final_xy_err < 0.10
+
+
+def _sim_weak_heave_stonefish(z_start: float, z_target: float, duration_s: float = 35.0, dt: float = 1.0 / 60.0):
+    """Weak Stonefish heave model matching 051048/052927 telemetry (a_max ~0.045 down / 0.030 up)."""
+    ctrl = _make_ctrl(True)
+    z = z_start
+    vz = 0.0
+    ctrl.pos.update({'x': 0.0, 'y': 0.0, 'z': z, 'rx': 0.0, 'ry': 0.0, 'rz': 0.0})
+    ctrl.vel.update({'x': 0.0, 'y': 0.0, 'z': vz, 'rx': 0.0, 'ry': 0.0, 'rz': 0.0})
+    ctrl.target_pos.update({'x': 0.0, 'y': 0.0, 'z': z_target, 'rz': 0.0})
+    u_act = -0.36
+    # Neutral hover at fz=-450 -> u_cmd[2,3] = -0.36 -> tz = -0.1296
+    g_neg_buoy = 0.030 * _signed_thrust_sq(0.36)
+    zs = []
+    for _ in range(int(duration_s / dt)):
+        _, _, fz, _ = ctrl.step_position(dt)
+        fz_c = max(-MAX_THRUST_SIL, min(MAX_THRUST_SIL, fz))
+        u_cmd = mix_thruster_forces(0.0, 0.0, fz_c, 0.0, max_thrust=MAX_THRUST_SIL)[2]
+        u_act += (dt / (0.35 + dt)) * (u_cmd - u_act)
+        tz = _signed_thrust_sq(u_act)
+        heave_g = 0.045 if tz >= 0.0 else 0.030
+        az = heave_g * tz + g_neg_buoy - 0.16 * vz - 0.12 * vz * abs(vz)
+        vz += az * dt
+        z += vz * dt
+        ctrl.pos['z'] = z
+        ctrl.vel['z'] = vz
+        zs.append(z)
+    return zs
+
+
+def test_stonefish_weak_heave_z_steps_no_surface_breach():
+    cases = [
+        ('dive 0.0->0.85', 0.0, 0.85),
+        ('dive 0.85->1.15', 0.85, 1.15),
+        ('lift 1.15->0.85', 1.15, 0.85),
+        ('surf 0.85->0.10', 0.85, 0.10),
+    ]
+    print('')
+    for name, z0, zt in cases:
+        zs = _sim_weak_heave_stonefish(z0, zt)
+        sign = 1.0 if zt > z0 else -1.0
+        over = max((z - zt) * sign for z in zs)
+        print(f'  [weak Z {name}] over={over:+.3f}m min={min(zs):.3f}m max={max(zs):.3f}m final={zs[-1]:.3f}m')
+        assert over < 0.06, f'{name} overshoot too large: {over:.3f}m'
+        if zt == 0.10:
+            assert min(zs) >= 0.0, f'surfacing breached water surface: min_z={min(zs):.3f}m'

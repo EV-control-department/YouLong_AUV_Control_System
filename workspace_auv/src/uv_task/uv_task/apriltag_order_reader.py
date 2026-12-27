@@ -346,7 +346,7 @@ class AprilTagOrderReader:
                     })
                 end_yaw = _wrap_deg(math.degrees(math.atan2(0.0, self._tag_x - obs_x)))
                 remaining = max(0.0, deadline - time.monotonic())
-                nav_timeout = max(12.0, min(95.0, remaining - 15.0))
+                nav_timeout = max(12.0, min(130.0, remaining - 15.0))
                 early_tag: list[int | None] = [None]
 
                 def _check_tag() -> bool:

@@ -58,8 +58,8 @@ MAX_YAW_RATE_DEG = 45.0
 #: by ``test/data/thrust_golden.json``.
 A_BRAKE_X_MPS2 = 0.026
 A_BRAKE_Y_MPS2 = 0.022
-A_BRAKE_Z_DOWN_MPS2 = 0.045
-A_BRAKE_Z_UP_MPS2 = 0.055
+A_BRAKE_Z_DOWN_MPS2 = 0.015
+A_BRAKE_Z_UP_MPS2 = 0.018
 A_BRAKE_YAW_DEG_S2 = 18.0
 MAX_AX_ACCEL_MPS2 = 0.35
 MAX_AY_ACCEL_MPS2 = 0.25
@@ -67,8 +67,10 @@ FF_DRAG_X = 2400.0
 FF_DRAG_Y = 3000.0
 FF_DRAG_YAW = 4.0
 BRAKE_GAIN_BOOST_XY = 1.6
+BRAKE_GAIN_BOOST_Z = 1.45
 BRAKE_GAIN_BOOST_YAW = 1.5
 INTEGRAL_BLEED_TAU_S = 0.25
+Z_TRIM_INTEGRAL_BAND = 0.15
 
 
 def _sqrt_controller(err: float, kp: float, a_brake: float, v_max: float) -> float:
@@ -411,12 +413,11 @@ class McuController:
             self._last_vx_cmd = vx_b
             self._last_vy_cmd = vy_b
 
-            # 3) Z outer loop: asymmetric square-root braking + accel ramp
+            # 3) Z outer loop: asymmetric square-root braking + accel-only ramp
             v_max_z = MAX_VZ_DOWN_MPS if ez >= 0.0 else MAX_VZ_UP_MPS
             a_brake_z = A_BRAKE_Z_DOWN_MPS2 if ez >= 0.0 else A_BRAKE_Z_UP_MPS2
             vz_raw = _sqrt_controller(ez, pid_pz.kp, a_brake_z, v_max_z)
-            max_dvz = MAX_AZ_MPS2 * max(0.0, dt)
-            vz_b = self._last_vz_cmd + clamp(vz_raw - self._last_vz_cmd, -max_dvz, max_dvz)
+            vz_b = _slew_accel_only(self._last_vz_cmd, vz_raw, MAX_AZ_MPS2, dt)
             self._last_vz_cmd = vz_b
 
             # 4) Rotate body-frame XY integrators with hull yaw & bleed opposing integrals
@@ -441,6 +442,10 @@ class McuController:
                     pid_vy.integral *= bleed
                 if pid_yaw_rate.integral * eyaw_rate < 0.0:
                     pid_yaw_rate.integral *= bleed
+                if pid_vz.integral * evz < 0.0 and abs(pid_vz.integral) > Z_TRIM_INTEGRAL_BAND:
+                    sign_iz = 1.0 if pid_vz.integral > 0.0 else -1.0
+                    excess = abs(pid_vz.integral) - Z_TRIM_INTEGRAL_BAND
+                    pid_vz.integral = sign_iz * (Z_TRIM_INTEGRAL_BAND + excess * bleed)
 
             # 5) Inner velocity loops + drag feedforward + active braking boost
             prev_ix = pid_vx.integral
@@ -457,6 +462,8 @@ class McuController:
                 cmd_x += (BRAKE_GAIN_BOOST_XY - 1.0) * pid_vx.kp * evx
             if evy * self.vel['y'] < 0.0 and abs(self.vel['y']) > 0.025:
                 cmd_y += (BRAKE_GAIN_BOOST_XY - 1.0) * pid_vy.kp * evy
+            if evz * self.vel['z'] < 0.0 and abs(self.vel['z']) > 0.015:
+                cmd_z += (BRAKE_GAIN_BOOST_Z - 1.0) * pid_vz.kp * evz
             if eyaw_rate * self.vel['rz'] < 0.0 and abs(self.vel['rz']) > 3.0:
                 cmd_rz += (BRAKE_GAIN_BOOST_YAW - 1.0) * pid_yaw_rate.kp * eyaw_rate
 
@@ -493,8 +500,8 @@ class McuController:
             if (
                 (cmd_z > 1000.0 and evz > 0.0)
                 or (cmd_z < -1000.0 and evz < 0.0)
-                or (ez > 0.40 and evz > 0.0 and prev_iz >= 0.0)
-                or (ez < -0.40 and evz < 0.0 and prev_iz <= 0.0)
+                or (ez > 0.12 and evz > 0.0 and prev_iz >= 0.0)
+                or (ez < -0.12 and evz < 0.0 and prev_iz <= 0.0)
             ):
                 pid_vz.integral = prev_iz
             return [fx_out, fy_out, cmd_z, mz_out]
