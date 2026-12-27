@@ -53,6 +53,58 @@ MAX_VZ_UP_MPS = 0.16
 MAX_AZ_MPS2 = 0.09
 MAX_YAW_RATE_DEG = 45.0
 
+#: Cascade 4-DOF braking, acceleration slew, drag feedforward, and anti-windup
+#: constants.  Kept separate from the legacy ``cascade_4dof=False`` path pinned
+#: by ``test/data/thrust_golden.json``.
+A_BRAKE_X_MPS2 = 0.026
+A_BRAKE_Y_MPS2 = 0.022
+A_BRAKE_Z_DOWN_MPS2 = 0.045
+A_BRAKE_Z_UP_MPS2 = 0.055
+A_BRAKE_YAW_DEG_S2 = 18.0
+MAX_AX_ACCEL_MPS2 = 0.35
+MAX_AY_ACCEL_MPS2 = 0.25
+FF_DRAG_X = 2400.0
+FF_DRAG_Y = 3000.0
+FF_DRAG_YAW = 4.0
+BRAKE_GAIN_BOOST_XY = 1.6
+BRAKE_GAIN_BOOST_YAW = 1.5
+INTEGRAL_BLEED_TAU_S = 0.25
+
+
+def _sqrt_controller(err: float, kp: float, a_brake: float, v_max: float) -> float:
+    """C1-continuous proportional + square-root braking velocity command.
+
+    Within ``lin_dist = a_brake / kp^2`` behaves linearly (``kp * err``) for
+    crisp precision holding; beyond it follows ``sqrt(2 * a_brake * ...)`` so
+    the vehicle begins decelerating in time even under weak thrust.
+    """
+    if err == 0.0:
+        return 0.0
+    if kp <= 1e-6 or a_brake <= 1e-6:
+        return clamp(kp * err, -v_max, v_max)
+    abs_err = abs(err)
+    lin_dist = a_brake / (kp * kp)
+    if abs_err <= lin_dist:
+        mag = kp * abs_err
+    else:
+        mag = math.sqrt(2.0 * a_brake * (abs_err - 0.5 * lin_dist))
+    mag = min(v_max, mag)
+    return mag if err > 0.0 else -mag
+
+
+def _slew_accel_only(prev: float, target: float, max_a: float, dt: float) -> float:
+    """Rate-limit speed-up magnitude only; allow instant deceleration or reversal."""
+    if dt <= 0.0 or max_a <= 0.0:
+        return target
+    # Decelerating toward zero or reversing sign -> never delay braking!
+    if target * prev <= 0.0 or abs(target) <= abs(prev):
+        return target
+    max_step = max_a * dt
+    delta = target - prev
+    if abs(delta) <= max_step:
+        return target
+    return prev + (max_step if delta > 0.0 else -max_step)
+
 #: Modes as reported in ``/zit6/state/status.control_level``.
 MODE_NONE = 0
 MODE_POSITION = 1
@@ -82,6 +134,8 @@ class McuController:
         self.vel_ctrl_enabled = False
         self.current_pose_ready = False
         self.last_pid_time = start_time
+        self._last_vx_cmd = 0.0
+        self._last_vy_cmd = 0.0
         self._last_vz_cmd = 0.0
 
         # ARM / heartbeat state.  Starts armed, and stays armed unless the
@@ -274,6 +328,8 @@ class McuController:
                 # streaming SET goals (e.g. 10 Hz visual alignment) do not wipe
                 # inner-loop integrators or trigger D-kick on uncommanded axes.
                 if switching_mode:
+                    self._last_vx_cmd = self.vel['x']
+                    self._last_vy_cmd = self.vel['y']
                     self._last_vz_cmd = 0.0
                     for path in ('chassis.pid.pos.x', 'chassis.pid.pos.y', 'chassis.pid.pos.z',
                                  'chassis.pid.pos.yaw', 'chassis.pid.pos.yaw_rate',
@@ -318,33 +374,119 @@ class McuController:
         yaw_rad = math.radians(yaw)
         cy, sy = math.cos(yaw_rad), math.sin(yaw_rad)
 
-        target_yaw_rate = self.pids['chassis.pid.pos.yaw'].step(eyaw, dt)
-        target_yaw_rate = clamp(target_yaw_rate, -MAX_YAW_RATE_DEG, MAX_YAW_RATE_DEG)
-        eyaw_rate = target_yaw_rate - self.vel['rz']
-        cmd_rz = float(self.pids['chassis.pid.pos.yaw_rate'].step(eyaw_rate, dt))
-
         if self.cascade_4dof:
-            vx_w = clamp(self.pids['chassis.pid.pos.x'].step(ex_w, dt), -MAX_VX_MPS, MAX_VX_MPS)
-            vy_w = clamp(self.pids['chassis.pid.pos.y'].step(ey_w, dt), -MAX_VY_MPS, MAX_VY_MPS)
-            vz_raw = clamp(
-                self.pids['chassis.pid.pos.z'].step(ez, dt),
-                -MAX_VZ_UP_MPS,
-                MAX_VZ_DOWN_MPS,
+            pid_px = self.pids['chassis.pid.pos.x']
+            pid_py = self.pids['chassis.pid.pos.y']
+            pid_pz = self.pids['chassis.pid.pos.z']
+            pid_pyaw = self.pids['chassis.pid.pos.yaw']
+            pid_vx = self.pids['chassis.pid.vel.x']
+            pid_vy = self.pids['chassis.pid.vel.y']
+            pid_vz = self.pids['chassis.pid.vel.z']
+            pid_yaw_rate = self.pids['chassis.pid.pos.yaw_rate']
+
+            # 1) Yaw outer loop: square-root braking curve
+            target_yaw_rate = _sqrt_controller(
+                eyaw, pid_pyaw.kp, A_BRAKE_YAW_DEG_S2, MAX_YAW_RATE_DEG
             )
+            eyaw_rate = target_yaw_rate - self.vel['rz']
+
+            # 2) 2D vectorized XY outer loop in body frame
+            ex_b = cy * ex_w + sy * ey_w
+            ey_b = -sy * ex_w + cy * ey_w
+            dist_xy = math.hypot(ex_b, ey_b)
+            if dist_xy > 1e-6:
+                ux = ex_b / dist_xy
+                uy = ey_b / dist_xy
+                kp_dir = math.hypot(ux * pid_px.kp, uy * pid_py.kp)
+                vmax_dir = 1.0 / math.hypot(ux / MAX_VX_MPS, uy / MAX_VY_MPS)
+                abrake_dir = 1.0 / math.hypot(ux / A_BRAKE_X_MPS2, uy / A_BRAKE_Y_MPS2)
+                v_mag = _sqrt_controller(dist_xy, kp_dir, abrake_dir, vmax_dir)
+                vx_raw = v_mag * ux
+                vy_raw = v_mag * uy
+            else:
+                vx_raw = 0.0
+                vy_raw = 0.0
+            vx_b = _slew_accel_only(self._last_vx_cmd, vx_raw, MAX_AX_ACCEL_MPS2, dt)
+            vy_b = _slew_accel_only(self._last_vy_cmd, vy_raw, MAX_AY_ACCEL_MPS2, dt)
+            self._last_vx_cmd = vx_b
+            self._last_vy_cmd = vy_b
+
+            # 3) Z outer loop: asymmetric square-root braking + accel ramp
+            v_max_z = MAX_VZ_DOWN_MPS if ez >= 0.0 else MAX_VZ_UP_MPS
+            a_brake_z = A_BRAKE_Z_DOWN_MPS2 if ez >= 0.0 else A_BRAKE_Z_UP_MPS2
+            vz_raw = _sqrt_controller(ez, pid_pz.kp, a_brake_z, v_max_z)
             max_dvz = MAX_AZ_MPS2 * max(0.0, dt)
             vz_b = self._last_vz_cmd + clamp(vz_raw - self._last_vz_cmd, -max_dvz, max_dvz)
             self._last_vz_cmd = vz_b
 
-            # Rotate world target velocity to body frame (R_ZYX^T for yaw)
-            vx_b = cy * vx_w + sy * vy_w
-            vy_b = -sy * vx_w + cy * vy_w
+            # 4) Rotate body-frame XY integrators with hull yaw & bleed opposing integrals
+            if dt > 0.0:
+                dpsi = -math.radians(self.vel['rz'] * dt)
+                if dpsi != 0.0:
+                    cd, sd = math.cos(dpsi), math.sin(dpsi)
+                    ix_old = pid_vx.integral
+                    iy_old = pid_vy.integral
+                    pid_vx.integral = clamp(cd * ix_old - sd * iy_old, -pid_vx.i_limit, pid_vx.i_limit)
+                    pid_vy.integral = clamp(sd * ix_old + cd * iy_old, -pid_vy.i_limit, pid_vy.i_limit)
 
-            cmd_x = float(self.pids['chassis.pid.vel.x'].step(vx_b - self.vel['x'], dt))
-            cmd_y = float(self.pids['chassis.pid.vel.y'].step(vy_b - self.vel['y'], dt))
-            pid_vz = self.pids['chassis.pid.vel.z']
+            evx = vx_b - self.vel['x']
+            evy = vy_b - self.vel['y']
             evz = vz_b - self.vel['z']
+
+            if dt > 0.0 and INTEGRAL_BLEED_TAU_S > 0.0:
+                bleed = math.exp(-dt / INTEGRAL_BLEED_TAU_S)
+                if pid_vx.integral * evx < 0.0:
+                    pid_vx.integral *= bleed
+                if pid_vy.integral * evy < 0.0:
+                    pid_vy.integral *= bleed
+                if pid_yaw_rate.integral * eyaw_rate < 0.0:
+                    pid_yaw_rate.integral *= bleed
+
+            # 5) Inner velocity loops + drag feedforward + active braking boost
+            prev_ix = pid_vx.integral
+            prev_iy = pid_vy.integral
             prev_iz = pid_vz.integral
+            prev_iyaw = pid_yaw_rate.integral
+
+            cmd_x = float(pid_vx.step(evx, dt)) + FF_DRAG_X * vx_b
+            cmd_y = float(pid_vy.step(evy, dt)) + FF_DRAG_Y * vy_b
             cmd_z = float(pid_vz.step(evz, dt))
+            cmd_rz = float(pid_yaw_rate.step(eyaw_rate, dt)) + FF_DRAG_YAW * target_yaw_rate
+
+            if evx * self.vel['x'] < 0.0 and abs(self.vel['x']) > 0.025:
+                cmd_x += (BRAKE_GAIN_BOOST_XY - 1.0) * pid_vx.kp * evx
+            if evy * self.vel['y'] < 0.0 and abs(self.vel['y']) > 0.025:
+                cmd_y += (BRAKE_GAIN_BOOST_XY - 1.0) * pid_vy.kp * evy
+            if eyaw_rate * self.vel['rz'] < 0.0 and abs(self.vel['rz']) > 3.0:
+                cmd_rz += (BRAKE_GAIN_BOOST_YAW - 1.0) * pid_yaw_rate.kp * eyaw_rate
+
+            # 6) Priority-preserving horizontal thrust allocator (|fx| + |fy| + |mz| <= 1000)
+            if (abs(cmd_x) + abs(cmd_y)) < 200.0:
+                mz_cap = 1000.0
+            elif abs(eyaw) > 12.0:
+                mz_cap = 700.0
+            else:
+                mz_cap = 500.0
+            mz_out = clamp(cmd_rz, -mz_cap, mz_cap)
+            rem = max(0.0, 1000.0 - abs(mz_out))
+            xy_sum = abs(cmd_x) + abs(cmd_y)
+            if xy_sum > rem and xy_sum > 1e-6:
+                scale = rem / xy_sum
+                fx_out = cmd_x * scale
+                fy_out = cmd_y * scale
+                xy_saturated = True
+            else:
+                fx_out = cmd_x
+                fy_out = cmd_y
+                xy_saturated = False
+
+            # 7) Conditional anti-windup
+            if (xy_saturated or abs(cmd_x) > 1000.0) and (cmd_x * evx > 0.0):
+                pid_vx.integral = prev_ix
+            if (xy_saturated or abs(cmd_y) > 1000.0) and (cmd_y * evy > 0.0):
+                pid_vy.integral = prev_iy
+            if abs(cmd_rz) > mz_cap and (cmd_rz * eyaw_rate > 0.0):
+                pid_yaw_rate.integral = prev_iyaw
             # Anti-windup: freeze vel.z integrator when thrust saturates in the same
             # direction OR during a large Z step transient (never block unwinding
             # opposite-sign pre-drop integral back toward zero).
@@ -355,7 +497,12 @@ class McuController:
                 or (ez < -0.40 and evz < 0.0 and prev_iz <= 0.0)
             ):
                 pid_vz.integral = prev_iz
-            return [cmd_x, cmd_y, cmd_z, cmd_rz]
+            return [fx_out, fy_out, cmd_z, mz_out]
+
+        target_yaw_rate = self.pids['chassis.pid.pos.yaw'].step(eyaw, dt)
+        target_yaw_rate = clamp(target_yaw_rate, -MAX_YAW_RATE_DEG, MAX_YAW_RATE_DEG)
+        eyaw_rate = target_yaw_rate - self.vel['rz']
+        cmd_rz = float(self.pids['chassis.pid.pos.yaw_rate'].step(eyaw_rate, dt))
 
         ex_body = cy * ex_w + sy * ey_w
         ey_body = -sy * ex_w + cy * ey_w
