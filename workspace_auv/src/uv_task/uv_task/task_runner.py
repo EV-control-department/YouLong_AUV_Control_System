@@ -2235,6 +2235,24 @@ class TaskRunnerNode(Node):
                     cy = float(cur[1]) if cur is not None else float(self._cmd_y)
                     bdist = math.hypot(bx - cx, by - cy)
                     if bdist > 0.35 and bdist <= 8.0:
+                        # Clamp tracked blue drum target inside pool walls (margin=0.65m) to prevent south-wall pins
+                        corners = (
+                            self.map_to_odom(0.0, -12.5)[:2],
+                            self.map_to_odom(50.0, -12.5)[:2],
+                            self.map_to_odom(0.0, 12.5)[:2],
+                            self.map_to_odom(50.0, 12.5)[:2],
+                        )
+                        xs_c = [c[0] for c in corners]
+                        ys_c = [c[1] for c in corners]
+                        margin = 0.65
+                        if min(xs_c) + margin < max(xs_c) - margin and min(ys_c) + margin < max(ys_c) - margin:
+                            bx_c = max(min(xs_c) + margin, min(max(xs_c) - margin, bx))
+                            by_c = max(min(ys_c) + margin, min(max(ys_c) - margin, by))
+                            if bx_c != bx or by_c != by:
+                                self.get_logger().warn(
+                                    f'drop_beacon: clamped tracked blue WTRAVEL ({bx:.2f},{by:.2f}) -> ({bx_c:.2f},{by_c:.2f}) inside pool wall margin'
+                                )
+                                bx, by = bx_c, by_c
                         bz = float(down_search_depth) if down_search_depth is not None else float(self._cmd_z)
                         byaw = (math.degrees(math.atan2(by - cy, bx - cx)) + 180.0) % 360.0 - 180.0
                         self.get_logger().info(
@@ -2246,7 +2264,8 @@ class TaskRunnerNode(Node):
                                 BasicMotion.Goal.SET,
                                 [self._cmd_x, self._cmd_y, bz, self._cmd_yaw],
                                 'z',
-                                timeout=25.0,
+                                timeout=15.0,
+                                tolerance=(0.35, 0.35, 0.15, 15.0),
                             )
                             if ok_z:
                                 self._cmd_z = bz
@@ -2254,7 +2273,8 @@ class TaskRunnerNode(Node):
                             BasicMotion.Goal.WTRAVEL,
                             [bx, by, self._cmd_z, byaw],
                             'xyzrz',
-                            timeout=35.0,
+                            timeout=22.0,
+                            tolerance=(0.35, 0.35, 0.15, 15.0),
                         )
                         if ok_b:
                             self._cmd_x, self._cmd_y, self._cmd_yaw = bx, by, byaw

@@ -102,18 +102,24 @@ class SurfacingZone:
         if callable(set_ind):
             set_ind('transit')
 
-        # 1. 调至安全巡航深度
-        cur_x, cur_y, _, cur_yaw = self._current_pose_xyzyaw()
-        self._logger.info(f'SurfacingZone: setting transit_depth -> z={self._transit_depth:.2f}m')
-        ok, msg = self._node._send_action_goal(
-            BasicMotion.Goal.SET,
-            [cur_x, cur_y, self._transit_depth, cur_yaw],
-            'z',
-            timeout=self._depth_timeout,
-        )
-        if not ok:
-            self._logger.error(f'SurfacingZone: transit depth failed: {msg}')
-            return False
+        # 1. 调至安全巡航深度（若走 FieldNavigator 且深度差 <= 0.35m，跳过原地等深直接边飞边调）
+        cur_x, cur_y, cur_z, cur_yaw = self._current_pose_xyzyaw()
+        if (not self._use_field_nav) or abs(cur_z - self._transit_depth) > 0.35:
+            self._logger.info(f'SurfacingZone: setting transit_depth -> z={self._transit_depth:.2f}m')
+            ok, msg = self._node._send_action_goal(
+                BasicMotion.Goal.SET,
+                [cur_x, cur_y, self._transit_depth, cur_yaw],
+                'z',
+                timeout=self._depth_timeout,
+            )
+            if not ok:
+                self._logger.error(f'SurfacingZone: transit depth failed: {msg}')
+                return False
+        else:
+            self._logger.info(
+                f'SurfacingZone: skipping idle pre-transit depth SET '
+                f'(z={cur_z:.2f} -> {self._transit_depth:.2f}m during FieldNavigator climb)'
+            )
         self._node._cmd_z = self._transit_depth
 
         if self._is_cancelled():

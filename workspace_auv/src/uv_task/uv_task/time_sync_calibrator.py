@@ -394,17 +394,31 @@ class TimeSyncCalibrator:
             for yaw_cmd in sweep_targets:
                 if self._is_cancelled():
                     break
-                ok_y, msg_y = self._node._send_action_goal(
-                    BasicMotion.Goal.SET,
-                    [
-                        float(getattr(self._node, '_cmd_x', 0.0)),
-                        float(getattr(self._node, '_cmd_y', 0.0)),
-                        safe_z,
-                        yaw_cmd,
-                    ],
-                    'zrz',
-                    timeout=self._yaw_step_timeout,
-                )
+                try:
+                    ok_y, msg_y = self._node._send_action_goal(
+                        BasicMotion.Goal.SET,
+                        [
+                            float(getattr(self._node, '_cmd_x', 0.0)),
+                            float(getattr(self._node, '_cmd_y', 0.0)),
+                            safe_z,
+                            yaw_cmd,
+                        ],
+                        'zrz',
+                        timeout=self._yaw_step_timeout,
+                        tolerance=(0.50, 0.50, 0.15, 3.0),
+                    )
+                except TypeError:
+                    ok_y, msg_y = self._node._send_action_goal(
+                        BasicMotion.Goal.SET,
+                        [
+                            float(getattr(self._node, '_cmd_x', 0.0)),
+                            float(getattr(self._node, '_cmd_y', 0.0)),
+                            safe_z,
+                            yaw_cmd,
+                        ],
+                        'zrz',
+                        timeout=self._yaw_step_timeout,
+                    )
                 if ok_y:
                     self._node._cmd_yaw = yaw_cmd
                 else:

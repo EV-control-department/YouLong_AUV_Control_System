@@ -536,12 +536,21 @@ class FieldNavigator:
                         self._logger.info(
                             f'FieldNavigator: aligning end_yaw -> {self._end_yaw_deg:.1f}°'
                         )
-                        self._node._send_action_goal(
-                            BasicMotion.Goal.SET,
-                            [goal_xy[0], goal_xy[1], fixed_z, self._end_yaw_deg],
-                            'rz',
-                            timeout=self._end_yaw_timeout_s,
-                        )
+                        try:
+                            self._node._send_action_goal(
+                                BasicMotion.Goal.SET,
+                                [goal_xy[0], goal_xy[1], fixed_z, self._end_yaw_deg],
+                                'rz',
+                                timeout=self._end_yaw_timeout_s,
+                                tolerance=(0.45, 0.45, 0.15, 10.0),
+                            )
+                        except TypeError:
+                            self._node._send_action_goal(
+                                BasicMotion.Goal.SET,
+                                [goal_xy[0], goal_xy[1], fixed_z, self._end_yaw_deg],
+                                'rz',
+                                timeout=self._end_yaw_timeout_s,
+                            )
                         self._node._cmd_yaw = self._end_yaw_deg
                     return True
                 elapsed = self._clock() - tick

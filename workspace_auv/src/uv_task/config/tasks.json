@@ -545,7 +545,7 @@
       "name": "reacquire_ball",
       "params": {
         "transit_depth": 0.85,
-        "align_depth": 0.7,
+        "align_depth": 0.55,
         "hover_depth": 0.95,
         "align_class_id": -1,
         "fallback_class_id": 4,

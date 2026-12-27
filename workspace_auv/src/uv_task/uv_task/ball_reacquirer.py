@@ -306,12 +306,21 @@ class BallReacquirer:
         cy = float(cur[1]) if cur is not None else float(self._node._cmd_y)
         self._node._cmd_x, self._node._cmd_y = cx, cy
         if abs(self._align_depth - self._node._cmd_z) > 0.03:
-            ok_z, msg_z = self._node._send_action_goal(
-                BasicMotion.Goal.SET,
-                [cx, cy, self._align_depth, self._node._cmd_yaw],
-                'z',
-                timeout=8.0,
-            )
+            try:
+                ok_z, msg_z = self._node._send_action_goal(
+                    BasicMotion.Goal.SET,
+                    [cx, cy, self._align_depth, self._node._cmd_yaw],
+                    'z',
+                    timeout=8.0,
+                    tolerance=(0.45, 0.45, 0.12, 15.0),
+                )
+            except TypeError:
+                ok_z, msg_z = self._node._send_action_goal(
+                    BasicMotion.Goal.SET,
+                    [cx, cy, self._align_depth, self._node._cmd_yaw],
+                    'z',
+                    timeout=8.0,
+                )
             if ok_z:
                 self._node._cmd_z = self._align_depth
             else:
@@ -390,12 +399,21 @@ class BallReacquirer:
         else:
             self._logger.warn(f'reacquire_ball: magnet-align XY SET failed: {msg_xy}')
         if abs(target_z - self._node._cmd_z) > 0.03 and not self._is_cancelled():
-            ok_z, msg_z = self._node._send_action_goal(
-                BasicMotion.Goal.SET,
-                [self._node._cmd_x, self._node._cmd_y, target_z, self._node._cmd_yaw],
-                'z',
-                timeout=10.0,
-            )
+            try:
+                ok_z, msg_z = self._node._send_action_goal(
+                    BasicMotion.Goal.SET,
+                    [self._node._cmd_x, self._node._cmd_y, target_z, self._node._cmd_yaw],
+                    'z',
+                    timeout=10.0,
+                    tolerance=(0.30, 0.30, 0.10, 15.0),
+                )
+            except TypeError:
+                ok_z, msg_z = self._node._send_action_goal(
+                    BasicMotion.Goal.SET,
+                    [self._node._cmd_x, self._node._cmd_y, target_z, self._node._cmd_yaw],
+                    'z',
+                    timeout=10.0,
+                )
             if ok_z:
                 self._node._cmd_z = target_z
             else:

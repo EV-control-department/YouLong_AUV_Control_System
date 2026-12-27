@@ -305,6 +305,88 @@ def test_flare_bumper_signed_fwd_and_near_flare_gate_blocks_false_stall():
     assert not any('physical contact confirmed' in m for m in logs)
 
 
+def test_surfacing_zone_skips_idle_depth_set_with_field_nav(monkeypatch):
+    from uv_task import surfacing_zone as sz_mod
+    from uv_task.surfacing_zone import SurfacingZone
+
+    calls = []
+
+    class _FakeNav:
+        def __init__(self, *_a, **_kw):
+            pass
+
+        def execute(self):
+            return True
+
+        def destroy(self):
+            pass
+
+    monkeypatch.setattr(sz_mod, 'FieldNavigator', _FakeNav)
+
+    node = SimpleNamespace(
+        _robot_pose=(20.0, -8.0, 0.95, 0.0, 0.0, 0.0),
+        _cmd_x=20.0, _cmd_y=-8.0, _cmd_z=0.95, _cmd_yaw=0.0,
+        stopped=False,
+        get_logger=lambda: _DummyLogger(),
+        _send_action_goal=lambda gt, tgt, ax, **_kw: (calls.append((gt, list(tgt), str(ax))) or True, 'ok'),
+    )
+    sz = SurfacingZone(
+        node,
+        {'target_x': 6.0, 'target_y': -20.0, 'transit_depth': 0.85, 'surface_depth': 0.1, 'use_field_nav': True},
+        clock=(lambda t=[0.0]: (t.__setitem__(0, t[0] + 1.0) or t[0])),
+        sleep=lambda _dt: None,
+    )
+    assert sz.execute() is True
+    # No pre-transit 'z' SET toward 0.85m; first 'z' SET is the surfacing command toward 0.1m
+    z_calls = [c for c in calls if c[2] == 'z']
+    assert z_calls and abs(z_calls[0][1][2] - 0.1) < 1e-6
+
+
+def test_ball_reacquirer_passes_relaxed_tolerance_on_hover_depth_set(monkeypatch):
+    from uv_task import ball_reacquirer as br_mod
+    from uv_task.ball_reacquirer import BallReacquirer
+
+    calls = []
+
+    class _FakeNav:
+        def __init__(self, *_a, **_kw):
+            pass
+
+        def execute(self):
+            return True
+
+        def destroy(self):
+            pass
+
+    monkeypatch.setattr(br_mod, 'FieldNavigator', _FakeNav)
+
+    def send(gt, tgt, ax, timeout=0.0, quiet=False, tolerance=None):
+        calls.append((gt, list(tgt), str(ax), tuple(tolerance) if tolerance is not None else None))
+        return True, 'ok'
+
+    node = SimpleNamespace(
+        _robot_pose=(21.0, -8.0, 0.85, 0.0, 0.0, 0.0),
+        _cmd_x=21.0, _cmd_y=-8.0, _cmd_z=0.85, _cmd_yaw=0.0,
+        _last_align_target_xy=(21.0, -8.0),
+        mission_state={'dropped_ball_odom': [21.0, -8.0], 'dropped_drum_odom': [21.0, -8.0], 'dropped_drum_color': 'blue'},
+        stopped=False,
+        get_logger=lambda: _DummyLogger(),
+        _send_action_goal=send,
+        _align_to_class=lambda *_a, **_kw: True,
+        set_servo=lambda *_a, **_kw: None,
+        update_mission_state=lambda **_kw: None,
+    )
+    br = BallReacquirer(
+        node,
+        {'transit_depth': 0.85, 'align_depth': 0.55, 'hover_depth': 0.95, 'use_field_nav': True, 'actuate_servo': False, 'pre_align_settle_s': 0.0, 'hold_after_align_s': 0.0},
+    )
+    assert br.execute() is True
+    z_calls = [c for c in calls if c[2] == 'z']
+    assert len(z_calls) >= 2
+    assert z_calls[0][3] == (0.45, 0.45, 0.12, 15.0)
+    assert z_calls[-1][3] == (0.30, 0.30, 0.10, 15.0)
+
+
 class _FakeGateNode:
     def __init__(self, start_x=9.5, start_y=-4.0):
         self._robot_pose = [start_x, start_y, 0.85, 0.0]
