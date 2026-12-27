@@ -85,3 +85,17 @@ __MACOSX/
 # SAUVC 2027 local Mac import and Stonefish preview workspace
 /sauvc_2027_mac_import/
 /visualization/sauvc_2027_v020/
+
+# ROS 2 Foxy Docker build/install/log artifacts
+workspace_auv/build_foxy/
+workspace_auv/install_foxy/
+workspace_auv/log_foxy/
+workspace_sim/build_foxy/
+workspace_sim/install_foxy/
+workspace_sim/log_foxy/
+
+# TensorRT engine caches (platform-specific)
+*.engine
+
+# Local non-source assets (weights, CAD, PDFs, motion ident, legacy logs)
+/local_assets/

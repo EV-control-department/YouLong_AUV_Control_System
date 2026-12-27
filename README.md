@@ -26,16 +26,25 @@ YouLong_AUV_Control_System/
 │       ├── uv_control/     # 运动控制
 │       ├── uv_hm/          # 硬件管理
 │       ├── uv_perception/  # 感知
+│       ├── uv_dvl_mitigation/ # 视觉-DVL 故障抑制
 │       ├── uv_nav/         # 导航
-│       ├── uv_task/        # 任务执行
+│       ├── uv_task/        # 任务执行（config/tasks.json）
+│       ├── uv_agent/       # 可选视觉大模型 Agent 层
+│       ├── uv_mapping/     # 线激光建图
 │       ├── uv_bringup/     # 启动文件
 │       ├── uv_msgs/        # 自定义消息格式
-│       └── zit6_interfaces/# ZIT6 协议定义
+│       ├── zit6_interfaces/# ZIT6 协议定义
+│       └── datas/          # 历史内置模型权重
 ├── workspace_sim/        # 仿真覆盖层（依赖 workspace_auv）
 │   └── src/
-│       └── stonefish_ros2/ # Stonefish 仿真器
-├── docs/          # 设计文档
-└── datas/         # 模型权重、标定数据、参数
+│       ├── stonefish_ros2/ # Stonefish 仿真器
+│       ├── uv_sim/         # 仿真桥接与水下光学/DVL 降级节点
+│       └── uv_sim_bringup/ # 仿真启动预设
+├── docs/                 # 设计文档（含 tasks_json_and_pool_debug_guide.md）
+├── scripts/              # 契约校验、deploy.sh 部署与 benchmark 脚本
+├── visualization/        # Workbench 监控与可视化工具
+├── youlong/              # 运行日志与实验记录
+└── local_assets/         # 本地非源码资产（已 gitignore：权重/CAD/PDF/辨识数据/旧日志）
 ```
 
 ## 构建与运行

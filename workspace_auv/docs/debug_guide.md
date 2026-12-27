@@ -344,6 +344,7 @@ task_runner 有详细的 INFO 日志，包括每个任务的执行状态和结�
 
 > `task_map` 是任务名真值来源；本表与它不一致时以 `task_runner.py` 为准。
 > task_runner 的 ROS 参数见 `docs/node_parameters.md`。
+> SAUVC 2027 全部 9 个竞赛任务的 `tasks.json` 全参数详解、实机小池三层安全围栏标定及 `/task/run` 分段调试 JSON 模板，见 [tasks_json_and_pool_debug_guide.md](../../docs/tasks_json_and_pool_debug_guide.md)。
 
 ## 网络/通信调试
 
