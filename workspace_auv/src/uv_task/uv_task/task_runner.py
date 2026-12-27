@@ -2039,6 +2039,22 @@ class TaskRunnerNode(Node):
         )
         return (ox, oy, oz, best_q)
 
+    def _clamp_xy_inside_pool(self, x: float, y: float, margin: float = 0.85) -> tuple:
+        """Clamp an odom-frame (x, y) point inside the 50m x 25m pool walls with safety margin."""
+        corners = (
+            self.map_to_odom(0.0, -12.5)[:2],
+            self.map_to_odom(50.0, -12.5)[:2],
+            self.map_to_odom(0.0, 12.5)[:2],
+            self.map_to_odom(50.0, 12.5)[:2],
+        )
+        xs_c = [c[0] for c in corners]
+        ys_c = [c[1] for c in corners]
+        if min(xs_c) + margin < max(xs_c) - margin and min(ys_c) + margin < max(ys_c) - margin:
+            cx = max(min(xs_c) + margin, min(max(xs_c) - margin, float(x)))
+            cy = max(min(ys_c) + margin, min(max(ys_c) - margin, float(y)))
+            return (cx, cy)
+        return (float(x), float(y))
+
     def _drum_line_y_scan(
         self,
         *,
@@ -2082,19 +2098,20 @@ class TaskRunnerNode(Node):
 
         if anchor is not None:
             ax, ay, _, aq = anchor
+            ax, ay = self._clamp_xy_inside_pool(ax, ay, margin=0.85)
             self.get_logger().info(
-                f'🎯 Drum-line scan: WTRAVEL to red drum anchor '
+                f'🎯 Drum-line scan: SET xyz to red drum anchor '
                 f'odom=({ax:.2f}, {ay:.2f}, q={aq:.2f}) at z={self._cmd_z:.2f}m'
             )
-            ayaw = (math.degrees(math.atan2(ay - cy, ax - cx)) + 180.0) % 360.0 - 180.0
             ok_a, _ = self._send_action_goal(
-                BasicMotion.Goal.WTRAVEL,
-                [ax, ay, self._cmd_z, ayaw],
-                'xyzrz',
-                timeout=35.0,
+                BasicMotion.Goal.SET,
+                [ax, ay, self._cmd_z, self._cmd_yaw],
+                'xyz',
+                timeout=25.0,
+                tolerance=(0.35, 0.35, 0.15, 15.0),
             )
             if ok_a:
-                self._cmd_x, self._cmd_y, self._cmd_yaw = ax, ay, ayaw
+                self._cmd_x, self._cmd_y = ax, ay
         else:
             ax, ay = cx, cy
 
@@ -2118,7 +2135,11 @@ class TaskRunnerNode(Node):
         else:
             first_sign = -1.0
 
-        targets_y = [ay + first_sign * span_m, ay - first_sign * span_m]
+        raw_ty0 = ay + first_sign * span_m
+        raw_ty1 = ay - first_sign * span_m
+        _, ty0 = self._clamp_xy_inside_pool(ax, raw_ty0, margin=0.85)
+        _, ty1 = self._clamp_xy_inside_pool(ax, raw_ty1, margin=0.85)
+        targets_y = [ty0, ty1]
         deadline = time.monotonic() + max(5.0, float(timeout_s))
         hits = 0
         min_hits = max(1, int(min_hits))
@@ -2236,28 +2257,16 @@ class TaskRunnerNode(Node):
                     bdist = math.hypot(bx - cx, by - cy)
                     if bdist > 0.35 and bdist <= 8.0:
                         # Clamp tracked blue drum target inside pool walls (margin=0.65m) to prevent south-wall pins
-                        corners = (
-                            self.map_to_odom(0.0, -12.5)[:2],
-                            self.map_to_odom(50.0, -12.5)[:2],
-                            self.map_to_odom(0.0, 12.5)[:2],
-                            self.map_to_odom(50.0, 12.5)[:2],
-                        )
-                        xs_c = [c[0] for c in corners]
-                        ys_c = [c[1] for c in corners]
-                        margin = 0.65
-                        if min(xs_c) + margin < max(xs_c) - margin and min(ys_c) + margin < max(ys_c) - margin:
-                            bx_c = max(min(xs_c) + margin, min(max(xs_c) - margin, bx))
-                            by_c = max(min(ys_c) + margin, min(max(ys_c) - margin, by))
-                            if bx_c != bx or by_c != by:
-                                self.get_logger().warn(
-                                    f'drop_beacon: clamped tracked blue WTRAVEL ({bx:.2f},{by:.2f}) -> ({bx_c:.2f},{by_c:.2f}) inside pool wall margin'
-                                )
-                                bx, by = bx_c, by_c
+                        bx_c, by_c = self._clamp_xy_inside_pool(bx, by, margin=0.65)
+                        if bx_c != bx or by_c != by:
+                            self.get_logger().warn(
+                                f'drop_beacon: clamped tracked blue target ({bx:.2f},{by:.2f}) -> ({bx_c:.2f},{by_c:.2f}) inside pool wall margin'
+                            )
+                            bx, by = bx_c, by_c
                         bz = float(down_search_depth) if down_search_depth is not None else float(self._cmd_z)
-                        byaw = (math.degrees(math.atan2(by - cy, bx - cx)) + 180.0) % 360.0 - 180.0
                         self.get_logger().info(
-                            f'🎯 drop_beacon: direct WTRAVEL to tracked blue drum '
-                            f'odom=({bx:.2f}, {by:.2f}, q={bq:.2f}, dist={bdist:.2f}m) at z={bz:.2f}m'
+                            f'🎯 drop_beacon: direct SET xyz to tracked blue drum '
+                            f'odom=({bx:.2f}, {by:.2f}, q={bq:.2f}, dist={bdist:.2f}m) at z={bz:.2f}m (no yaw turn)'
                         )
                         if abs(bz - self._cmd_z) > 0.03:
                             ok_z, _ = self._send_action_goal(
@@ -2270,17 +2279,17 @@ class TaskRunnerNode(Node):
                             if ok_z:
                                 self._cmd_z = bz
                         ok_b, msg_b = self._send_action_goal(
-                            BasicMotion.Goal.WTRAVEL,
-                            [bx, by, self._cmd_z, byaw],
-                            'xyzrz',
-                            timeout=22.0,
+                            BasicMotion.Goal.SET,
+                            [bx, by, self._cmd_z, self._cmd_yaw],
+                            'xyz',
+                            timeout=max(18.0, min(35.0, bdist * 9.0 + 6.0)),
                             tolerance=(0.35, 0.35, 0.15, 15.0),
                         )
                         if ok_b:
-                            self._cmd_x, self._cmd_y, self._cmd_yaw = bx, by, byaw
+                            self._cmd_x, self._cmd_y = bx, by
                         else:
                             self.get_logger().warn(
-                                f'drop_beacon: direct WTRAVEL to tracked blue drum failed: {msg_b}'
+                                f'drop_beacon: direct SET xyz to tracked blue drum failed: {msg_b}'
                             )
                         aligned = self._align_to_class(
                             align_cid, f'drop target direct tracked blue (cid={align_cid})'
