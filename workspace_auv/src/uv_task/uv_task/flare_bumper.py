@@ -644,15 +644,47 @@ class FlareBumper:
             )
         return None
 
+    def _clamp_inside_pool(self, x: float, y: float, margin: float = 0.85) -> tuple[float, float]:
+        bounds = (
+            self._field_tracker._effective_bounds_xy()
+            if self._field_tracker is not None
+            else None
+        )
+        if bounds is not None:
+            bxmin, bxmax, bymin, bymax = bounds
+            if bxmin + margin < bxmax - margin and bymin + margin < bymax - margin:
+                return (
+                    max(bxmin + margin, min(bxmax - margin, x)),
+                    max(bymin + margin, min(bymax - margin, y)),
+                )
+        return x, y
+
     def _set_depth(self, target_z: float) -> bool:
         cur_x, cur_y, _, cur_yaw = self._current_pose_xyzyaw()
+        hold_x, hold_y = self._clamp_inside_pool(cur_x, cur_y, margin=0.95)
+        axes = 'xyz' if (hold_x != cur_x or hold_y != cur_y) else 'z'
+        if axes == 'xyz':
+            self._logger.warn(
+                f'FlareBumper[{self._flare_color}]: pulling off pool wall ({cur_x:.2f},{cur_y:.2f}) -> '
+                f'({hold_x:.2f},{hold_y:.2f}) while setting depth z={target_z:.2f}m'
+            )
         self._logger.info(f'FlareBumper[{self._flare_color}]: setting bump_depth -> z={target_z:.2f}m')
-        ok, msg = self._node._send_action_goal(
-            BasicMotion.Goal.SET,
-            [cur_x, cur_y, target_z, cur_yaw],
-            'z',
-            timeout=self._depth_timeout,
-        )
+        eff_timeout = min(float(self._depth_timeout), 25.0)
+        try:
+            ok, msg = self._node._send_action_goal(
+                BasicMotion.Goal.SET,
+                [hold_x, hold_y, target_z, cur_yaw],
+                axes,
+                timeout=eff_timeout,
+                tolerance=(0.45, 0.45, 0.12, 15.0),
+            )
+        except TypeError:
+            ok, msg = self._node._send_action_goal(
+                BasicMotion.Goal.SET,
+                [hold_x, hold_y, target_z, cur_yaw],
+                axes,
+                timeout=eff_timeout,
+            )
         if not ok:
             self._logger.error(f'FlareBumper[{self._flare_color}]: set depth failed: {msg}')
             return False
@@ -1303,7 +1335,7 @@ class FlareBumper:
                     if (self._align_while_moving and attempt == 1)
                     else None
                 )
-                if fast_meas is not None and abs(_angle_diff_deg(fast_meas[0], cur_yaw_now)) <= 12.0:
+                if fast_meas is not None and abs(_angle_diff_deg(fast_meas[0], cur_yaw_now)) <= 18.0:
                     aligned_ok = True
                     aligned_yaw = fast_meas[0]
                     est_xy = fast_meas[1]
@@ -1403,6 +1435,15 @@ class FlareBumper:
             rad = math.radians(aligned_yaw)
             bump_goal_x = cur_x + bump_dist * math.cos(rad)
             bump_goal_y = cur_y + bump_dist * math.sin(rad)
+            clamped_gx, clamped_gy = self._clamp_inside_pool(bump_goal_x, bump_goal_y, margin=0.85)
+            if clamped_gx != bump_goal_x or clamped_gy != bump_goal_y:
+                self._logger.warn(
+                    f'FlareBumper[{self._flare_color}]: clamped bump goal '
+                    f'({bump_goal_x:.2f},{bump_goal_y:.2f}) -> ({clamped_gx:.2f},{clamped_gy:.2f}) '
+                    f'inside pool wall margin=0.85m'
+                )
+                bump_goal_x, bump_goal_y = clamped_gx, clamped_gy
+                bump_dist = math.hypot(bump_goal_x - cur_x, bump_goal_y - cur_y)
 
             # 3m 停船起冲时总路程可达 4.5m+，按实车巡航速度动态给足超时避免差 1 秒未撞完就超时倒车
             eff_bump_timeout = max(self._bump_timeout, bump_dist / 0.08 + 15.0)
@@ -1535,9 +1576,10 @@ class FlareBumper:
                         and fwd_traveled < self._max_bump_dist
                     ):
                         ext = min(self._advance_step, self._max_bump_dist - max(0.0, fwd_traveled))
-                        bump_goal_x = cx + ext * math.cos(rad)
-                        bump_goal_y = cy + ext * math.sin(rad)
-                        rem_goal = ext
+                        bump_goal_x, bump_goal_y = self._clamp_inside_pool(
+                            cx + ext * math.cos(rad), cy + ext * math.sin(rad), margin=0.85
+                        )
+                        rem_goal = math.hypot(bump_goal_x - cx, bump_goal_y - cy)
                     else:
                         bumped_ok = True
                         self._logger.info(
@@ -1569,8 +1611,9 @@ class FlareBumper:
                     stall_since = None
 
                 step = max(0.35, min(rem_goal, self._advance_step))
-                tx = cx + step * math.cos(rad)
-                ty = cy + step * math.sin(rad)
+                tx, ty = self._clamp_inside_pool(
+                    cx + step * math.cos(rad), cy + step * math.sin(rad), margin=0.85
+                )
                 ok, msg = self._node._send_action_goal(
                     BasicMotion.Goal.SET,
                     [tx, ty, self._bump_depth, aligned_yaw],
