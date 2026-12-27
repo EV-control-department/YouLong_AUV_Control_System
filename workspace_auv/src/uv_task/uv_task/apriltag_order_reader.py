@@ -471,13 +471,23 @@ class AprilTagOrderReader:
             if self._is_cancelled() or time.monotonic() >= deadline:
                 break
             syaw = _wrap_deg(base_yaw + delta)
-            self._node._send_action_goal(
-                BasicMotion.Goal.SET,
-                [cx, cy, self._search_depth, syaw],
-                'xyzrz',
-                timeout=8.0,
-                quiet=True,
-            )
+            try:
+                self._node._send_action_goal(
+                    BasicMotion.Goal.SET,
+                    [cx, cy, self._search_depth, syaw],
+                    'xyzrz',
+                    timeout=8.0,
+                    quiet=True,
+                    tolerance=(0.45, 0.45, 0.15, 10.0),
+                )
+            except TypeError:
+                self._node._send_action_goal(
+                    BasicMotion.Goal.SET,
+                    [cx, cy, self._search_depth, syaw],
+                    'xyzrz',
+                    timeout=8.0,
+                    quiet=True,
+                )
             wait_end = min(deadline, time.monotonic() + 2.0)
             while time.monotonic() < wait_end and not self._is_cancelled():
                 tid = self._poll_tag_vote()
