@@ -17,7 +17,7 @@ mission:
     - name: start
       config: ../tasks/start.yaml
       params:
-        skip_preparation: true
+        skip_preparation: false
 
     # 每行[x,y,z,yaw度]是绝对odom航点。填安全通道折点，程序自动细分直线。
     # 起点到标签段当前禁用；其余三段保留现场中间点，末端接到下一任务出发位。
@@ -46,8 +46,8 @@ mission:
       params:
         label: 标签到转盘观察位
         waypoints:
-          - [2.7, -0.2, 0.1, 0.0]       # 现场绕障中间点。
-          - [2.79, -1.47, 0.774, -90.0] # 当前盘前观察位，非接触盘心；在中间点先调深归向。
+          - [2.65, -6.40, 0.1, -90.0]       # 现场绕障中间点。
+          # - [2.79, -1.47, 0.774, -90.0] # 当前盘前观察位，非接触盘心；在中间点先调深归向。
         # 观察位由disk_pose_odom、front_standoff_m和front_camera_center_body换算。
         mode: fixed_yaw
         max_step_m: 0.4
@@ -65,16 +65,16 @@ mission:
         timeout: 180.0
         # 对准后直接定时前冲；速度/持续时间继承turntable_simple.yaml，不等框宽或位置到位。
 
-    - name: world_waypoints
-      params:
-        label: 转盘区到海参搜索位
-        waypoints:
-          - [2.7, -0.2, 0.1, 0.0]       # 现场绕障中间点。
-          - [4.0, -2.0, 0.1, 0.0]       # 当前海参search.pose；修改搜索位后须同步修改。
-        mode: fixed_yaw
-        max_step_m: 0.4
-        timeout: 180.0
-        require_nonempty: true
+    # - name: world_waypoints
+    #   params:
+    #     label: 转盘区到海参搜索位
+    #     waypoints:
+    #       - [2.7, -0.2, 0.1, 0.0]       # 现场绕障中间点。
+    #       - [4.0, -2.0, 0.1, 0.0]       # 当前海参search.pose；修改搜索位后须同步修改。
+    #     mode: fixed_yaw
+    #     max_step_m: 0.4
+    #     timeout: 180.0
+    #     require_nonempty: true
 
     - name: grab_sea_cucumber
       config: ../tasks/grab_sea_cucumber.yaml
@@ -87,7 +87,7 @@ mission:
       params:
         label: 海参区到靠岸准备点
         waypoints:
-          - [3.0, -1.0, 0.1, 0.0]       # 现场绕障中间点。
+          - [1.33, -1.89, 0.1, 0.0]       # 现场绕障中间点。
           - [1.0, -1.0, 0.1, 0.0]       # 接到return_shore；保持0.1m深度及0°航向。
         mode: fixed_yaw
         max_step_m: 0.4
@@ -96,14 +96,14 @@ mission:
 
     - name: return_shore
       params:
-        x: 1.0                        # START后odom坐标，不是当前位姿的增量。
-        y: -1.0
+        x: 0.0                        # START后odom坐标，不是当前位姿的增量。
+        y: 0.0
         yaw_deg: 0.0                  # 待现场核对：此航向必须正对岸；保持当前深度返回。
         move_timeout: 150.0           # 返回及归向共用预算；失败不执行盲目前推。
         forward_thrust: 0.0           # 待填(0,1]：body+x归一化开环推力，不是m/s。
         forward_seconds: 0.0          # 待填：前推秒数，无自动接岸检测。
-        lift_thrust: 0.0              # 待填[-1,0)：z向下为正，负推力才是上浮。
-        lift_seconds: 0.0             # 待填：上浮秒数，无自动出水检测。
+        lift_thrust: -0.2              # 待填[-1,0)：z向下为正，负推力才是上浮。
+        lift_seconds: 3.0             # 待填：上浮秒数，无自动出水检测。
         # 没填开环上浮推力也必须上浮：用深度反馈直接发小负z速度，独立60秒预算。
         surface_z_m: 0.0              # 与本次START/实际水面采用同一深度基准。
         surface_speed_mps: 0.05       # 速度上限，不是归一化推力。

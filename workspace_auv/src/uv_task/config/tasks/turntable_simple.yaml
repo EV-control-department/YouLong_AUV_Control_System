@@ -6,7 +6,7 @@ params:
   # 可选预输入盘心：[x米,y米,z米,yaw度]，START后odom系，z向下。
   # yaw表示正对转盘的艇体航向。留空则从当前位置直接识别。
   # 例如 disk_pose_odom: [1.0, 2.0, 0.6, 90.0]；示例不作为实际运行目标。
-  disk_pose_odom: [2.79, -2.2, 0.85, -90.0]
+  disk_pose_odom: [2.44, -6.80, 0.45, -50.0]
   # 首次识别超时/接近中目标丢失：直接按上述盘心WTRAVEL+SET兜底，不等视觉。
   # 属于接触移动，不是观察位；未填写盘心则无兜底，不猜测坐标，不验证180°旋转。
   # 先到盘前观察位，再原地视觉对准；居中后直接前冲，不再先低速接近。
@@ -28,8 +28,8 @@ params:
   center_tolerance_fraction: 0.1
   # 撞击仅调下面两项。速度单位m/s，不是开环推力；实际距离取决于水阻和接触。
   # 0.15m/s×5s名义行程0.75m，参考robotcup代码默认值，须按现场观察距离调试。
-  charge_speed_mps: 0.15
-  charge_duration: 5.0
+  charge_speed_mps: 0.5
+  charge_duration: 6.0
   charge_publish_period: 0.05 # 20Hz刷新速度；停止/总超时立即结束并发送零速度。
   align_yaw_gain: 12.0
   align_vertical_gain: 0.12
