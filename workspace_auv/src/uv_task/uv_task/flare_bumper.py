@@ -1335,7 +1335,7 @@ class FlareBumper:
                     if (self._align_while_moving and attempt == 1)
                     else None
                 )
-                if fast_meas is not None and abs(_angle_diff_deg(fast_meas[0], cur_yaw_now)) <= 18.0:
+                if fast_meas is not None and abs(_angle_diff_deg(fast_meas[0], cur_yaw_now)) <= 6.0:
                     aligned_ok = True
                     aligned_yaw = fast_meas[0]
                     est_xy = fast_meas[1]

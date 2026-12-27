@@ -58,8 +58,9 @@ _ORANGE_FLAG_X = 5.2            # 橘黄旗先验 odom X (m)
 _ORANGE_FLAG_Y = -4.0           # 橘黄旗先验 odom Y (m)
 _ORANGE_CLEARANCE_M = 2.6       # 与橘黄旗的安全横向避让距离 (m)
 _ORANGE_PRIOR_RADIUS_M = 2.25   # FieldNavigator 中橘黄旗先验障碍圈半径 (m；覆盖1.6x先验偏心)
-_GATE_BARRIER_RADIUS_M = 0.85   # FieldNavigator 中虚拟门柱隔离圆半径 (m)
+_GATE_BARRIER_RADIUS_M = 1.15   # FieldNavigator 中虚拟门柱隔离圆半径 (m；+r_robot>=1.60m 防擦柱)
 _USE_FIELD_NAV = True           # 'bypass_side' 是否使用 FieldNavigator tangent_graph 返程
+_SKIP_BYPASS_SIDESTEP = True    # use_field_nav 时跳过独立蟹行横移 SET，直接由 tangent_graph 绕门返程
 _RETURN_YAW_MODE = 'look_at'    # 返程航向策略：'look_at'(全程盯Tag) | 'tangent'(最快正飞) | 'keep'(固定角)
 _RETURN_FIXED_YAW_DEG = 180.0   # 'keep' 模式下的固定偏航角 (deg)
 _BYPASS_TOLERANCE = (0.45, 0.45, 0.15, 15.0)  # 绕门横移长距离过点放宽容差
@@ -106,6 +107,9 @@ class AprilTagOrderReader:
         self._orange_prior_radius = max(0.8, float(self._p.get('orange_prior_radius_m', _ORANGE_PRIOR_RADIUS_M)))
         self._gate_barrier_radius = max(0.4, float(self._p.get('gate_barrier_radius_m', _GATE_BARRIER_RADIUS_M)))
         self._use_field_nav = bool(self._p.get('use_field_nav', _USE_FIELD_NAV))
+        self._skip_bypass_sidestep = bool(
+            self._p.get('skip_bypass_sidestep', _SKIP_BYPASS_SIDESTEP)
+        )
         raw_yaw_mode = str(self._p.get('return_yaw_mode', _RETURN_YAW_MODE)).strip().lower()
         raw_fast = self._p.get('prefer_fast_return', None)
         if raw_fast is True:
@@ -270,50 +274,58 @@ class AprilTagOrderReader:
         if self._return_mode == 'bypass_side':
             bypass_y = self._choose_bypass_y(gate_exit_y)
             obs_x = self._compute_obs_x(gate_exit_x)
-            self._logger.info(
-                f'AprilTagOrderReader: sidestepping clear of gate y={gate_exit_y:.2f} -> {bypass_y:.2f}m '
-                f'(obs_target=({obs_x:.2f}, {self._tag_y:.2f}))'
-            )
-            try:
-                ok_bs, _ = self._node._send_action_goal(
-                    BasicMotion.Goal.SET,
-                    [gate_exit_x, bypass_y, self._search_depth, 0.0],
-                    'xyzrz',
-                    timeout=25.0,
-                    tolerance=self._bypass_tolerance,
+            skip_sidestep = self._use_field_nav and self._skip_bypass_sidestep
+            if skip_sidestep:
+                self._logger.info(
+                    f'AprilTagOrderReader: skipping standalone sidestep SET -> direct tangent_graph bypass '
+                    f'via y={bypass_y:.2f}m side (obs_target=({obs_x:.2f}, {self._tag_y:.2f}))'
                 )
-            except TypeError:
-                ok_bs, _ = self._node._send_action_goal(
-                    BasicMotion.Goal.SET,
-                    [gate_exit_x, bypass_y, self._search_depth, 0.0],
-                    'xyzrz',
-                    timeout=25.0,
+            else:
+                self._logger.info(
+                    f'AprilTagOrderReader: sidestepping clear of gate y={gate_exit_y:.2f} -> {bypass_y:.2f}m '
+                    f'(obs_target=({obs_x:.2f}, {self._tag_y:.2f}))'
                 )
-            if ok_bs:
-                self._node._cmd_x, self._node._cmd_y, self._node._cmd_z, self._node._cmd_yaw = (
-                    gate_exit_x, bypass_y, self._search_depth, 0.0
-                )
+                try:
+                    ok_bs, _ = self._node._send_action_goal(
+                        BasicMotion.Goal.SET,
+                        [gate_exit_x, bypass_y, self._search_depth, 0.0],
+                        'xyzrz',
+                        timeout=25.0,
+                        tolerance=self._bypass_tolerance,
+                    )
+                except TypeError:
+                    ok_bs, _ = self._node._send_action_goal(
+                        BasicMotion.Goal.SET,
+                        [gate_exit_x, bypass_y, self._search_depth, 0.0],
+                        'xyzrz',
+                        timeout=25.0,
+                    )
+                if ok_bs:
+                    self._node._cmd_x, self._node._cmd_y, self._node._cmd_z, self._node._cmd_yaw = (
+                        gate_exit_x, bypass_y, self._search_depth, 0.0
+                    )
 
             if self._use_field_nav and not self._is_cancelled():
                 gate_x = gate_exit_x - 2.0
+                barrier_r = max(1.15, self._gate_barrier_radius) if skip_sidestep else self._gate_barrier_radius
                 prior_obstacles = [
                     {
                         'class_id': 97,
                         'x': gate_x,
                         'y': gate_exit_y - 0.75,
-                        'radius': self._gate_barrier_radius,
+                        'radius': barrier_r,
                     },
                     {
                         'class_id': 98,
                         'x': gate_x,
                         'y': gate_exit_y,
-                        'radius': self._gate_barrier_radius,
+                        'radius': barrier_r,
                     },
                     {
                         'class_id': 99,
                         'x': gate_x,
                         'y': gate_exit_y + 0.75,
-                        'radius': self._gate_barrier_radius,
+                        'radius': barrier_r,
                     },
                     {
                         'class_id': 6,
@@ -323,6 +335,15 @@ class AprilTagOrderReader:
                         'keep_with_visual': True,
                     },
                 ]
+                if skip_sidestep:
+                    # Add a bias barrier on the unchosen gate side so tangent_graph routes cleanly via bypass_y
+                    bias_sign = -1.0 if bypass_y >= gate_exit_y else 1.0
+                    prior_obstacles.append({
+                        'class_id': 96,
+                        'x': gate_x,
+                        'y': gate_exit_y + bias_sign * 1.5,
+                        'radius': barrier_r,
+                    })
                 end_yaw = _wrap_deg(math.degrees(math.atan2(0.0, self._tag_x - obs_x)))
                 remaining = max(0.0, deadline - time.monotonic())
                 nav_timeout = max(12.0, min(95.0, remaining - 15.0))

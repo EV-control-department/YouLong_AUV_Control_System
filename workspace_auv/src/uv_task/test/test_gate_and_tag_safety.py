@@ -130,15 +130,12 @@ def test_apriltag_bypass_side_uses_tangent_field_navigator_and_early_stops(monke
         'min_hits': 3,
     })
     assert reader._return_mode == 'bypass_side'
+    assert reader._skip_bypass_sidestep is True
     ok = reader.execute()
     assert ok is True
 
-    # First call: sidestep toward -2.6 using 'xyzrz' with relaxed bypass_tolerance
-    _, t0, ax0, _, tol0 = node.calls[0]
-    assert ax0 == 'xyzrz'
-    assert abs(t0[0] - 12.8) < 1e-6
-    assert abs(t0[1] - (-2.6)) < 1e-6
-    assert tol0 == (0.45, 0.45, 0.15, 15.0)
+    # Default skip_bypass_sidestep=True skips the standalone sideways SET call (only STAY on early finish)
+    assert all(c[0] == 11 for c in node.calls)
 
     # FieldNavigator configured with tangent_graph, default yaw_mode='look_at', look_at_xy, keep_prior_with_visual=True
     p = captured['params']
@@ -149,7 +146,13 @@ def test_apriltag_bypass_side_uses_tangent_field_navigator_and_early_stops(monke
     assert abs(p['target_y'] - 0.0) < 1e-6
     priors = p['prior_obstacles']
     cids = {ob['class_id'] for ob in priors}
-    assert cids == {97, 98, 99, 6}
+    assert cids == {96, 97, 98, 99, 6}
+    # Gate barriers raised >= 1.15m; bias barrier placed on unchosen side (-y since bypass_y=-2.6 > -4.8)
+    for cid in (96, 97, 98, 99):
+        ob = next(o for o in priors if o['class_id'] == cid)
+        assert ob['radius'] >= 1.15
+    bias_ob = next(o for o in priors if o['class_id'] == 96)
+    assert bias_ob['y'] < -4.8
     orange_p = next(ob for ob in priors if ob['class_id'] == 6)
     assert abs(orange_p['radius'] - 2.25) < 1e-6
     assert orange_p.get('keep_with_visual') is True
@@ -157,6 +160,28 @@ def test_apriltag_bypass_side_uses_tangent_field_navigator_and_early_stops(monke
     assert captured.get('destroyed') is True
     assert node.mission_updates[-1]['apriltag_id'] == 2
     assert node.mission_updates[-1]['flare_order'] == ['yellow', 'red', 'blue']
+
+    # Legacy skip_bypass_sidestep=False preserves standalone sideways SET with bypass_tolerance
+    captured.clear()
+    votes['n'] = 0
+    node_legacy = _FakeAprilTagNode(pose=(12.8, -4.8, 0.85, 0.0))
+    node_legacy.get_latest_apriltag = fake_get_tag
+    r_legacy = AprilTagOrderReader(node_legacy, {
+        'pre_wait_s': 0.0,
+        'in_place_wait_s': 0.0,
+        'orange_flag_x': 4.9,
+        'orange_flag_y': 1.59,
+        'bypass_side_offset_m': 2.2,
+        'skip_bypass_sidestep': False,
+        'min_hits': 3,
+    })
+    assert r_legacy.execute() is True
+    _, t0, ax0, _, tol0 = node_legacy.calls[0]
+    assert ax0 == 'xyzrz'
+    assert abs(t0[0] - 12.8) < 1e-6
+    assert abs(t0[1] - (-2.6)) < 1e-6
+    assert tol0 == (0.45, 0.45, 0.15, 15.0)
+    assert {ob['class_id'] for ob in captured['params']['prior_obstacles']} == {97, 98, 99, 6}
 
     # prefer_fast_return=True switches FieldNavigator yaw_mode to 'tangent'
     captured.clear()
