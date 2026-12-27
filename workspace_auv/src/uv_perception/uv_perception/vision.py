@@ -838,9 +838,14 @@ class VisionNode(Node):
             candidates.append(os.path.join(get_package_share_directory('uv_perception'), 'bin', 'go2rtc'))
         except Exception:
             pass
-        pkg_parent = os.path.abspath(os.path.join(os.path.dirname(os.path.dirname(__file__)), '..', '..'))
-        candidates.append(os.path.join(pkg_parent, '..', '..', 'third_party', 'go2rtc', 'go2rtc'))
-        candidates.append(os.path.join(pkg_parent, '..', 'third_party', 'go2rtc', 'go2rtc'))
+        cur = os.path.dirname(os.path.abspath(__file__))
+        while True:
+            candidates.append(os.path.join(cur, 'third_party', 'go2rtc', 'go2rtc'))
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+        candidates.append('/ws/third_party/go2rtc/go2rtc')
         candidates.append(os.path.expanduser('~/YouLong_AUV_Control_System/third_party/go2rtc/go2rtc'))
         candidates.append('go2rtc')
 
