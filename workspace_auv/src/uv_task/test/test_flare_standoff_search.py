@@ -726,3 +726,62 @@ def test_spiral_sweep_aborts_when_too_far_from_center():
         bumper.destroy()
     assert node.goals == []
     assert any('skipping blind spiral sweep' in ln for ln in node._logger.lines), node._logger.lines
+
+
+def test_blind_bump_does_not_extend_goal_across_pool():
+    """150743 regression: blind bump (aligned_ok=False) must NOT extend bump_goal up to max_bump_dist=9m."""
+    clk = _Clock()
+    node = _FakeRunner(x=13.0, y=0.0, z=0.85, yaw=0.0)
+    bumper = FlareBumper(
+        node,
+        {
+            'flare_color': 'blue',
+            'flare_class_id': 1,
+            'target_x': 15.0,
+            'target_y': 0.0,
+            'transit_depth': 0.85,
+            'bump_depth': 1.15,
+            'align_trigger_dist': 5.0,
+            'look_hold_s': 0.05,
+            'look_min_hits': 1,
+            'yaw_scan_enabled': False,
+            'unseen_confirm_enabled': True,
+            'unseen_confirm_dist_m': 1.0,
+            'stall_confirm_enabled': False,
+            'jerk_confirm_enabled': False,
+            'bump_servo_enabled': False,
+            'bump_overshoot': 0.45,
+            'max_bump_distance': 9.0,
+            'bump_timeout': 15.0,
+            'step_period': 0.1,
+            'use_field_nav': False,
+            'spiral_fallback_enabled': False,
+            'retreat_distance': 0.0,
+            'max_bump_attempts': 1,
+        },
+        clock=clk.now,
+        sleep=clk.sleep,
+    )
+    orig_send = node._send_action_goal
+    max_x = [13.0]
+
+    def drag_send(cmd_type, target, axes='', **kw):
+        if kw.get('update_only') and cmd_type == BasicMotion.Goal.SET:
+            if any('bumping flare' in ln for ln in node._logger.lines):
+                # Inject persistent stray detection throughout blind bump
+                w = float(bumper._front_size[0])
+                bumper._det_cb('front_left', _det_arr(1, w / 2.0, 480.0))
+                bumper._det_cb('front_right', _det_arr(1, w / 2.0, 480.0))
+                node._robot_pose[0] = min(target[0], node._robot_pose[0] + 0.5)
+                max_x[0] = max(max_x[0], node._robot_pose[0])
+            return True, 'ok'
+        return orig_send(cmd_type, target, axes, **kw)
+
+    node._send_action_goal = drag_send
+    try:
+        bumper.execute()
+    finally:
+        bumper.destroy()
+    # raw=2.0m + eff_overshoot=1.15m => bump_goal~16.15m; MUST NOT extend to 22m (9m)!
+    assert max_x[0] < 17.0, f'blind bump dragged too far: max_x={max_x[0]:.2f}m'
+    assert any('passed through flare target' in ln for ln in node._logger.lines), node._logger.lines

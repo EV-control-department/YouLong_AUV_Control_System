@@ -1749,14 +1749,16 @@ class FlareBumper:
                             bumped_ok = True
                             break
 
-                # 若仍能看到标杆且已走到预留终点，则继续沿当前航向往前推（受 max_bump_dist 保护）
+                # 若撞前已对准且仍能看到标杆，允许受限延长前推（禁止盲撞或误检拖船横穿 9m 泳池）
+                max_ext_dist = min(self._max_bump_dist, max(bump_dist + 1.0, raw_dist + 2.5))
                 if rem_goal <= self._arrive_tol:
                     if (
                         self._unseen_confirm_enabled
+                        and aligned_ok
                         and vis_norm_x is not None
-                        and fwd_traveled < self._max_bump_dist
+                        and fwd_traveled < max_ext_dist
                     ):
-                        ext = min(self._advance_step, self._max_bump_dist - max(0.0, fwd_traveled))
+                        ext = min(self._advance_step, max_ext_dist - max(0.0, fwd_traveled))
                         bump_goal_x, bump_goal_y = self._clamp_inside_pool(
                             cx + ext * math.cos(rad), cy + ext * math.sin(rad), margin=0.85
                         )
