@@ -373,6 +373,7 @@ class TaskRunnerNode(Node):
         self.pub_mission_state = self.create_publisher(
             String, '/task/state', priors_qos)
         self._mission_state_lock = threading.Lock()
+        self._task_orange_prior_odom: list[float] | None = None
         self.mission_state: dict = self._empty_mission_state()
         self.pub_servo = self.create_publisher(ZitServo, '/zit6/cmd/servo', 10)
         self.servo_targets = None
@@ -919,6 +920,7 @@ class TaskRunnerNode(Node):
     def _publish_class_priors(self, tasks: list[dict]) -> None:
         """Broadcast odom-frame spatial priors from tasks.json to position.py."""
         priors: dict[str, dict[str, float]] = {}
+        orange_prior: list[float] | None = None
         for t in tasks:
             name = t.get('name', '')
             p = t.get('params', {}) or {}
@@ -957,6 +959,38 @@ class TaskRunnerNode(Node):
                         'odom_y': float(oy),
                         'sigma_m': 3.0,
                     }
+                    orange_prior = [float(ox), float(oy), float(p.get('orange_prior_radius_m', 2.25))]
+            elif name == 'field_navigate':
+                for item in (p.get('prior_obstacles') or ()):
+                    if isinstance(item, dict) and int(item.get('class_id', -1)) == 6:
+                        try:
+                            ox = float(item['x'])
+                            oy = float(item['y'])
+                            orad = float(item.get('radius', 2.25))
+                        except (KeyError, TypeError, ValueError):
+                            continue
+                        priors['6'] = {
+                            'odom_x': ox,
+                            'odom_y': oy,
+                            'sigma_m': 3.0,
+                        }
+                        orange_prior = [ox, oy, orad]
+                        break
+            elif name == 'read_apriltag_order':
+                ox = p.get('orange_flag_x')
+                oy = p.get('orange_flag_y')
+                if ox is not None and oy is not None and orange_prior is None:
+                    orad = float(p.get('orange_prior_radius_m', 2.25))
+                    priors['6'] = {
+                        'odom_x': float(ox),
+                        'odom_y': float(oy),
+                        'sigma_m': 3.0,
+                    }
+                    orange_prior = [float(ox), float(oy), orad]
+        if orange_prior is not None:
+            self._task_orange_prior_odom = list(orange_prior)
+            with self._mission_state_lock:
+                self.mission_state['orange_obstacle_prior_odom'] = list(orange_prior)
         if not priors:
             return
         msg = String()
@@ -982,11 +1016,15 @@ class TaskRunnerNode(Node):
             'dropped_drum_odom': None,
             'dropped_drum_color': None,
             'ball_reacquired': False,
+            'orange_obstacle_prior_odom': None,
+            'orange_obstacle_visual_odom': None,
         }
 
     def reset_mission_state(self) -> None:
         with self._mission_state_lock:
             self.mission_state = self._empty_mission_state()
+            if self._task_orange_prior_odom is not None:
+                self.mission_state['orange_obstacle_prior_odom'] = list(self._task_orange_prior_odom)
         self._publish_mission_state()
 
     def update_mission_state(self, **kwargs) -> dict:

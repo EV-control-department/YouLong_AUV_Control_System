@@ -545,6 +545,8 @@ class VisionNode(Node):
         raw_imgsz = int(self.get_parameter('imgsz').get_parameter_value().integer_value)
         if raw_imgsz < 0:
             raise ValueError(f'imgsz must be >= 0 (0=auto), got {raw_imgsz}')
+        self.declare_parameter('batch_stereo', True)
+        raw_batch_stereo = bool(self.get_parameter('batch_stereo').get_parameter_value().bool_value)
 
         self.bridge = None
         self._model = None
@@ -553,6 +555,8 @@ class VisionNode(Node):
         self._confidence = raw_conf
         self._requested_imgsz = raw_imgsz
         self._imgsz = raw_imgsz if raw_imgsz > 0 else DEFAULT_IMGSZ
+        self._batch_stereo = raw_batch_stereo
+        self._batch_fallback_logged = False
         self._model_loaded = False
         self._cv_bridge_ok = False
         self._inference_lock = threading.Lock()
@@ -972,7 +976,8 @@ class VisionNode(Node):
                 self.get_logger().info(f'YOLO model loaded: {model_path}')
                 self.get_logger().info(
                     f'YOLO inference config: conf={self._confidence:.2f}, '
-                    f'imgsz={self._imgsz} (requested={self._requested_imgsz})')
+                    f'imgsz={self._imgsz} (requested={self._requested_imgsz}), '
+                    f'batch_stereo={self._batch_stereo}')
                 names = getattr(self._model, 'names', None)
                 if names is not None:
                     self.get_logger().info(f'YOLO classes: {names}')
@@ -1211,14 +1216,13 @@ class VisionNode(Node):
         scale_x = float(nom_w) / float(eye_w) if eye_w > 0 else 1.0
         scale_y = float(nom_h) / float(eye_h) if eye_h > 0 else 1.0
 
-        # Run detection & filtering on left half
-        det_left, polys_left, line_left, debug_info_left = self._detect(header, left_name, left_img)
+        # Run stereo detection & filtering (single batch=2 call when supported)
+        (det_left, polys_left, line_left, debug_info_left), (
+            det_right, polys_right, line_right, debug_info_right
+        ) = self._detect_pair(header, left_name, left_img, right_name, right_img)
         self.pub_det[left_name].publish(
             self._scale_detection_array(det_left, scale_x, scale_y))
         self.pub_line[left_name].publish(line_left)
-
-        # Run detection & filtering on right half
-        det_right, polys_right, line_right, debug_info_right = self._detect(header, right_name, right_img)
         self.pub_det[right_name].publish(
             self._scale_detection_array(det_right, scale_x, scale_y))
         self.pub_line[right_name].publish(line_right)
@@ -1340,6 +1344,7 @@ class VisionNode(Node):
             'model_name': self._model_name,
             'model_path': self._model_path,
             'imgsz': int(self._imgsz),
+            'batch_stereo': bool(self._batch_stereo),
             'confidence': round(float(self._confidence), 3),
             'stream_annotated': bool(self._stream_annotated),
             'stream_max_fps': float(self._stream_max_fps),
@@ -1420,33 +1425,79 @@ class VisionNode(Node):
             scaled.detections.append(sd)
         return scaled
 
-    def _detect(self, header, camera_name: str, cv_img) -> tuple:
-        """运行 YOLO 并在同一模型上提取 LineState 及调试信息。"""
+    def _detect_pair(
+        self,
+        header,
+        left_name: str,
+        left_img,
+        right_name: str,
+        right_img,
+    ) -> tuple[tuple, tuple]:
+        """双目推理：优先单次 ``batch=2`` 调用，不支持（如静态 batch=1 engine）时优雅退回串行。"""
+        if self._batch_stereo:
+            try:
+                with self._inference_lock:
+                    results = self._model(
+                        [left_img, right_img],
+                        conf=self._confidence,
+                        imgsz=self._imgsz,
+                        verbose=False,
+                    )
+                if results is None or len(results) != 2:
+                    raise RuntimeError(
+                        f'expected 2 batched results, got {None if results is None else len(results)}'
+                    )
+                return (
+                    self._detect(header, left_name, left_img, _precomputed_results=[results[0]]),
+                    self._detect(header, right_name, right_img, _precomputed_results=[results[1]]),
+                )
+            except Exception as e:
+                if not self._batch_fallback_logged:
+                    self._batch_fallback_logged = True
+                    self.get_logger().warn(
+                        f'YOLO batch=2 inference unsupported/failed ({left_name}/{right_name}): {e}; '
+                        'falling back to sequential batch=1 inference'
+                    )
+                self._batch_stereo = False
+        return (
+            self._detect(header, left_name, left_img),
+            self._detect(header, right_name, right_img),
+        )
+
+    def _detect(self, header, camera_name: str, cv_img, _precomputed_results=None) -> tuple:
+        """运行 YOLO 并在同一模型上提取 LineState 及调试信息。
+
+        支持传入 ``_precomputed_results``（来自 ``_detect_pair`` 的 ``batch=2`` 推理结果），
+        保持方法自包含以便单测 AST 提取。
+        """
         det_array = DetectionArray()
         det_array.header = header
         det_array.camera_name = camera_name
-        
+
         line_state = LineState()
         line_state.stamp = header.stamp
         line_state.camera_name = camera_name
         line_state.detected = False
-        
+
         polygons = []
         debug_info = {}
 
-        try:
-            # Ultralytics/PyTorch models are shared by the front and down
-            # workers; serialize inference to avoid backend races.
-            with self._inference_lock:
-                results = self._model(
-                    cv_img,
-                    conf=self._confidence,
-                    imgsz=self._imgsz,
-                    verbose=False,
-                )
-        except Exception as e:
-            self.get_logger().error(f'YOLO inference failed ({camera_name}): {e}')
-            return det_array, polygons, line_state, debug_info
+        if _precomputed_results is None:
+            try:
+                # Ultralytics/PyTorch models are shared by the front and down
+                # workers; serialize inference to avoid backend races.
+                with self._inference_lock:
+                    results = self._model(
+                        cv_img,
+                        conf=self._confidence,
+                        imgsz=self._imgsz,
+                        verbose=False,
+                    )
+            except Exception as e:
+                self.get_logger().error(f'YOLO inference failed ({camera_name}): {e}')
+                return det_array, polygons, line_state, debug_info
+        else:
+            results = _precomputed_results
 
         best_pipe_poly = None
         max_pipe_area = 0.0

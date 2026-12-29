@@ -359,3 +359,106 @@ def test_field_navigator_look_at_prefer_fast_dual_circle_and_inflated_radii():
         assert nav_fast._yaw_mode == 'tangent'
     finally:
         nav_fast.destroy()
+
+
+def test_obstacle_field_tracker_enforces_priors_when_empty_or_stale():
+    """ObstacleFieldTracker must retain prior obstacles even if /perception/objects is empty or stale."""
+    import threading
+    import time
+    from uv_task.field_navigator import ObstacleFieldTracker
+
+    class _FakeLogger:
+        def info(self, msg): pass
+        def warn(self, msg): pass
+        def error(self, msg): pass
+
+    now = [100.0]
+    node = SimpleNamespace(
+        _tracked_objects_lock=threading.Lock(),
+        _tracked_objects=None,
+        mission_state={},
+        get_logger=lambda: _FakeLogger(),
+        map_to_odom=lambda x, y: (x, y),
+    )
+    tracker = ObstacleFieldTracker(
+        node,
+        {
+            'field_obstacle_max_age_s': 10.0,
+            'field_prior_obstacles': [
+                {'class_id': 6, 'x': 5.5, 'y': -2.5, 'radius': 2.25, 'keep_with_visual': True},
+            ],
+        },
+        clock=lambda: now[0],
+    )
+    try:
+        # 1) Empty object snapshot -> prior still enforced
+        obs = tracker.snapshot_obstacles((22.6, -8.8))
+        assert any(o.class_id == 6 and math.isclose(o.x, 5.5) and math.isclose(o.y, -2.5) for o in obs)
+
+        # 2) Stale object snapshot -> live objects dropped, prior still enforced
+        stale_obj = SimpleNamespace(
+            class_id=5, world_x=10.0, world_y=0.0, confidence=0.9,
+            localization_quality=0.8, ray_residual_m=0.05, class_name='red_stick',
+        )
+        node._tracked_objects = (50.0, [stale_obj])
+        obs_stale = tracker.snapshot_obstacles((22.6, -8.8))
+        assert all(o.class_id != 5 for o in obs_stale)
+        assert any(o.class_id == 6 and math.isclose(o.x, 5.5) for o in obs_stale)
+    finally:
+        tracker.destroy()
+
+
+def test_obstacle_field_tracker_inherits_mission_state_orange_and_routes_clear():
+    """default_inherit_orange=True inherits mission_state prior & visual orange circles."""
+    import threading
+    from uv_task.field_navigator import ObstacleFieldTracker
+
+    class _FakeLogger:
+        def info(self, msg): pass
+        def warn(self, msg): pass
+        def error(self, msg): pass
+
+    node = SimpleNamespace(
+        _tracked_objects_lock=threading.Lock(),
+        _tracked_objects=None,
+        _mission_state_lock=threading.Lock(),
+        mission_state={
+            'orange_obstacle_prior_odom': [5.5, -2.5, 2.25],
+            'orange_obstacle_visual_odom': [5.7, -2.4, 0.55, 0.10],
+        },
+        get_logger=lambda: _FakeLogger(),
+        map_to_odom=lambda x, y: (x, y),
+    )
+    tracker = ObstacleFieldTracker(
+        node,
+        {
+            'field_robot_radius_m': 0.5,
+            'field_planner_mode': 'tangent_graph',
+            'field_replan_period_s': 0.0,
+            'field_bounds_xy': [-1.0, 30.0, -12.0, 12.0],
+        },
+        default_inherit_orange=True,
+    )
+    try:
+        obs = tracker.snapshot_obstacles((22.6, -8.8))
+        labels = {o.label for o in obs if o.class_id == 6}
+        assert 'mission_prior_6' in labels
+        assert 'mission_mem_6' in labels
+
+        pos = (1.6, 0.0)
+        goal = (22.6, -8.8)
+        min_orange_dist = float('inf')
+        for _ in range(40):
+            if math.hypot(goal[0] - pos[0], goal[1] - pos[1]) <= 0.6:
+                break
+            nx, ny, _yaw, _n = tracker.plan_step(pos, goal, 1.5)
+            # Sample intermediate points along each step to catch grazing
+            for frac in (0.25, 0.5, 0.75, 1.0):
+                px = pos[0] + frac * (nx - pos[0])
+                py = pos[1] + frac * (ny - pos[1])
+                min_orange_dist = min(min_orange_dist, math.hypot(px - 5.5, py - (-2.5)))
+            pos = (nx, ny)
+        assert math.hypot(goal[0] - pos[0], goal[1] - pos[1]) <= 1.0
+        assert min_orange_dist >= 2.0, f'DrumApproacher grazed orange obstacle: {min_orange_dist:.3f}m'
+    finally:
+        tracker.destroy()

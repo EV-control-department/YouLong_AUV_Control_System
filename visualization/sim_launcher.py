@@ -587,6 +587,16 @@ def sync_tasks_priors_to_scene(
         elif name == "approach_blue_drum" and "drum_01_blue" in props:
             bx, by = props["drum_01_blue"]
             p["target_x"], p["target_y"] = jitter(bx, 1.0), jitter(by, 1.0)
+            if orange_noisy is not None:
+                p["field_prior_obstacles"] = [
+                    {
+                        "class_id": 6,
+                        "x": orange_noisy[0],
+                        "y": orange_noisy[1],
+                        "radius": 2.25,
+                        "keep_with_visual": True,
+                    }
+                ]
             updated["blue_drum"] = [p["target_x"], p["target_y"]]
         elif name == "bump_flare":
             if flare_targets_noisy:

@@ -443,6 +443,37 @@ class FieldNavigator:
             ))
         # 对尚无高质量视觉定位的先验障碍（如正前方共线橘黄旗），自动补入保守先验绕行圈；
         # 若开启 keep_prior_with_visual 或条目指定 keep_with_visual，则与视觉估计圆取并集同时避让
+        best_orange_vis = max(
+            (o for o in result if o.class_id == 6),
+            key=lambda o: o.quality,
+            default=None,
+        )
+        if best_orange_vis is not None and callable(getattr(self._node, 'update_mission_state', None)):
+            state = getattr(self._node, 'mission_state', None)
+            prev_vis = None
+            if isinstance(state, dict):
+                lock = getattr(self._node, '_mission_state_lock', None)
+                if lock is not None:
+                    with lock:
+                        prev_vis = state.get('orange_obstacle_visual_odom')
+                else:
+                    prev_vis = state.get('orange_obstacle_visual_odom')
+            should_update = (
+                not isinstance(prev_vis, (list, tuple))
+                or len(prev_vis) < 3
+                or (best_orange_vis.quality - float(prev_vis[2])) >= 0.05
+                or math.hypot(best_orange_vis.x - float(prev_vis[0]), best_orange_vis.y - float(prev_vis[1])) >= 0.15
+            )
+            if should_update:
+                self._node.update_mission_state(
+                    orange_obstacle_visual_odom=[
+                        round(float(best_orange_vis.x), 3),
+                        round(float(best_orange_vis.y), 3),
+                        round(float(best_orange_vis.quality), 3),
+                        round(float(best_orange_vis.residual_m), 3),
+                    ]
+                )
+
         for pob in self._prior_obstacles:
             if pob.class_id in ignored_cids:
                 continue
@@ -689,6 +720,7 @@ class ObstacleFieldTracker:
         params: dict,
         *,
         default_ignore_class_ids: tuple[int, ...] = (),
+        default_inherit_orange: bool = False,
         clock=time.monotonic,
     ) -> None:
         self._node = node
@@ -720,6 +752,22 @@ class ObstacleFieldTracker:
 
         raw_ignore = p.get('field_ignore_class_ids', default_ignore_class_ids)
         self._ignore_class_ids = {int(c) for c in (raw_ignore or ())}
+        raw_priors = p.get('field_prior_obstacles', p.get('prior_obstacles', ()))
+        self._prior_obstacles = FieldNavigator._parse_prior_obstacles(raw_priors)
+        self._keep_prior_with_visual = bool(
+            p.get('field_keep_prior_with_visual', p.get('keep_prior_with_visual', False))
+        )
+        self._keep_prior_cids = {
+            int(item['class_id'])
+            for item in (raw_priors or ())
+            if isinstance(item, dict) and item.get('keep_with_visual') and 'class_id' in item
+        }
+        self._prior_override_quality = float(
+            p.get('field_prior_override_quality', p.get('prior_override_quality', 0.35))
+        )
+        self._inherit_orange_obstacle = bool(
+            p.get('field_inherit_orange_obstacle', default_inherit_orange)
+        )
 
         raw_bounds = p.get('field_bounds_xy', None)
         self._bounds_xy = (
@@ -829,24 +877,25 @@ class ObstacleFieldTracker:
 
     def snapshot_obstacles(self, goal_xy: tuple[float, float]) -> list[FieldObstacle]:
         now = self._clock()
+        objs: list = []
+        rx_t = 0.0
         if getattr(self, '_reuse_node_objects', False):
             with self._node._tracked_objects_lock:
                 snap = self._node._tracked_objects
-            if snap is None:
-                return []
-            rx_t, objs = float(snap[0]), list(snap[1])
+            if snap is not None:
+                rx_t, objs = float(snap[0]), list(snap[1])
         else:
             with self._lock:
                 objs = list(self._latest_objects)
                 rx_t = self._latest_objects_rx_t
-        if not objs:
-            return []
         if self._obstacle_max_age_s > 0.0 and rx_t > 0.0 and (now - rx_t) > self._obstacle_max_age_s:
-            return []
+            objs = []
 
         gx, gy = float(goal_xy[0]), float(goal_xy[1])
         ignored_cids = self._effective_ignore_class_ids()
         result: list[FieldObstacle] = []
+        visual_cids: set[int] = set()
+        visual_good_cids: set[int] = set()
         for obj in objs:
             cid = int(obj.class_id)
             if cid in ignored_cids:
@@ -861,6 +910,9 @@ class ObstacleFieldTracker:
                 continue
             if self._goal_clear_radius_m > 0.0 and math.hypot(ox - gx, oy - gy) <= self._goal_clear_radius_m:
                 continue
+            visual_cids.add(cid)
+            if quality >= self._prior_override_quality:
+                visual_good_cids.add(cid)
             result.append(FieldObstacle(
                 x=ox,
                 y=oy,
@@ -870,6 +922,84 @@ class ObstacleFieldTracker:
                 class_id=cid,
                 label=str(getattr(obj, 'class_name', '')),
             ))
+
+        for pob in self._prior_obstacles:
+            if pob.class_id in ignored_cids:
+                continue
+            if (
+                pob.class_id in visual_good_cids
+                and not self._keep_prior_with_visual
+                and pob.class_id not in self._keep_prior_cids
+            ):
+                continue
+            if self._goal_clear_radius_m > 0.0 and math.hypot(pob.x - gx, pob.y - gy) <= self._goal_clear_radius_m:
+                continue
+            result.append(pob)
+
+        if self._inherit_orange_obstacle and 6 not in ignored_cids:
+            state = getattr(self._node, 'mission_state', None)
+            prior_o = None
+            vis_o = None
+            if isinstance(state, dict):
+                lock = getattr(self._node, '_mission_state_lock', None)
+                if lock is not None:
+                    with lock:
+                        prior_o = state.get('orange_obstacle_prior_odom')
+                        vis_o = state.get('orange_obstacle_visual_odom')
+                else:
+                    prior_o = state.get('orange_obstacle_prior_odom')
+                    vis_o = state.get('orange_obstacle_visual_odom')
+
+            if isinstance(prior_o, (list, tuple)) and len(prior_o) >= 2:
+                try:
+                    px = float(prior_o[0])
+                    py = float(prior_o[1])
+                    pr = float(prior_o[2]) if len(prior_o) >= 3 else 2.25
+                except (TypeError, ValueError):
+                    px = py = pr = float('nan')
+                if math.isfinite(px) and math.isfinite(py) and pr > 0.0:
+                    dup = any(
+                        pob.class_id == 6 and math.hypot(pob.x - px, pob.y - py) < 0.15
+                        for pob in self._prior_obstacles
+                    )
+                    in_goal = (
+                        self._goal_clear_radius_m > 0.0
+                        and math.hypot(px - gx, py - gy) <= self._goal_clear_radius_m
+                    )
+                    if not dup and not in_goal:
+                        result.append(FieldObstacle(
+                            x=px,
+                            y=py,
+                            radius=pr,
+                            quality=1.0,
+                            residual_m=0.0,
+                            class_id=6,
+                            label='mission_prior_6',
+                        ))
+
+            if 6 not in visual_cids and isinstance(vis_o, (list, tuple)) and len(vis_o) >= 2:
+                try:
+                    vx = float(vis_o[0])
+                    vy = float(vis_o[1])
+                    vq = float(vis_o[2]) if len(vis_o) >= 3 else 0.5
+                    vres = float(vis_o[3]) if len(vis_o) >= 4 else 0.0
+                except (TypeError, ValueError):
+                    vx = vy = vq = vres = float('nan')
+                if math.isfinite(vx) and math.isfinite(vy) and math.isfinite(vq):
+                    in_goal = (
+                        self._goal_clear_radius_m > 0.0
+                        and math.hypot(vx - gx, vy - gy) <= self._goal_clear_radius_m
+                    )
+                    if not in_goal:
+                        result.append(FieldObstacle(
+                            x=vx,
+                            y=vy,
+                            radius=_CLASS_RADIUS_M.get(6, 1.00),
+                            quality=vq,
+                            residual_m=vres,
+                            class_id=6,
+                            label='mission_mem_6',
+                        ))
         return result
 
     def plan_step(

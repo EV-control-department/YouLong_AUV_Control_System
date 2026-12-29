@@ -257,6 +257,7 @@ class DrumApproacher:
                 node,
                 self._params,
                 default_ignore_class_ids=(self._drum_cid, 4),
+                default_inherit_orange=True,
                 clock=clock,
             )
             if self._use_field_nav

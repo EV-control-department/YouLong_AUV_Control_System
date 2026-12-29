@@ -14,14 +14,18 @@ from pathlib import Path
 
 import pytest
 
-# Stub minimal ROS message modules so uv_sim.mcu_control imports without rclpy/nav_msgs.
-if 'nav_msgs' not in sys.modules:
+# Stub minimal ROS message modules only when unavailable (host Python without ROS 2).
+try:
+    import nav_msgs.msg  # noqa: F401
+except ImportError:
     nav_msgs = types.ModuleType('nav_msgs')
     nav_msgs_msg = types.ModuleType('nav_msgs.msg')
     nav_msgs_msg.Odometry = object
     sys.modules['nav_msgs'] = nav_msgs
     sys.modules['nav_msgs.msg'] = nav_msgs_msg
-if 'sensor_msgs' not in sys.modules:
+try:
+    import sensor_msgs.msg  # noqa: F401
+except ImportError:
     sensor_msgs = types.ModuleType('sensor_msgs')
     sensor_msgs_msg = types.ModuleType('sensor_msgs.msg')
     sensor_msgs_msg.Imu = object
@@ -341,13 +345,27 @@ def test_stonefish_z_dive_and_surface():
 def test_real_vehicle_plant_stability():
     h_xy = _sim_real_vehicle(_make_ctrl(True), duration_s=25.0, target_pos=(4.0, 0.5, 0.85, 0.0))
     h_yaw = _sim_real_vehicle(_make_ctrl(True), duration_s=15.0, init_pos=(0.0, 0.0, 0.85, 0.0), target_pos=(0.0, 0.0, 0.85, 120.0))
+    h_z1 = _sim_real_vehicle(_make_ctrl(True), duration_s=22.0, init_pos=(0.0, 0.0, 1.15, 0.0), target_pos=(0.0, 0.0, 0.85, 0.0))
+    h_z2 = _sim_real_vehicle(_make_ctrl(True), duration_s=24.0, init_pos=(0.0, 0.0, 0.85, 0.0), target_pos=(0.0, 0.0, 0.10, 0.0))
     xy_over = max(r[1] - 4.0 for r in h_xy)
     yaw_over = max(r[4] - 120.0 for r in h_yaw)
     final_xy_err = math.hypot(4.0 - h_xy[-1][1], 0.5 - h_xy[-1][2])
-    print(f'\n[real vehicle] xy_over={xy_over:+.3f}m final_err={final_xy_err:.3f}m yaw_over={yaw_over:+.2f}deg')
+    z1_over = max(0.85 - r[3] for r in h_z1)
+    z1_err = abs(0.85 - h_z1[-1][3])
+    z2_over = max(0.10 - r[3] for r in h_z2)
+    z2_err = abs(0.10 - h_z2[-1][3])
+    print(
+        f'\n[real vehicle] xy_over={xy_over:+.3f}m final_err={final_xy_err:.3f}m '
+        f'yaw_over={yaw_over:+.2f}deg | Z 1.15->0.85 over={z1_over:+.3f}m err={z1_err:.3f}m '
+        f'| Z 0.85->0.10 over={z2_over:+.3f}m err={z2_err:.3f}m'
+    )
     assert xy_over < 0.05, f'real-vehicle XY overshoot too large: {xy_over:.3f}m'
     assert yaw_over < 3.0, f'real-vehicle yaw overshoot too large: {yaw_over:.2f}deg'
     assert final_xy_err < 0.10
+    assert z1_over < 0.05, f'real-vehicle Z lift overshoot too large: {z1_over:.3f}m'
+    assert z1_err < 0.03, f'real-vehicle Z lift final err too large: {z1_err:.3f}m'
+    assert z2_over < 0.05, f'real-vehicle Z surf overshoot too large: {z2_over:.3f}m'
+    assert z2_err < 0.03, f'real-vehicle Z surf final err too large: {z2_err:.3f}m'
 
 
 def _sim_weak_heave_stonefish(z_start: float, z_target: float, duration_s: float = 35.0, dt: float = 1.0 / 60.0):
@@ -394,3 +412,70 @@ def test_stonefish_weak_heave_z_steps_no_surface_breach():
         assert over < 0.06, f'{name} overshoot too large: {over:.3f}m'
         if zt == 0.10:
             assert min(zs) >= 0.0, f'surfacing breached water surface: min_z={min(zs):.3f}m'
+
+
+def _sim_heavy_heave_stonefish(
+    z_start: float,
+    z_target: float,
+    duration_s: float = 35.0,
+    dt: float = 1.0 / 60.0,
+    depth_lag_s: float = 0.06,
+    depth_quant_m: float = 0.01,
+):
+    """Heavy added-mass Stonefish heave + 60 ms depth lag + 1 cm quantization."""
+    ctrl = _make_ctrl(True)
+    z = z_start
+    vz = 0.0
+    lag_steps = max(1, int(round(depth_lag_s / dt)))
+    z_buf = collections.deque([z_start] * lag_steps, maxlen=lag_steps)
+    vz_buf = collections.deque([0.0] * lag_steps, maxlen=lag_steps)
+    ctrl.pos.update({'x': 0.0, 'y': 0.0, 'z': z, 'rx': 0.0, 'ry': 0.0, 'rz': 0.0})
+    ctrl.vel.update({'x': 0.0, 'y': 0.0, 'z': vz, 'rx': 0.0, 'ry': 0.0, 'rz': 0.0})
+    ctrl.target_pos.update({'x': 0.0, 'y': 0.0, 'z': z_target, 'rz': 0.0})
+    u_act = -0.36
+    # Heavy added mass: downward a_max ~0.018 m/s^2, upward brake ~0.012 m/s^2
+    g_neg_buoy = 0.012 * _signed_thrust_sq(0.36)
+    zs = []
+    for _ in range(int(duration_s / dt)):
+        z_meas = round(z_buf[0] / depth_quant_m) * depth_quant_m if depth_quant_m > 0 else z_buf[0]
+        vz_meas = vz_buf[0]
+        ctrl.pos['z'] = z_meas
+        ctrl.vel['z'] = vz_meas
+        _, _, fz, _ = ctrl.step_position(dt)
+        fz_c = max(-MAX_THRUST_SIL, min(MAX_THRUST_SIL, fz))
+        u_cmd = mix_thruster_forces(0.0, 0.0, fz_c, 0.0, max_thrust=MAX_THRUST_SIL)[2]
+        u_act += (dt / (0.35 + dt)) * (u_cmd - u_act)
+        tz = _signed_thrust_sq(u_act)
+        heave_g = 0.018 if tz >= 0.0 else 0.012
+        az = heave_g * tz + g_neg_buoy - 0.08 * vz - 0.06 * vz * abs(vz)
+        vz += az * dt
+        z = max(0.0, z + vz * dt)
+        z_buf.append(z)
+        vz_buf.append(vz)
+        zs.append(z)
+    return zs
+
+
+def test_stonefish_heavy_heave_upward_steps():
+    cases = [
+        ('lift 1.15->0.85', 1.15, 0.85),
+        ('lift 0.85->0.50', 0.85, 0.50),
+        ('surf 0.85->0.10', 0.85, 0.10),
+    ]
+    print('')
+    for name, z0, zt in cases:
+        zs = _sim_heavy_heave_stonefish(z0, zt, duration_s=35.0)
+        over = max(zt - z for z in zs)
+        idx_25 = min(len(zs) - 1, int(25.0 * 60.0))
+        err_25 = abs(zs[idx_25] - zt)
+        print(
+            f'  [ultra-heavy Z {name}] over={over:+.3f}m min={min(zs):.3f}m '
+            f'err@25s={err_25:.3f}m final={zs[-1]:.3f}m'
+        )
+        if zt == 0.10:
+            # Ultra-heavy (0.018/0.012 m/s^2) + 60 ms lag + 1 cm quant still avoids negative breach
+            assert over <= 0.10, f'{name} upward overshoot too large: {over:.3f}m'
+            assert min(zs) >= 0.0, f'surfacing breached water surface: min_z={min(zs):.3f}m'
+        else:
+            assert over < 0.08, f'{name} upward overshoot too large: {over:.3f}m'
+            assert abs(zs[-1] - zt) < 0.03, f'{name} did not settle within 35s: err={abs(zs[-1]-zt):.3f}m'

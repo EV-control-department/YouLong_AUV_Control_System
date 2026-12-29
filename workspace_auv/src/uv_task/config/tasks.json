@@ -243,7 +243,16 @@
         ],
         "field_min_obstacle_quality": 0.15,
         "field_obstacle_max_age_s": 60.0,
-        "field_stall_timeout_s": 6.0
+        "field_stall_timeout_s": 6.0,
+        "field_prior_obstacles": [
+          {
+            "class_id": 6,
+            "x": 5.2,
+            "y": -4.0,
+            "radius": 2.25,
+            "keep_with_visual": true
+          }
+        ]
       }
     },
     {
