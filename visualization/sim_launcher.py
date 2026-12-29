@@ -537,6 +537,27 @@ def sync_tasks_priors_to_scene(
         if "navigation_gate" in props else None
     )
 
+    # Compute odom-frame pool inner bounds so noisy priors never land outside physical pool walls
+    _corners_odom = [
+        to_odom(0.0, -12.5),
+        to_odom(0.0, 12.5),
+        to_odom(50.0, -12.5),
+        to_odom(50.0, 12.5),
+    ]
+    _ox_min = min(pt[0] for pt in _corners_odom)
+    _ox_max = max(pt[0] for pt in _corners_odom)
+    _oy_min = min(pt[1] for pt in _corners_odom)
+    _oy_max = max(pt[1] for pt in _corners_odom)
+
+    def clamp_in_pool(x: float, y: float, margin: float = 1.0) -> tuple[float, float]:
+        lo_x, hi_x = _ox_min + margin, _ox_max - margin
+        lo_y, hi_y = _oy_min + margin, _oy_max - margin
+        if lo_x < hi_x:
+            x = max(lo_x, min(hi_x, x))
+        if lo_y < hi_y:
+            y = max(lo_y, min(hi_y, y))
+        return round(x, 2), round(y, 2)
+
     updated: dict[str, Any] = {}
     flare_class_ids = {"blue": 1, "red": 5, "yellow": 7}
     flare_targets_noisy: dict[str, dict[str, Any]] = {}
@@ -544,7 +565,7 @@ def sync_tasks_priors_to_scene(
         key = f"flare_{col}"
         if key in props:
             fx, fy = props[key]
-            nx, ny = jitter(fx, 0.9), jitter(fy, 0.9)
+            nx, ny = clamp_in_pool(jitter(fx, 0.9), jitter(fy, 0.9), margin=1.0)
             flare_targets_noisy[col] = {
                 "flare_class_id": cid,
                 "target_x": nx,
@@ -586,7 +607,7 @@ def sync_tasks_priors_to_scene(
             updated["apriltag_target"] = [p.get("tag_x", 0.4), p.get("tag_y", 0.0)]
         elif name == "approach_blue_drum" and "drum_01_blue" in props:
             bx, by = props["drum_01_blue"]
-            p["target_x"], p["target_y"] = jitter(bx, 1.0), jitter(by, 1.0)
+            p["target_x"], p["target_y"] = clamp_in_pool(jitter(bx, 1.0), jitter(by, 1.0), margin=1.0)
             if orange_noisy is not None:
                 p["field_prior_obstacles"] = [
                     {

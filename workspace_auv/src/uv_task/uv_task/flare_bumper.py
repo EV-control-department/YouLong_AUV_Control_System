@@ -1115,6 +1115,18 @@ class FlareBumper:
         if callable(set_ind):
             set_ind('transit')
 
+        # 0. 将先验目标钳制到池壁安全内边界，防止大先验噪声直接将机器人顶向池壁
+        clamped_tx, clamped_ty = self._clamp_inside_pool(
+            self._target_x, self._target_y, margin=0.85
+        )
+        if clamped_tx != self._target_x or clamped_ty != self._target_y:
+            self._logger.warn(
+                f'FlareBumper[{self._flare_color}]: clamped preset target '
+                f'({self._target_x:.2f},{self._target_y:.2f}) -> '
+                f'({clamped_tx:.2f},{clamped_ty:.2f}) inside pool bounds'
+            )
+            self._target_x, self._target_y = clamped_tx, clamped_ty
+
         # 1. 先调至安全巡航深度 transit_depth（默认 1.15m，安全越过蓝/红桶顶 1.69m，防止刮挂桶沿）
         cur_x, cur_y, _, cur_yaw = self._current_pose_xyzyaw()
         dist_start = math.hypot(self._target_x - cur_x, self._target_y - cur_y)
@@ -1152,6 +1164,11 @@ class FlareBumper:
         spotted = False
         ever_spotted = False
         consecutive_set_failures = 0
+        init_cx, init_cy, _, _ = self._current_pose_xyzyaw()
+        snag_anchor = (init_cx, init_cy)
+        snag_since = self._clock()
+        snag_escapes = 0
+        max_snag_escapes = 2
 
         while self._clock() < deadline and not self._is_cancelled():
             tick = self._clock()
@@ -1159,6 +1176,49 @@ class FlareBumper:
             rem_x = self._target_x - cur_x
             rem_y = self._target_y - cur_y
             rem_dist = math.hypot(rem_x, rem_y)
+
+            # 物理卡杆/顶墙脱困检测：远离 standoff 却连续 >=10s 无净位移时，先回退+横移+小幅上浮脱钩
+            if math.hypot(cur_x - snag_anchor[0], cur_y - snag_anchor[1]) >= 0.25:
+                snag_anchor = (cur_x, cur_y)
+                snag_since = tick
+            elif (
+                rem_dist > self._align_trigger_dist
+                and (tick - snag_since) >= 10.0
+                and snag_escapes < max_snag_escapes
+            ):
+                snag_escapes += 1
+                self._logger.warn(
+                    f'FlareBumper[{self._flare_color}]: transit physically stalled >=10s at '
+                    f'({cur_x:.2f},{cur_y:.2f}) -> executing unhook back-off + sidestep '
+                    f'({snag_escapes}/{max_snag_escapes})'
+                )
+                h_rad = math.radians(heading)
+                side_sign = 1.0 if (snag_escapes % 2 == 1) else -1.0
+                ex_raw = cur_x - 0.9 * math.cos(h_rad) - side_sign * 1.2 * math.sin(h_rad)
+                ey_raw = cur_y - 0.9 * math.sin(h_rad) + side_sign * 1.2 * math.cos(h_rad)
+                ex, ey = self._clamp_inside_pool(ex_raw, ey_raw, margin=0.85)
+                esc_z = min(cruise_z, 0.65)
+                try:
+                    ok_esc, _ = self._node._send_action_goal(
+                        BasicMotion.Goal.SET,
+                        [ex, ey, esc_z, heading],
+                        'xyz',
+                        timeout=10.0,
+                        tolerance=(0.40, 0.40, 0.18, 25.0),
+                    )
+                except TypeError:
+                    ok_esc, _ = self._node._send_action_goal(
+                        BasicMotion.Goal.SET,
+                        [ex, ey, esc_z, heading],
+                        'xyz',
+                        timeout=10.0,
+                    )
+                if ok_esc:
+                    self._node._cmd_x, self._node._cmd_y, self._node._cmd_z = ex, ey, esc_z
+                nx, ny, _, _ = self._current_pose_xyzyaw()
+                snag_anchor = (nx, ny)
+                snag_since = self._clock()
+                continue
 
             tracked_xy = self._best_tracked_flare_odom()
             tracked_dist = (
@@ -1658,15 +1718,51 @@ class FlareBumper:
                 bumped_ok = True
                 contact_confirmed = True
 
-        # 6. 撞完安全脱离：若倒退撞杆或开启 lift_clear_on_hit 且已确认撞击，直接上浮越过杆顶，
-        # 避免盲目倒车 25s 挂死在倒下的动态杆上。
+        # 6. 撞完安全脱离：若倒退撞杆或开启 lift_clear_on_hit 且已确认撞击，
+        # 先短距回退脱离杆体再上浮越过杆顶，防止船头卡死在立标上导致下一任务原地顶杆 150s。
         if (retreat_impact_hit or (self._lift_clear_on_hit and contact_confirmed)) and not self._is_cancelled():
             safe_z = min(self._bump_depth, self._transit_depth)
-            self._logger.info(
-                f'FlareBumper[{self._flare_color}]: lifting to safe depth z={safe_z:.2f}m '
-                f'to clear flare (skipping slow reverse retreat)'
-            )
-            self._set_depth(safe_z)
+            backoff_m = max(0.0, float(self._params.get('lift_clear_backoff_m', 0.85)))
+            if backoff_m > 0.0:
+                cur_x, cur_y, _, cur_yaw = self._current_pose_xyzyaw()
+                b_rad = math.radians(aligned_yaw)
+                bx, by = self._clamp_inside_pool(
+                    cur_x - backoff_m * math.cos(b_rad),
+                    cur_y - backoff_m * math.sin(b_rad),
+                    margin=0.85,
+                )
+                self._logger.info(
+                    f'FlareBumper[{self._flare_color}]: backing off {backoff_m:.2f}m and lifting '
+                    f'to safe depth z={safe_z:.2f}m -> ({bx:.2f}, {by:.2f}, z={safe_z:.2f})'
+                )
+                try:
+                    ok_lc, msg_lc = self._node._send_action_goal(
+                        BasicMotion.Goal.SET,
+                        [bx, by, safe_z, cur_yaw],
+                        'xyz',
+                        timeout=10.0,
+                        tolerance=(0.35, 0.35, 0.15, 25.0),
+                    )
+                except TypeError:
+                    ok_lc, msg_lc = self._node._send_action_goal(
+                        BasicMotion.Goal.SET,
+                        [bx, by, safe_z, cur_yaw],
+                        'xyz',
+                        timeout=10.0,
+                    )
+                if ok_lc:
+                    self._node._cmd_x, self._node._cmd_y, self._node._cmd_z = bx, by, safe_z
+                else:
+                    self._logger.warn(
+                        f'FlareBumper[{self._flare_color}]: back-off + lift SET failed ({msg_lc}) -> depth only'
+                    )
+                    self._set_depth(safe_z)
+            else:
+                self._logger.info(
+                    f'FlareBumper[{self._flare_color}]: lifting to safe depth z={safe_z:.2f}m '
+                    f'to clear flare (skipping slow reverse retreat)'
+                )
+                self._set_depth(safe_z)
         elif self._retreat_dist > 0.0 and not self._is_cancelled():
             if spiral_used:
                 cx, cy, _, cur_yaw = self._current_pose_xyzyaw()

@@ -691,6 +691,23 @@ class DrumApproacher:
 
     def execute(self) -> bool:
         """执行完整蓝桶接近流程。"""
+        # 0. 将带噪蓝桶先验钳制到池壁安全内边界，防止大先验噪声顶向南墙
+        if self._field_tracker is not None:
+            bounds = self._field_tracker._effective_bounds_xy()
+            if bounds is not None:
+                bxmin, bxmax, bymin, bymax = bounds
+                margin = 0.85
+                if bxmin + margin < bxmax - margin and bymin + margin < bymax - margin:
+                    cx_tgt = max(bxmin + margin, min(bxmax - margin, self._target_x))
+                    cy_tgt = max(bymin + margin, min(bymax - margin, self._target_y))
+                    if cx_tgt != self._target_x or cy_tgt != self._target_y:
+                        self._logger.warn(
+                            f'DrumApproacher: clamped preset target '
+                            f'({self._target_x:.2f},{self._target_y:.2f}) -> '
+                            f'({cx_tgt:.2f},{cy_tgt:.2f}) inside pool bounds'
+                        )
+                        self._target_x, self._target_y = cx_tgt, cy_tgt
+
         # 1. 下潜至搜桶深度
         set_ind = getattr(self._node, 'set_indicator', None)
         if callable(set_ind):

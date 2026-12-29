@@ -160,3 +160,153 @@ def test_standoff_stops_at_3m_stays_before_dive_and_looks_prior_then_predicted()
     assert 'looking at predicted' in look_logs[1]
     assert 'spotted flare while looking at predicted' in look_logs[2]
     assert not any('yaw scan' in ln for ln in look_logs)
+
+
+def test_lift_clear_on_hit_backs_off_and_lifts():
+    """lift_clear_on_hit=True must back off ~0.85m along -yaw while lifting to safe_z."""
+    clk = _Clock()
+    node = _FakeRunner(x=13.0, y=0.0, z=0.85, yaw=0.0)
+    bumper = FlareBumper(
+        node,
+        {
+            'flare_color': 'red',
+            'flare_class_id': 5,
+            'target_x': 15.0,
+            'target_y': 0.0,
+            'transit_depth': 0.85,
+            'bump_depth': 1.15,
+            'align_trigger_dist': 3.0,
+            'look_hold_s': 0.1,
+            'look_min_hits': 1,
+            'align_observations': 2,
+            'align_interval': 0.05,
+            'align_pre_settle_s': 0.0,
+            'unseen_confirm_enabled': False,
+            'stall_confirm_enabled': True,
+            'stall_min_advance_m': 0.2,
+            'contact_detect_dist': 1.5,
+            'contact_stall_s': 0.3,
+            'bump_overshoot': 0.5,
+            'lift_clear_on_hit': True,
+            'lift_clear_backoff_m': 0.85,
+            'use_field_nav': False,
+            'spiral_fallback_enabled': False,
+            'retreat_distance': 1.2,
+            'max_bump_attempts': 1,
+        },
+        clock=clk.now,
+        sleep=clk.sleep,
+    )
+    orig_send = node._send_action_goal
+
+    def stall_send(cmd_type, target, axes='', **kw):
+        # Advance forward to 14.3m then freeze against flare pole to trigger stall contact
+        if kw.get('update_only') and cmd_type == BasicMotion.Goal.SET:
+            node.goals.append({'cmd_type': cmd_type, 'target': list(target), 'axes': axes, 'update_only': True})
+            if node._robot_pose[0] < 14.3:
+                node._robot_pose[0] = min(14.3, target[0])
+            return True, 'ok'
+        return orig_send(cmd_type, target, axes, **kw)
+
+    node._send_action_goal = stall_send
+    bumper._det_cb('front_left', _det_arr(5, 640.0, 480.0))
+    bumper._det_cb('front_right', _det_arr(5, 640.0, 480.0))
+    try:
+        assert bumper.execute() is True
+    finally:
+        bumper.destroy()
+
+    # Verify final non-update SET is 'xyz' lifting to 0.85m while backing off along -X (~0.85m)
+    lift_goals = [
+        g for g in node.goals
+        if g['cmd_type'] == BasicMotion.Goal.SET and g['axes'] == 'xyz' and abs(g['target'][2] - 0.85) < 1e-3
+    ]
+    assert len(lift_goals) >= 1
+    gx, gy, gz, _ = lift_goals[-1]['target']
+    assert gz == pytest.approx(0.85, abs=1e-3)
+    assert gx < 14.3 - 0.65, f'expected back-off from 14.3m, got {gx:.2f}m'
+    assert abs(gy) < 0.1
+
+
+def test_transit_snag_escape_triggers_after_10s_stall():
+    """Physical stall >=10s during transit (before standoff) triggers unhook back-off + sidestep."""
+    clk = _Clock()
+    node = _FakeRunner(x=5.0, y=0.0, z=0.85, yaw=0.0)
+    bumper = FlareBumper(
+        node,
+        {
+            'flare_color': 'blue',
+            'flare_class_id': 1,
+            'target_x': 15.0,
+            'target_y': 0.0,
+            'transit_depth': 0.85,
+            'bump_depth': 1.15,
+            'align_trigger_dist': 2.6,
+            'approach_timeout': 14.0,
+            'step_period': 1.0,
+            'use_field_nav': False,
+            'spiral_fallback_enabled': False,
+            'retreat_distance': 0.0,
+            'max_bump_attempts': 1,
+        },
+        clock=clk.now,
+        sleep=clk.sleep,
+    )
+    orig_send = node._send_action_goal
+
+    def frozen_send(cmd_type, target, axes='', **kw):
+        node.goals.append({'cmd_type': cmd_type, 'target': list(target), 'axes': axes, 'update_only': kw.get('update_only', False)})
+        # Keep robot frozen at (5.0, 0.0) during update_only transit commands
+        if not kw.get('update_only'):
+            return orig_send(cmd_type, target, axes, **kw)
+        return True, 'ok'
+
+    node._send_action_goal = frozen_send
+    try:
+        bumper.execute()
+    finally:
+        bumper.destroy()
+
+    unhook_logs = [ln for ln in node._logger.lines if 'executing unhook back-off + sidestep' in ln]
+    assert len(unhook_logs) >= 1, f'expected unhook escape log, got: {node._logger.lines}'
+    esc_goals = [
+        g for g in node.goals
+        if g['cmd_type'] == BasicMotion.Goal.SET and g['axes'] == 'xyz' and not g['update_only']
+    ]
+    assert len(esc_goals) >= 1
+    ex, ey, ez, _ = esc_goals[0]['target']
+    assert ex < 5.0 - 0.5
+    assert abs(ey) > 0.8
+    assert ez <= 0.66
+
+
+def test_out_of_pool_preset_is_clamped_before_transit():
+    """Out-of-bounds preset target_y=13.5 must be clamped inside field_bounds_xy with 0.85m margin."""
+    clk = _Clock()
+    node = _FakeRunner(x=10.0, y=5.0, z=0.85, yaw=0.0)
+    bumper = FlareBumper(
+        node,
+        {
+            'flare_color': 'blue',
+            'flare_class_id': 1,
+            'target_x': 15.0,
+            'target_y': 13.5,
+            'transit_depth': 0.85,
+            'bump_depth': 1.15,
+            'align_trigger_dist': 2.6,
+            'approach_timeout': 1.0,
+            'use_field_nav': True,
+            'field_bounds_xy': [0.0, 25.0, -12.5, 12.5],
+            'spiral_fallback_enabled': False,
+            'retreat_distance': 0.0,
+            'max_bump_attempts': 1,
+        },
+        clock=clk.now,
+        sleep=clk.sleep,
+    )
+    try:
+        bumper.execute()
+    finally:
+        bumper.destroy()
+    assert bumper._target_y <= 11.65 + 1e-6
+    assert any('clamped preset target' in ln for ln in node._logger.lines)
