@@ -1348,7 +1348,12 @@ class FlareBumper:
             )
             if not ok:
                 consecutive_set_failures += 1
-                if 'waiting for valid odom' in str(msg).lower() and consecutive_set_failures <= 5:
+                msg_low = str(msg).lower()
+                if ('waiting for valid odom' in msg_low or 'result timeout' in msg_low) and consecutive_set_failures <= 3:
+                    self._logger.warn(
+                        f'FlareBumper[{self._flare_color}]: transient approach SET failure '
+                        f'({msg}) retry {consecutive_set_failures}/3'
+                    )
                     self._sleep(self._step_period)
                     continue
                 self._logger.error(f'FlareBumper[{self._flare_color}]: approach SET failed: {msg}')
@@ -1571,6 +1576,7 @@ class FlareBumper:
             unseen_miss_logged = False
             bumped_ok = False
             contact_confirmed = False
+            consecutive_bump_set_failures = 0
             start_bump_x, start_bump_y = cur_x, cur_y
             prev_sample: tuple[float, float, float] | None = None
             jerk_pending: dict | None = None
@@ -1772,10 +1778,19 @@ class FlareBumper:
                     update_only=True,
                 )
                 if ok:
+                    consecutive_bump_set_failures = 0
                     self._node._cmd_x, self._node._cmd_y, self._node._cmd_yaw = tx, ty, aligned_yaw
-                elif 'waiting for valid odom' not in str(msg).lower():
-                    self._logger.error(f'FlareBumper[{self._flare_color}]: bump SET failed: {msg}')
-                    return False
+                else:
+                    consecutive_bump_set_failures += 1
+                    msg_low = str(msg).lower()
+                    if ('waiting for valid odom' in msg_low or 'result timeout' in msg_low) and consecutive_bump_set_failures <= 3:
+                        self._logger.warn(
+                            f'FlareBumper[{self._flare_color}]: transient bump SET failure '
+                            f'({msg}) retry {consecutive_bump_set_failures}/3'
+                        )
+                    else:
+                        self._logger.error(f'FlareBumper[{self._flare_color}]: bump SET failed: {msg}')
+                        return False
 
                 elapsed = self._clock() - tick
                 if elapsed < self._step_period:

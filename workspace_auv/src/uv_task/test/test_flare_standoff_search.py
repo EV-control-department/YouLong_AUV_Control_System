@@ -454,3 +454,59 @@ def test_dyn_impact_confirms_sustained_near_flare_decel():
         max_t=4.5,
     )
     assert any('DYN IMPACT detected on attempt 1!' in ln for ln in logs), logs
+
+
+def test_transient_result_timeout_retries_instead_of_aborting():
+    """Single transient DDS Result timeout during approach/bump streaming SET must retry."""
+    clk = _Clock()
+    node = _FakeRunner(x=10.0, y=0.0, z=0.85, yaw=0.0)
+    bumper = FlareBumper(
+        node,
+        {
+            'flare_color': 'yellow',
+            'flare_class_id': 7,
+            'target_x': 15.0,
+            'target_y': 0.0,
+            'transit_depth': 0.85,
+            'bump_depth': 1.15,
+            'align_trigger_dist': 2.6,
+            'look_hold_s': 0.05,
+            'look_min_hits': 1,
+            'align_observations': 2,
+            'align_interval': 0.05,
+            'align_pre_settle_s': 0.0,
+            'unseen_confirm_enabled': False,
+            'stall_confirm_enabled': True,
+            'stall_min_advance_m': 0.2,
+            'contact_detect_dist': 1.5,
+            'contact_stall_s': 0.3,
+            'lift_clear_on_hit': False,
+            'use_field_nav': False,
+            'spiral_fallback_enabled': False,
+            'retreat_distance': 0.0,
+            'max_bump_attempts': 1,
+        },
+        clock=clk.now,
+        sleep=clk.sleep,
+    )
+    orig_send = node._send_action_goal
+    update_calls = [0]
+
+    def flaky_send(cmd_type, target, axes='', **kw):
+        if kw.get('update_only') and cmd_type == BasicMotion.Goal.SET:
+            update_calls[0] += 1
+            if update_calls[0] == 2:
+                return False, 'Result timeout'
+            if node._robot_pose[0] < 14.3:
+                node._robot_pose[0] = min(14.3, target[0])
+            return True, 'ok'
+        return orig_send(cmd_type, target, axes, **kw)
+
+    node._send_action_goal = flaky_send
+    bumper._det_cb('front_left', _det_arr(7, 640.0, 480.0))
+    bumper._det_cb('front_right', _det_arr(7, 640.0, 480.0))
+    try:
+        assert bumper.execute() is True
+    finally:
+        bumper.destroy()
+    assert any('transient approach SET failure (Result timeout) retry 1/3' in ln for ln in node._logger.lines)
