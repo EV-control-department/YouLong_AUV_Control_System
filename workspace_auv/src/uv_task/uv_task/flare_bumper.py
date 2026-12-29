@@ -1942,6 +1942,15 @@ class FlareBumper:
 
     def _spiral_sweep_bump(self, center_x: float, center_y: float, depth: float) -> bool:
         """未确认物理接触时的渐扩螺旋扫撞兜底，沿切线朝向推进，停滞即判实撞成功。"""
+        sx0, sy0, _, _ = self._current_pose_xyzyaw()
+        init_dist = math.hypot(sx0 - center_x, sy0 - center_y)
+        max_start_dist = max(4.0, self._spiral_max_radius + 2.8)
+        if init_dist > max_start_dist:
+            self._logger.warn(
+                f'FlareBumper[{self._flare_color}]: too far from spiral center '
+                f'({init_dist:.2f}m > {max_start_dist:.2f}m) -> skipping blind spiral sweep at z={depth:.2f}m'
+            )
+            return False
         self._logger.warn(
             f'FlareBumper[{self._flare_color}]: no physical contact confirmed -> '
             f'starting spiral sweep around ({center_x:.2f}, {center_y:.2f}) '

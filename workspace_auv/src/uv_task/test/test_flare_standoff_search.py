@@ -702,3 +702,27 @@ def test_spiral_sweep_scales_timeout_and_ignores_open_water_progress_timeout():
     assert calls[0][1] > 15.0  # scaled well above 8.0s for ~2.0m approach!
     assert any('open water' in ln for ln in node._logger.lines), node._logger.lines
     assert any('spiral contact/blocked' in ln for ln in node._logger.lines), node._logger.lines
+
+
+def test_spiral_sweep_aborts_when_too_far_from_center():
+    """150743 regression: refuse blind spiral sweep at bump depth when >4.0m from center."""
+    clk = _Clock()
+    node = _FakeRunner(x=15.0, y=-8.5, z=1.15, yaw=0.0)
+    bumper = FlareBumper(
+        node,
+        {
+            'flare_color': 'blue',
+            'flare_class_id': 1,
+            'target_x': 15.0,
+            'target_y': 0.0,
+            'spiral_max_radius': 1.2,
+        },
+        clock=clk.now,
+        sleep=clk.sleep,
+    )
+    try:
+        assert bumper._spiral_sweep_bump(15.0, 0.0, 1.15) is False
+    finally:
+        bumper.destroy()
+    assert node.goals == []
+    assert any('skipping blind spiral sweep' in ln for ln in node._logger.lines), node._logger.lines
