@@ -1968,6 +1968,15 @@ class FlareBumper:
         stall_anchor = None
         stall_since = None
 
+        # 先刹停前冲惯性，避免进入螺旋首段 170° 折返产生 U 型回摆，导致净位移误判为受阻撞击
+        self._node._send_action_goal(
+            BasicMotion.Goal.STAY,
+            [0.0, 0.0, 0.0, 0.0],
+            '',
+            timeout=min(2.0, max(0.5, deadline - self._clock())),
+            quiet=True,
+        )
+
         for _ in range(max(1, max_steps)):
             if self._is_cancelled() or self._clock() >= deadline:
                 break
@@ -1994,7 +2003,7 @@ class FlareBumper:
             moved = math.hypot(cx - sx, cy - sy)
             dist_center = math.hypot(cx - center_x, cy - center_y)
             if not ok and 'waiting for valid odom' not in str(msg).lower():
-                min_progress = max(0.15, self._contact_stall_move * 3.0)
+                min_progress = max(0.12, self._contact_stall_move * 2.4)
                 if moved < min_progress and dist_center <= max(1.50, self._spiral_max_radius + 0.30):
                     self._logger.info(
                         f'FlareBumper[{self._flare_color}]: spiral contact/blocked at '

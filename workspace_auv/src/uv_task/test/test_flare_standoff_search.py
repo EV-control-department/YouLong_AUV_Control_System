@@ -680,8 +680,12 @@ def test_spiral_sweep_scales_timeout_and_ignores_open_water_progress_timeout():
         sleep=clk.sleep,
     )
     calls = []
+    cmd_seq = []
 
     def spy_send(cmd_type, target, axes='', timeout=10.0, **kw):
+        cmd_seq.append(cmd_type)
+        if cmd_type == BasicMotion.Goal.STAY:
+            return True, 'ok'
         calls.append((list(target), timeout))
         if len(calls) == 1:
             # Move 1.1m toward center before timing out in open water -> MUST continue!
@@ -698,10 +702,63 @@ def test_spiral_sweep_scales_timeout_and_ignores_open_water_progress_timeout():
         assert bumper._spiral_sweep_bump(15.0, 0.0, 1.15) is True
     finally:
         bumper.destroy()
+    assert cmd_seq[0] == BasicMotion.Goal.STAY
+    assert cmd_seq[1] == BasicMotion.Goal.WMOVE
     assert len(calls) >= 2
     assert calls[0][1] > 15.0  # scaled well above 8.0s for ~2.0m approach!
     assert any('open water' in ln for ln in node._logger.lines), node._logger.lines
     assert any('spiral contact/blocked' in ln for ln in node._logger.lines), node._logger.lines
+
+
+def test_spiral_sweep_stays_first_and_rejects_015m_uturn_displacement():
+    """221719 regression: STAY before spiral and moved=0.149m timeout MUST NOT confirm contact."""
+    clk = _Clock()
+    node = _FakeRunner(x=15.10, y=1.49, z=1.15, yaw=-80.0)
+    bumper = FlareBumper(
+        node,
+        {
+            'flare_color': 'red',
+            'flare_class_id': 5,
+            'target_x': 15.05,
+            'target_y': 2.55,
+            'spiral_start_radius': 0.3,
+            'spiral_max_radius': 0.6,
+            'spiral_radius_step': 0.3,
+            'spiral_angle_step_deg': 180.0,
+            'spiral_waypoint_timeout': 8.0,
+            'spiral_timeout': 60.0,
+            'field_bounds_xy': [0.0, 25.0, -12.5, 12.5],
+        },
+        clock=clk.now,
+        sleep=clk.sleep,
+    )
+    cmd_seq = []
+    wp_idx = [0]
+
+    def spy_send(cmd_type, target, axes='', timeout=10.0, **kw):
+        cmd_seq.append(cmd_type)
+        if cmd_type == BasicMotion.Goal.STAY:
+            return True, 'ok'
+        wp_idx[0] += 1
+        if wp_idx[0] == 1:
+            # Mimic 221719 net Euclidean displacement ~0.149m after U-turn timeout -> MUST continue!
+            node._robot_pose[1] += 0.149
+            clk.sleep(timeout)
+            return False, 'motion timeout'
+        # Genuine block (moved 0.11m, matching 153155) -> MUST confirm contact!
+        node._robot_pose[1] += 0.11
+        clk.sleep(1.0)
+        return False, 'motion timeout'
+
+    node._send_action_goal = spy_send
+    try:
+        assert bumper._spiral_sweep_bump(15.05, 2.55, 1.15) is True
+    finally:
+        bumper.destroy()
+    assert cmd_seq[0] == BasicMotion.Goal.STAY
+    assert wp_idx[0] == 2
+    assert any('open water' in ln for ln in node._logger.lines), node._logger.lines
+    assert any('moved=0.11m' in ln for ln in node._logger.lines), node._logger.lines
 
 
 def test_spiral_sweep_aborts_when_too_far_from_center():
