@@ -655,3 +655,50 @@ def test_stall_confirm_rejects_wall_slam_past_flare():
     finally:
         bumper.destroy()
     assert not any('physical contact confirmed' in ln for ln in node._logger.lines), node._logger.lines
+
+
+def test_spiral_sweep_scales_timeout_and_ignores_open_water_progress_timeout():
+    """133359 regression: spiral sweep must scale wp timeout and NOT declare hit when moving in open water."""
+    clk = _Clock()
+    node = _FakeRunner(x=15.0, y=-2.0, z=1.15, yaw=0.0)
+    bumper = FlareBumper(
+        node,
+        {
+            'flare_color': 'blue',
+            'flare_class_id': 1,
+            'target_x': 15.0,
+            'target_y': 0.0,
+            'spiral_start_radius': 0.3,
+            'spiral_max_radius': 0.6,
+            'spiral_radius_step': 0.3,
+            'spiral_angle_step_deg': 180.0,
+            'spiral_waypoint_timeout': 8.0,
+            'spiral_timeout': 60.0,
+            'field_bounds_xy': [0.0, 25.0, -12.5, 12.5],
+        },
+        clock=clk.now,
+        sleep=clk.sleep,
+    )
+    calls = []
+
+    def spy_send(cmd_type, target, axes='', timeout=10.0, **kw):
+        calls.append((list(target), timeout))
+        if len(calls) == 1:
+            # Move 1.1m toward center before timing out in open water -> MUST continue!
+            node._robot_pose[1] += 1.1
+            clk.sleep(timeout)
+            return False, 'motion timeout'
+        # On wp 2, truly blocked (moved 0.02m near center) -> confirm contact!
+        node._robot_pose[1] = -0.1
+        clk.sleep(1.0)
+        return False, 'motion timeout'
+
+    node._send_action_goal = spy_send
+    try:
+        assert bumper._spiral_sweep_bump(15.0, 0.0, 1.15) is True
+    finally:
+        bumper.destroy()
+    assert len(calls) >= 2
+    assert calls[0][1] > 15.0  # scaled well above 8.0s for ~2.0m approach!
+    assert any('open water' in ln for ln in node._logger.lines), node._logger.lines
+    assert any('spiral contact/blocked' in ln for ln in node._logger.lines), node._logger.lines

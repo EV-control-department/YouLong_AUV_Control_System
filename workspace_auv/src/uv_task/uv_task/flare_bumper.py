@@ -1961,26 +1961,46 @@ class FlareBumper:
             if self._is_cancelled() or self._clock() >= deadline:
                 break
             rad = math.radians(angle_deg)
-            wx = center_x + radius * math.cos(rad)
-            wy = center_y + radius * math.sin(rad)
+            wx, wy = self._clamp_inside_pool(
+                center_x + radius * math.cos(rad),
+                center_y + radius * math.sin(rad),
+                margin=0.85,
+            )
+            sx, sy, _, _ = self._current_pose_xyzyaw()
+            wp_dist = math.hypot(wx - sx, wy - sy)
             # 朝向切线方向推进（船头向前，既提高撞击截面积也保持前视相机视野）
             tangent_yaw = _wrap_deg(angle_deg + 90.0)
+            wp_timeout = max(self._spiral_wp_timeout, min(28.0, wp_dist / 0.09 + 8.0))
             ok, msg = self._node._send_action_goal(
                 BasicMotion.Goal.WMOVE,
                 [wx, wy, depth, tangent_yaw],
                 'xyzrz',
-                timeout=min(self._spiral_wp_timeout, max(1.0, deadline - self._clock())),
+                timeout=min(wp_timeout, max(1.0, deadline - self._clock())),
                 quiet=True,
             )
             now = self._clock()
             cx, cy, _, _ = self._current_pose_xyzyaw()
+            moved = math.hypot(cx - sx, cy - sy)
+            dist_center = math.hypot(cx - center_x, cy - center_y)
             if not ok and 'waiting for valid odom' not in str(msg).lower():
-                self._logger.info(
-                    f'FlareBumper[{self._flare_color}]: spiral contact/blocked at '
-                    f'({cx:.2f}, {cy:.2f}) r={radius:.2f}m ({msg})'
+                min_progress = max(0.15, self._contact_stall_move * 3.0)
+                if moved < min_progress and dist_center <= max(1.50, self._spiral_max_radius + 0.30):
+                    self._logger.info(
+                        f'FlareBumper[{self._flare_color}]: spiral contact/blocked at '
+                        f'({cx:.2f}, {cy:.2f}) r={radius:.2f}m moved={moved:.2f}m ({msg})'
+                    )
+                    self._node._cmd_x, self._node._cmd_y, self._node._cmd_yaw = cx, cy, tangent_yaw
+                    return True
+                self._logger.warn(
+                    f'FlareBumper[{self._flare_color}]: spiral wp timed out in open water '
+                    f'(moved={moved:.2f}m, dist_center={dist_center:.2f}m, r={radius:.2f}m, {msg}) -> continuing'
                 )
                 self._node._cmd_x, self._node._cmd_y, self._node._cmd_yaw = cx, cy, tangent_yaw
-                return True
+                angle_deg += self._spiral_angle_step_deg
+                radius += self._spiral_radius_step * (self._spiral_angle_step_deg / 360.0)
+                if radius > self._spiral_max_radius:
+                    break
+                continue
 
             self._node._cmd_x, self._node._cmd_y, self._node._cmd_yaw = wx, wy, tangent_yaw
             if stall_anchor is None or math.hypot(cx - stall_anchor[0], cy - stall_anchor[1]) >= self._contact_stall_move:
