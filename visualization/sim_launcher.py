@@ -446,8 +446,44 @@ def prepare_scenario(
     return ACTIVE_SCN_NAME, ACTIVE_SCN_PATH, info
 
 
+def _reap_zombies() -> None:
+    """Reap orphaned child zombies when running as PID 1 inside Docker."""
+    while True:
+        try:
+            pid, _ = os.waitpid(-1, os.WNOHANG)
+            if pid <= 0:
+                break
+        except ChildProcessError:
+            break
+        except Exception:
+            break
+
+
+def _cleanup_stale_fastrtps_shm(min_age_s: float = 10.0) -> int:
+    """Remove orphaned /dev/shm/fastrtps_* files owned by this UID when no ROS sim is active."""
+    shm = Path("/dev/shm")
+    if not shm.is_dir():
+        return 0
+    active_pat = r"stonefish_simulator|ros2 launch|workspace_(sim|auv)/install(_foxy)?/"
+    r = subprocess.run(["pgrep", "-f", active_pat], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if r.returncode == 0:
+        return 0
+    uid = os.getuid()
+    now = time.time()
+    removed = 0
+    for p in shm.glob("fastrtps_*"):
+        try:
+            st = p.stat()
+            if st.st_uid == uid and (now - st.st_mtime) >= min_age_s:
+                p.unlink()
+                removed += 1
+        except OSError:
+            pass
+    return removed
+
+
 def sweep_stray_nodes() -> None:
-    pattern = f"{REPO_ROOT}/workspace_(sim|auv)/install/"
+    pattern = f"{REPO_ROOT}/workspace_(sim|auv)/install(_foxy)?/"
     try:
         r = subprocess.run(["pgrep", "-f", pattern], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if r.returncode == 0:
@@ -456,6 +492,8 @@ def sweep_stray_nodes() -> None:
             subprocess.run(["pkill", "-KILL", "-f", pattern], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except Exception:
         pass
+    _reap_zombies()
+    _cleanup_stale_fastrtps_shm()
 
 
 def sync_tasks_priors_to_scene(

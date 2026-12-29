@@ -229,3 +229,45 @@ def test_normalized_force_roundtrip_and_yaw_mask(ros_context):
         assert node._wire_forces()[5] == pytest.approx(.3)
     finally:
         node.destroy_node()
+
+
+def test_thruster_subscription_watchdog_recreates_when_armed_without_sub(ros_context):
+    node = _node(ros_context, 'mcu_sim_sub_watchdog')
+    try:
+        recreated = []
+        destroyed = []
+
+        class _StubPub:
+            def __init__(self, count: int) -> None:
+                self._count = count
+            def get_subscription_count(self) -> int:
+                return self._count
+
+        node.thruster_pub = _StubPub(0)
+        orig_destroy = node.destroy_publisher
+        orig_create = node.create_publisher
+        node.destroy_publisher = lambda pub: destroyed.append(pub)
+        node.create_publisher = lambda *a, **kw: (recreated.append((a, kw)) or _StubPub(1))
+
+        try:
+            # Disarmed: never recreates
+            node._check_thruster_subscription(now_mono=10.0)
+            node._check_thruster_subscription(now_mono=15.0)
+            assert recreated == []
+
+            # Armed + 0 subscribers for >= 2.0s: recreates publisher once
+            _remote_arm(node)
+            node._check_thruster_subscription(now_mono=20.0)
+            node._check_thruster_subscription(now_mono=21.5)
+            assert recreated == []
+            node._check_thruster_subscription(now_mono=22.1)
+            assert len(recreated) == 1
+            assert len(destroyed) == 1
+            # Matched after recreate
+            node._check_thruster_subscription(now_mono=23.0)
+            assert node._thruster_sub_matched is True
+        finally:
+            node.destroy_publisher = orig_destroy
+            node.create_publisher = orig_create
+    finally:
+        node.destroy_node()

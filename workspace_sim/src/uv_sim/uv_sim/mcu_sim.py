@@ -89,6 +89,10 @@ class McuSimNode(Node):
         self.thruster_pub = self.create_publisher(
             Float64MultiArray, '/auv/thrusters_cmd', 10
         )
+        self._thruster_sub_matched = False
+        self._thruster_no_sub_since = None
+        self._thruster_recreate_last = -1e9
+        self._thruster_sub_check_last = -1e9
 
         if self._hil_mode:
             self._init_relay()
@@ -441,11 +445,64 @@ class McuSimNode(Node):
         # republishing zeros while disarmed.
         self._publish_thrust_from_4dof(0.0, 0.0, 0.0, 0.0)
 
+    def _check_thruster_subscription(self, now_mono: float | None = None) -> None:
+        """Detect FastRTPS discovery drops on ``/auv/thrusters_cmd`` and recreate publisher.
+
+        In workbench run ``093745`` (~1/14 starts), ``stonefish_simulator`` booted
+        cleanly while ``mcu_sim`` published armed thrust for 854s with zero actuation
+        (101 stale ``/dev/shm/fastrtps_*`` segments accumulated across relaunches).
+        """
+        get_cnt = getattr(self.thruster_pub, 'get_subscription_count', None)
+        if not callable(get_cnt):
+            return
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        if now - getattr(self, '_thruster_sub_check_last', -1e9) < 0.5:
+            return
+        self._thruster_sub_check_last = now
+        try:
+            sub_cnt = int(get_cnt())
+        except Exception:
+            return
+        if sub_cnt > 0:
+            self._thruster_no_sub_since = None
+            if not getattr(self, '_thruster_sub_matched', False):
+                self._thruster_sub_matched = True
+                self.get_logger().info(
+                    f'/auv/thrusters_cmd subscriber matched (count={sub_cnt})'
+                )
+            return
+        self._thruster_sub_matched = False
+        if self._controller is None or not self._controller.armed:
+            self._thruster_no_sub_since = None
+            return
+        if self._thruster_no_sub_since is None:
+            self._thruster_no_sub_since = now
+            return
+        if (now - self._thruster_no_sub_since) < 2.0:
+            return
+        if (now - getattr(self, '_thruster_recreate_last', 0.0)) < 5.0:
+            return
+        self._thruster_recreate_last = now
+        self._thruster_no_sub_since = now
+        self.get_logger().error(
+            'NO subscriber on /auv/thrusters_cmd while armed for >=2.0s '
+            '(possible FastRTPS discovery drop) -> recreating publisher!'
+        )
+        old_pub = self.thruster_pub
+        try:
+            self.destroy_publisher(old_pub)
+        except Exception:
+            pass
+        self.thruster_pub = self.create_publisher(
+            Float64MultiArray, '/auv/thrusters_cmd', 10
+        )
+
     # ── control step and status publishing ──────────────────────────────────
 
     def _tick_60hz(self) -> None:
         """60 Hz control tick, with rate-gated status/thrust publishing."""
         self._check_heartbeat_timeout()
+        self._check_thruster_subscription()
 
         self._tick = (self._tick + 1) % TICK_CYCLE
         if self._tick % STATUS_EVERY_N_TICKS == 0:
