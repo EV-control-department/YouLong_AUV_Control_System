@@ -76,7 +76,7 @@ _MAX_YAW_STEP_DEG = 8.0         # 单次观测允许的最大航向跳变角 (de
 _BUMP_OVERSHOOT = 0.45          # 撞击穿透余量 (m)：在测距距离上多前冲该距离确保实撞
 _UNSEEN_CONFIRM_ENABLED = True  # 实机撞杆判据：一直前进直至前视连续 unseen_confirm_dist_m 看不到该标杆
 _UNSEEN_CONFIRM_DIST_M = 1.0    # 前视连续丢失标杆的前进确认距离 (m，实机杆会被撞倒)
-_UNSEEN_CENTER_NORM_X = 0.55    # 消失时 |px-cx|/(w/2) <= 此值视为从正中消失（撞倒/正撞），否则疑似侧偏漏撞
+_UNSEEN_CENTER_NORM_X = 0.35    # 消失时 |px-cx|/(w/2) <= 此值视为从正中消失（撞倒/正撞），否则疑似侧偏漏撞
 _BUMP_SERVO_ENABLED = True      # 撞击途中保留弱闭环视觉锁中，减少侧偏擦过
 _BUMP_SERVO_GAIN = 0.20         # 撞击途中微调 yaw 的 EMA 系数
 _STALL_CONFIRM_ENABLED = True   # 仿真刚性杆兜底判据：贴近后受阻停滞即判定实撞成功
@@ -1573,6 +1573,7 @@ class FlareBumper:
             saw_flare_in_bump = bool(aligned_ok)
             last_seen_norm_x: float | None = 0.0 if aligned_ok else None
             unseen_anchor = None
+            unseen_anchor_dist = None
             unseen_miss_logged = False
             bumped_ok = False
             contact_confirmed = False
@@ -1687,6 +1688,7 @@ class FlareBumper:
                     saw_flare_in_bump = True
                     last_seen_norm_x = vis_norm_x
                     unseen_anchor = None
+                    unseen_anchor_dist = None
                     unseen_miss_logged = False
                     if self._bump_servo_enabled and rem_goal > 0.6:
                         meas_now = self._measure_flare_bearing_and_pos()
@@ -1698,18 +1700,42 @@ class FlareBumper:
                 elif self._unseen_confirm_enabled and saw_flare_in_bump:
                     if unseen_anchor is None:
                         unseen_anchor = (cx, cy)
+                        unseen_anchor_dist = dist_flare
                     unseen_dist = (
                         (cx - unseen_anchor[0]) * math.cos(rad)
                         + (cy - unseen_anchor[1]) * math.sin(rad)
                     )
                     if unseen_dist >= self._unseen_confirm_dist_m:
-                        # 区分正撞/撞倒 vs 侧偏滑出视野：仅从画面中央消失才判命中
-                        if last_seen_norm_x is not None and last_seen_norm_x <= self._unseen_center_norm_x:
+                        # 区分正撞/撞倒 vs 盲撞迷雾丢失/侧偏滑出：
+                        # 仅在 (1) 撞前已视觉对准 (2) 消失位置贴近立标 (3) 从画面中央消失 时才判命中
+                        max_vanish_dist = max(1.10, self._contact_detect_dist + 0.20)
+                        near_vanish = (
+                            unseen_anchor_dist is not None
+                            and unseen_anchor_dist <= max_vanish_dist
+                        )
+                        if not aligned_ok:
+                            if not unseen_miss_logged:
+                                unseen_miss_logged = True
+                                self._logger.warn(
+                                    f'FlareBumper[{self._flare_color}]: flare unseen for {unseen_dist:.2f}m '
+                                    f'during BLIND bump (aligned_ok=False, norm_x={last_seen_norm_x}) -> '
+                                    f'NOT confirming hit (keep going for stall/retry/spiral)!'
+                                )
+                        elif not near_vanish:
+                            if not unseen_miss_logged:
+                                unseen_miss_logged = True
+                                self._logger.warn(
+                                    f'FlareBumper[{self._flare_color}]: flare vanished TOO FAR from estimate '
+                                    f'(anchor_dist={unseen_anchor_dist:.2f}m > {max_vanish_dist:.2f}m) -> '
+                                    f'likely fog/occlusion, NOT confirming hit!'
+                                )
+                        elif last_seen_norm_x is not None and last_seen_norm_x <= self._unseen_center_norm_x:
                             bumped_ok = True
                             contact_confirmed = True
                             self._logger.info(
                                 f'FlareBumper[{self._flare_color}]: flare vanished at CENTER '
-                                f'(norm_x={last_seen_norm_x:.2f} <= {self._unseen_center_norm_x:.2f}) '
+                                f'(norm_x={last_seen_norm_x:.2f} <= {self._unseen_center_norm_x:.2f}, '
+                                f'anchor_dist={unseen_anchor_dist:.2f}m) '
                                 f'and unseen for {unseen_dist:.2f}m on attempt {attempt} -> confirmed hit/knockdown!'
                             )
                             break

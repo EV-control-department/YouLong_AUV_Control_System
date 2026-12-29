@@ -510,3 +510,97 @@ def test_transient_result_timeout_retries_instead_of_aborting():
     finally:
         bumper.destroy()
     assert any('transient approach SET failure (Result timeout) retry 1/3' in ln for ln in node._logger.lines)
+
+
+def _run_unseen_confirm_case(*, aligned: bool, vanish_norm_x: float, start_x: float, flare_x: float, vanish_after_x: float):
+    clk = _Clock()
+    node = _FakeRunner(x=start_x, y=0.0, z=0.85, yaw=0.0)
+    bumper = FlareBumper(
+        node,
+        {
+            'flare_color': 'yellow',
+            'flare_class_id': 7,
+            'target_x': flare_x,
+            'target_y': 0.0,
+            'transit_depth': 0.85,
+            'bump_depth': 1.15,
+            'align_trigger_dist': 5.0,
+            'look_hold_s': 0.05,
+            'look_min_hits': 1,
+            'yaw_scan_enabled': False,
+            'align_observations': 2,
+            'align_interval': 0.05,
+            'align_pre_settle_s': 0.0,
+            'unseen_confirm_enabled': True,
+            'unseen_confirm_dist_m': 1.0,
+            'stall_confirm_enabled': False,
+            'jerk_confirm_enabled': False,
+            'contact_detect_dist': 0.90,
+            'bump_overshoot': 1.5,
+            'bump_servo_enabled': False,
+            'step_period': 0.1,
+            'use_field_nav': False,
+            'spiral_fallback_enabled': False,
+            'retreat_distance': 0.0,
+            'max_bump_attempts': 1,
+        },
+        clock=clk.now,
+        sleep=clk.sleep,
+    )
+    # Scale px relative to bumper's configured front image width so norm_x == vanish_norm_x
+    w = float(bumper._front_size[0])
+    cx_img = w / 2.0
+    px = cx_img + vanish_norm_x * cx_img
+    orig_send = node._send_action_goal
+
+    def move_send(cmd_type, target, axes='', **kw):
+        if kw.get('update_only') and cmd_type == BasicMotion.Goal.SET:
+            in_bump = any('bumping flare' in ln for ln in node._logger.lines)
+            if in_bump:
+                node._robot_pose[0] = min(target[0], node._robot_pose[0] + 0.25)
+                if node._robot_pose[0] < vanish_after_x:
+                    bumper._det_cb('front_left', _det_arr(7, px, 480.0))
+                    bumper._det_cb('front_right', _det_arr(7, px, 480.0))
+                else:
+                    bumper._front_detections.clear()
+            return True, 'ok'
+        return orig_send(cmd_type, target, axes, **kw)
+
+    node._send_action_goal = move_send
+    if aligned:
+        bumper._det_cb('front_left', _det_arr(7, cx_img, 480.0))
+        bumper._det_cb('front_right', _det_arr(7, cx_img, 480.0))
+    try:
+        bumper.execute()
+    finally:
+        bumper.destroy()
+    return node._logger.lines
+
+
+def test_unseen_confirm_rejects_blind_and_edge_and_far_vanish():
+    """103012 regression: blind bump (norm_x=0.02), edge drift (norm_x=0.54), and far fog vanish MUST NOT confirm."""
+    blind_logs = _run_unseen_confirm_case(
+        aligned=False, vanish_norm_x=0.02, start_x=13.0, flare_x=15.0, vanish_after_x=14.6
+    )
+    assert not any('confirmed hit/knockdown' in ln for ln in blind_logs), blind_logs
+    assert any('BLIND bump' in ln for ln in blind_logs), blind_logs
+
+    edge_logs = _run_unseen_confirm_case(
+        aligned=True, vanish_norm_x=0.54, start_x=13.5, flare_x=15.0, vanish_after_x=14.6
+    )
+    assert not any('confirmed hit/knockdown' in ln for ln in edge_logs), edge_logs
+    assert any('OFF-CENTER' in ln for ln in edge_logs), edge_logs
+
+    far_logs = _run_unseen_confirm_case(
+        aligned=True, vanish_norm_x=0.05, start_x=11.5, flare_x=15.0, vanish_after_x=12.5
+    )
+    assert not any('confirmed hit/knockdown' in ln for ln in far_logs), far_logs
+    assert any('TOO FAR from estimate' in ln for ln in far_logs), far_logs
+
+
+def test_unseen_confirm_accepts_aligned_near_center_vanish():
+    """Genuine aligned knockdown near flare with norm_x=0.12 confirms hit after 1.0m."""
+    logs = _run_unseen_confirm_case(
+        aligned=True, vanish_norm_x=0.12, start_x=13.5, flare_x=15.0, vanish_after_x=14.6
+    )
+    assert any('confirmed hit/knockdown' in ln for ln in logs), logs
