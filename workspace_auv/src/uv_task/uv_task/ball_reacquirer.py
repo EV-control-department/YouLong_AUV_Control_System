@@ -399,23 +399,34 @@ class BallReacquirer:
             f'-> odom=({req_x:.2f}, {req_y:.2f}, z={target_z:.2f}, yaw={self._node._cmd_yaw:.1f}°)'
         )
         # 先水平精停 XY+Yaw，再单独切 Z（与 drop_beacon 一致，避免三轴联动容差边缘卡死 25s）
+        # 当 down_search 漂移较远时按距离动态放宽 XY 超时（避免 15s 硬超时在半路截断）
+        pose = getattr(self._node, '_robot_pose', None)
+        if pose is not None and len(pose) >= 2:
+            cur_x, cur_y = float(pose[0]), float(pose[1])
+        else:
+            cur_x, cur_y = float(self._node._cmd_x), float(self._node._cmd_y)
+        xy_dist = math.hypot(req_x - cur_x, req_y - cur_y)
+        xy_timeout = max(15.0, min(45.0, xy_dist / 0.10 + 12.0))
         ok_xy, msg_xy = self._node._send_action_goal(
             BasicMotion.Goal.SET,
             [req_x, req_y, self._node._cmd_z, self._node._cmd_yaw],
             'xyrz',
-            timeout=15.0,
+            timeout=xy_timeout,
         )
         if ok_xy:
             self._node._cmd_x, self._node._cmd_y = req_x, req_y
         else:
-            self._logger.warn(f'reacquire_ball: magnet-align XY SET failed: {msg_xy}')
+            self._logger.warn(
+                f'reacquire_ball: magnet-align XY SET failed (dist={xy_dist:.2f}m, '
+                f'timeout={xy_timeout:.0f}s): {msg_xy}'
+            )
         if abs(target_z - self._node._cmd_z) > 0.03 and not self._is_cancelled():
             try:
                 ok_z, msg_z = self._node._send_action_goal(
                     BasicMotion.Goal.SET,
                     [self._node._cmd_x, self._node._cmd_y, target_z, self._node._cmd_yaw],
                     'z',
-                    timeout=18.0,
+                    timeout=24.0,
                     tolerance=(0.30, 0.30, 0.10, 15.0),
                 )
             except TypeError:
@@ -423,7 +434,7 @@ class BallReacquirer:
                     BasicMotion.Goal.SET,
                     [self._node._cmd_x, self._node._cmd_y, target_z, self._node._cmd_yaw],
                     'z',
-                    timeout=18.0,
+                    timeout=24.0,
                 )
             if ok_z:
                 self._node._cmd_z = target_z

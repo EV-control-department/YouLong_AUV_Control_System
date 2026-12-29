@@ -206,3 +206,30 @@ def test_tasks_json_orders_reacquire_after_flares_before_surface():
     reacq_params = data['tasks'][idx_reacq]['params']
     assert reacq_params['servo_id'] == 2
     assert reacq_params['servo_deploy_angle_rad'] == pytest.approx(-1.45)
+
+
+def test_magnet_align_xy_timeout_scales_with_distance():
+    """103012/112802 regression: far down_search offset scales xyrz timeout above 15s."""
+    node = _FakeNode(
+        mission_state={'dropped_drum_odom': [21.0, -8.5], 'dropped_drum_color': 'blue'},
+        align_ok=False,
+    )
+    node._robot_pose = (24.0, -10.0, 0.50, 0.0, 0.0, 0.0)
+    node._cmd_x, node._cmd_y, node._cmd_z = 21.0, -8.5, 0.50
+    timeouts = []
+    orig_send = node._send_action_goal
+
+    def spy_send(cmd_type, values, axes, timeout=10.0, quiet=False, update_only=False):
+        timeouts.append((axes, timeout))
+        return orig_send(cmd_type, values, axes, timeout=timeout, quiet=quiet, update_only=update_only)
+
+    node._send_action_goal = spy_send
+    r = BallReacquirer(
+        node,
+        {'use_field_nav': False, 'hover_depth': 0.95, 'hold_after_align_s': 0.0},
+    )
+    assert r.execute() is True
+    xy_to = [to for ax, to in timeouts if ax == 'xyrz'][-1]
+    z_to = [to for ax, to in timeouts if ax == 'z'][-1]
+    assert xy_to >= 40.0
+    assert z_to >= 24.0
