@@ -198,8 +198,10 @@ def test_lift_clear_on_hit_backs_off_and_lifts():
         sleep=clk.sleep,
     )
     orig_send = node._send_action_goal
+    recorded_kw = []
 
     def stall_send(cmd_type, target, axes='', **kw):
+        recorded_kw.append((cmd_type, axes, dict(kw)))
         # Advance forward to 14.3m then freeze against flare pole to trigger stall contact
         if kw.get('update_only') and cmd_type == BasicMotion.Goal.SET:
             node.goals.append({'cmd_type': cmd_type, 'target': list(target), 'axes': axes, 'update_only': True})
@@ -226,6 +228,9 @@ def test_lift_clear_on_hit_backs_off_and_lifts():
     assert gz == pytest.approx(0.85, abs=1e-3)
     assert gx < 14.3 - 0.65, f'expected back-off from 14.3m, got {gx:.2f}m'
     assert abs(gy) < 0.1
+    lift_kws = [kw for (ct, ax, kw) in recorded_kw if ct == BasicMotion.Goal.SET and ax == 'xyz']
+    assert lift_kws[0]['timeout'] >= 16.0
+    assert lift_kws[0]['tolerance'][:2] == (0.45, 0.45)
 
 
 def test_transit_snag_escape_triggers_after_10s_stall():

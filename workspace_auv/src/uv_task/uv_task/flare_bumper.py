@@ -1820,24 +1820,26 @@ class FlareBumper:
                     cur_y - backoff_m * math.sin(b_rad),
                     margin=0.85,
                 )
+                backoff_timeout = max(5.0, float(self._params.get('lift_clear_timeout_s', 16.0)))
                 self._logger.info(
                     f'FlareBumper[{self._flare_color}]: backing off {backoff_m:.2f}m and lifting '
-                    f'to safe depth z={safe_z:.2f}m -> ({bx:.2f}, {by:.2f}, z={safe_z:.2f})'
+                    f'to safe depth z={safe_z:.2f}m -> ({bx:.2f}, {by:.2f}, z={safe_z:.2f}) '
+                    f'(timeout={backoff_timeout:.0f}s)'
                 )
                 try:
                     ok_lc, msg_lc = self._node._send_action_goal(
                         BasicMotion.Goal.SET,
                         [bx, by, safe_z, cur_yaw],
                         'xyz',
-                        timeout=10.0,
-                        tolerance=(0.35, 0.35, 0.15, 25.0),
+                        timeout=backoff_timeout,
+                        tolerance=(0.45, 0.45, 0.15, 30.0),
                     )
                 except TypeError:
                     ok_lc, msg_lc = self._node._send_action_goal(
                         BasicMotion.Goal.SET,
                         [bx, by, safe_z, cur_yaw],
                         'xyz',
-                        timeout=10.0,
+                        timeout=backoff_timeout,
                     )
                 if ok_lc:
                     self._node._cmd_x, self._node._cmd_y, self._node._cmd_z = bx, by, safe_z
