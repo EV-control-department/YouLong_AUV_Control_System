@@ -604,3 +604,54 @@ def test_unseen_confirm_accepts_aligned_near_center_vanish():
         aligned=True, vanish_norm_x=0.12, start_x=13.5, flare_x=15.0, vanish_after_x=14.6
     )
     assert any('confirmed hit/knockdown' in ln for ln in logs), logs
+
+
+def test_stall_confirm_rejects_wall_slam_past_flare():
+    """120351 regression: stalling past flare against pool wall (dist_flare=1.86m) MUST NOT confirm hit."""
+    clk = _Clock()
+    node = _FakeRunner(x=13.0, y=0.0, z=0.85, yaw=0.0)
+    bumper = FlareBumper(
+        node,
+        {
+            'flare_color': 'blue',
+            'flare_class_id': 1,
+            'target_x': 15.0,
+            'target_y': 0.0,
+            'transit_depth': 0.85,
+            'bump_depth': 1.15,
+            'align_trigger_dist': 2.6,
+            'look_hold_s': 0.05,
+            'look_min_hits': 1,
+            'yaw_scan_enabled': False,
+            'unseen_confirm_enabled': False,
+            'jerk_confirm_enabled': False,
+            'stall_confirm_enabled': True,
+            'stall_min_advance_m': 0.4,
+            'contact_detect_dist': 0.90,
+            'contact_stall_s': 0.3,
+            'bump_overshoot': 2.5,
+            'bump_timeout': 3.0,
+            'step_period': 0.1,
+            'use_field_nav': False,
+            'spiral_fallback_enabled': False,
+            'retreat_distance': 0.0,
+            'max_bump_attempts': 1,
+        },
+        clock=clk.now,
+        sleep=clk.sleep,
+    )
+    orig_send = node._send_action_goal
+
+    def wall_send(cmd_type, target, axes='', **kw):
+        if kw.get('update_only') and cmd_type == BasicMotion.Goal.SET:
+            # Overshoot past flare (15.0) and slam into wall at x=16.86 (dist_flare=1.86m > 1.50m)
+            node._robot_pose[0] = min(16.86, node._robot_pose[0] + 0.5)
+            return True, 'ok'
+        return orig_send(cmd_type, target, axes, **kw)
+
+    node._send_action_goal = wall_send
+    try:
+        bumper.execute()
+    finally:
+        bumper.destroy()
+    assert not any('physical contact confirmed' in ln for ln in node._logger.lines), node._logger.lines

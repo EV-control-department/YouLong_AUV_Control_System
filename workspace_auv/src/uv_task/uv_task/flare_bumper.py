@@ -1769,12 +1769,10 @@ class FlareBumper:
                         )
                         break
 
-                # 物理撞击停滞检测（仿真刚性杆兜底）：必须为正向有效推进且已接近杆体，
-                # 防止 3m 外倒车刹停拐点被误判为顶杆实撞
-                near_flare = (
-                    dist_flare <= max(1.20, self._contact_detect_dist + 0.30)
-                    or fwd_traveled >= max(self._stall_min_advance_m, raw_dist - 1.00)
-                )
+                # 物理撞击停滞检测（仿真刚性杆兜底）：必须为正向有效推进且真正贴近目标立标，
+                # 防止 (a) 3m 外倒车刹停拐点误判，或 (b) 盲撞冲过立标撞上泳池墙 (120351 dist_flare=1.86m) 误判！
+                max_stall_dist = max(1.50, self._contact_detect_dist + 0.60)
+                near_flare = dist_flare <= max_stall_dist
                 if self._stall_confirm_enabled and fwd_traveled >= self._stall_min_advance_m and near_flare:
                     if stall_anchor is None or math.hypot(cx - stall_anchor[0], cy - stall_anchor[1]) >= self._contact_stall_move:
                         stall_anchor = (cx, cy)
