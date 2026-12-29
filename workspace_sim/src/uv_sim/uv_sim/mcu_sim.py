@@ -92,6 +92,9 @@ class McuSimNode(Node):
         self._thruster_sub_matched = False
         self._thruster_no_sub_since = None
         self._thruster_recreate_last = -1e9
+        self._odom_sub_matched = False
+        self._odom_no_sub_since = None
+        self._odom_recreate_last = -1e9
         self._thruster_sub_check_last = -1e9
 
         if self._hil_mode:
@@ -445,57 +448,77 @@ class McuSimNode(Node):
         # republishing zeros while disarmed.
         self._publish_thrust_from_4dof(0.0, 0.0, 0.0, 0.0)
 
-    def _check_thruster_subscription(self, now_mono: float | None = None) -> None:
-        """Detect FastRTPS discovery drops on ``/auv/thrusters_cmd`` and recreate publisher.
-
-        In workbench run ``093745`` (~1/14 starts), ``stonefish_simulator`` booted
-        cleanly while ``mcu_sim`` published armed thrust for 854s with zero actuation
-        (101 stale ``/dev/shm/fastrtps_*`` segments accumulated across relaunches).
-        """
-        get_cnt = getattr(self.thruster_pub, 'get_subscription_count', None)
+    def _check_one_pub_sub(
+        self,
+        attr: str,
+        msg_type,
+        topic: str,
+        prefix: str,
+        *,
+        require_armed: bool,
+        min_missing_s: float,
+        now: float,
+    ) -> None:
+        pub = getattr(self, attr, None)
+        get_cnt = getattr(pub, 'get_subscription_count', None)
         if not callable(get_cnt):
             return
-        now = time.monotonic() if now_mono is None else float(now_mono)
-        if now - getattr(self, '_thruster_sub_check_last', -1e9) < 0.5:
-            return
-        self._thruster_sub_check_last = now
         try:
             sub_cnt = int(get_cnt())
         except Exception:
             return
+        matched_attr = f'{prefix}_sub_matched'
+        since_attr = f'{prefix}_no_sub_since'
+        recreate_attr = f'{prefix}_recreate_last'
         if sub_cnt > 0:
-            self._thruster_no_sub_since = None
-            if not getattr(self, '_thruster_sub_matched', False):
-                self._thruster_sub_matched = True
-                self.get_logger().info(
-                    f'/auv/thrusters_cmd subscriber matched (count={sub_cnt})'
-                )
+            setattr(self, since_attr, None)
+            if not getattr(self, matched_attr, False):
+                setattr(self, matched_attr, True)
+                self.get_logger().info(f'{topic} subscriber matched (count={sub_cnt})')
             return
-        self._thruster_sub_matched = False
-        if self._controller is None or not self._controller.armed:
-            self._thruster_no_sub_since = None
+        setattr(self, matched_attr, False)
+        if require_armed and (self._controller is None or not self._controller.armed):
+            setattr(self, since_attr, None)
             return
-        if self._thruster_no_sub_since is None:
-            self._thruster_no_sub_since = now
+        since = getattr(self, since_attr, None)
+        if since is None:
+            setattr(self, since_attr, now)
             return
-        if (now - self._thruster_no_sub_since) < 2.0:
+        if (now - since) < min_missing_s:
             return
-        if (now - getattr(self, '_thruster_recreate_last', 0.0)) < 5.0:
+        if (now - getattr(self, recreate_attr, -1e9)) < 5.0:
             return
-        self._thruster_recreate_last = now
-        self._thruster_no_sub_since = now
+        setattr(self, recreate_attr, now)
+        setattr(self, since_attr, now)
         self.get_logger().error(
-            'NO subscriber on /auv/thrusters_cmd while armed for >=2.0s '
+            f'NO subscriber on {topic} for >={min_missing_s:.1f}s '
             '(possible FastRTPS discovery drop) -> recreating publisher!'
         )
-        old_pub = self.thruster_pub
         try:
-            self.destroy_publisher(old_pub)
+            self.destroy_publisher(pub)
         except Exception:
             pass
-        self.thruster_pub = self.create_publisher(
-            Float64MultiArray, '/auv/thrusters_cmd', 10
+        setattr(self, attr, self.create_publisher(msg_type, topic, 10))
+
+    def _check_thruster_subscription(self, now_mono: float | None = None) -> None:
+        """Detect FastRTPS discovery drops on critical MCU outputs and recreate publishers.
+
+        Covers both ``/auv/thrusters_cmd`` (run ``093745`` zero-actuation sink) and
+        ``/zit6/state/odom`` (run ``214821`` ``START`` rejected with no odom).
+        """
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        if now - getattr(self, '_thruster_sub_check_last', -1e9) < 0.5:
+            return
+        self._thruster_sub_check_last = now
+        self._check_one_pub_sub(
+            'thruster_pub', Float64MultiArray, '/auv/thrusters_cmd', '_thruster',
+            require_armed=True, min_missing_s=2.0, now=now,
         )
+        if not self._hil_mode and hasattr(self, '_odom_pub'):
+            self._check_one_pub_sub(
+                '_odom_pub', ZitOdom, '/zit6/state/odom', '_odom',
+                require_armed=False, min_missing_s=4.0, now=now,
+            )
 
     # ── control step and status publishing ──────────────────────────────────
 

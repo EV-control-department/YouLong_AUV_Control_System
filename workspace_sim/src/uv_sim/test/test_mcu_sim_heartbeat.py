@@ -243,30 +243,39 @@ def test_thruster_subscription_watchdog_recreates_when_armed_without_sub(ros_con
             def get_subscription_count(self) -> int:
                 return self._count
 
+        orig_odom_pub = node._odom_pub
         node.thruster_pub = _StubPub(0)
+        node._odom_pub = _StubPub(0)
         orig_destroy = node.destroy_publisher
         orig_create = node.create_publisher
         node.destroy_publisher = lambda pub: destroyed.append(pub)
         node.create_publisher = lambda *a, **kw: (recreated.append((a, kw)) or _StubPub(1))
 
         try:
-            # Disarmed: never recreates
+            # Disarmed: thruster_pub never recreates; _odom_pub recreates after >= 4.0s
             node._check_thruster_subscription(now_mono=10.0)
-            node._check_thruster_subscription(now_mono=15.0)
+            node._check_thruster_subscription(now_mono=12.5)
             assert recreated == []
+            node._check_thruster_subscription(now_mono=14.1)
+            assert len(recreated) == 1
+            assert recreated[0][0][1] == '/zit6/state/odom'
+            node._check_thruster_subscription(now_mono=15.0)
+            assert node._odom_sub_matched is True
 
-            # Armed + 0 subscribers for >= 2.0s: recreates publisher once
+            # Armed + 0 subscribers for >= 2.0s: recreates thruster_pub once
             _remote_arm(node)
             node._check_thruster_subscription(now_mono=20.0)
             node._check_thruster_subscription(now_mono=21.5)
-            assert recreated == []
-            node._check_thruster_subscription(now_mono=22.1)
             assert len(recreated) == 1
-            assert len(destroyed) == 1
+            node._check_thruster_subscription(now_mono=22.1)
+            assert len(recreated) == 2
+            assert recreated[1][0][1] == '/auv/thrusters_cmd'
+            assert len(destroyed) == 2
             # Matched after recreate
             node._check_thruster_subscription(now_mono=23.0)
             assert node._thruster_sub_matched is True
         finally:
+            node._odom_pub = orig_odom_pub
             node.destroy_publisher = orig_destroy
             node.create_publisher = orig_create
     finally:
