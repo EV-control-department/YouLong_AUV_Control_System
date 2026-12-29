@@ -88,6 +88,8 @@ _JERK_MIN_DECEL = 0.18          # 最小负向减速度下限 (m/s^2)，过滤�
 _JERK_MIN_PREV_SPEED = 0.08     # 触发前须处于前进运动状态 (m/s)，避免原地转向误报
 _JERK_MIN_SPEED_DROP = 0.09     # 最小真实速度骤降下限 (prev_vf - vf, m/s)，过滤开阔水域波动（Seed 11 0.13->0.07 误报）
 _JERK_MIN_BASELINE = 0.02       # 基线平均值下限 (m/s^2)，防止除零
+_JERK_CONFIRM_HOLD_S = 0.65     # 动力学撞击持续确认时长 (s)：大于 DVL 0.25~0.45s false-lock 尖峰，避免单帧误报
+_JERK_MAX_REVERSE_MPS = 0.25    # 单帧原始速度反向跳变物理上限 (m/s)：过滤 0.14->-0.62m/s 类 DVL 伪锁定尖峰
 _MAX_BUMP_DISTANCE = 9.0        # 单次直撞允许的最大前冲距离安全上限 (m)
 _CONTACT_DETECT_DIST = 0.90     # 距立标该距离内若船体受阻停滞，判定为物理撞击成功 (m)
 _CONTACT_STALL_S = 1.2          # 受阻停滞确认时长 (s)
@@ -261,6 +263,12 @@ class FlareBumper:
         )
         self._jerk_min_speed_drop = max(
             0.0, float(self._params.get('jerk_min_speed_drop', _JERK_MIN_SPEED_DROP))
+        )
+        self._jerk_confirm_hold_s = max(
+            0.0, float(self._params.get('jerk_confirm_hold_s', _JERK_CONFIRM_HOLD_S))
+        )
+        self._jerk_max_reverse_mps = max(
+            0.05, float(self._params.get('jerk_max_reverse_mps', _JERK_MAX_REVERSE_MPS))
         )
         self._max_bump_dist = max(
             1.0, float(self._params.get('max_bump_distance', _MAX_BUMP_DISTANCE))
@@ -931,6 +939,7 @@ class FlareBumper:
         prev_sample: tuple[float, float, float] | None = None
         vel_hist: deque[tuple[float, float]] = deque(maxlen=40)
         dvdt_hist: deque[tuple[float, float]] = deque(maxlen=60)
+        jerk_pending: dict | None = None
 
         while self._clock() < deadline and not self._is_cancelled():
             tick = self._clock()
@@ -954,6 +963,31 @@ class FlareBumper:
                         )
                         prev_sample = (tick, cx, cy)
                         vb = 0.5 * (vb_raw + vel_hist[-1][1]) if vel_hist else vb_raw
+                        if jerk_pending is not None:
+                            recover_thresh = jerk_pending['prev_vb'] - 0.5 * self._jerk_min_speed_drop
+                            if vb_raw > recover_thresh:
+                                self._logger.warn(
+                                    f'FlareBumper[{self._flare_color}]: RETREAT DYN IMPACT candidate '
+                                    f'cancelled (vb_raw={vb_raw:.2f}>{recover_thresh:.2f}m/s -> likely DVL spike)'
+                                )
+                                jerk_pending = None
+                            elif (tick - jerk_pending['t0']) >= self._jerk_confirm_hold_s:
+                                self._node._send_action_goal(
+                                    BasicMotion.Goal.STAY,
+                                    [0.0, 0.0, 0.0, 0.0],
+                                    timeout=2.0,
+                                    quiet=True,
+                                )
+                                self._node._cmd_x, self._node._cmd_y = cx, cy
+                                self._logger.info(
+                                    f'FlareBumper[{self._flare_color}]: DYN IMPACT detected during RETREAT! '
+                                    f'(dv/dt={jerk_pending["dvdt"]:+.3f}, avg1s={jerk_pending["avg_base"]:.3f}, '
+                                    f'ratio={jerk_pending["ratio"]:.1f}x >= {self._jerk_ratio_thresh:.1f}x, '
+                                    f'vb={jerk_pending["prev_vb"]:.2f}->{vb:.2f}m/s, '
+                                    f'drop={jerk_pending["speed_drop"]:.2f}m/s>={self._jerk_min_speed_drop:.2f}m/s, '
+                                    f'hold={tick - jerk_pending["t0"]:.2f}s, traveled={traveled:.2f}m)'
+                                )
+                                return False, True
                         if vel_hist:
                             dt_v = tick - vel_hist[-1][0]
                             if dt_v >= 0.05:
@@ -965,8 +999,11 @@ class FlareBumper:
                                 ]
                                 dvdt_hist.append((tick, dvdt))
                                 speed_drop = prev_vb - vb
+                                phys_ok = vb_raw >= -max(self._jerk_max_reverse_mps, 1.5 * prev_vb)
                                 if (
-                                    traveled >= min(self._stall_min_advance_m, 0.35)
+                                    jerk_pending is None
+                                    and phys_ok
+                                    and traveled >= min(self._stall_min_advance_m, 0.35)
                                     and prev_vb >= self._jerk_min_prev_speed
                                     and speed_drop >= self._jerk_min_speed_drop
                                     and dvdt <= -self._jerk_min_decel
@@ -975,21 +1012,30 @@ class FlareBumper:
                                     avg_base = max(_JERK_MIN_BASELINE, sum(base_vals) / len(base_vals))
                                     ratio = abs(dvdt) / avg_base
                                     if ratio >= self._jerk_ratio_thresh:
-                                        self._node._send_action_goal(
-                                            BasicMotion.Goal.STAY,
-                                            [0.0, 0.0, 0.0, 0.0],
-                                            timeout=2.0,
-                                            quiet=True,
-                                        )
-                                        self._node._cmd_x, self._node._cmd_y = cx, cy
-                                        self._logger.info(
-                                            f'FlareBumper[{self._flare_color}]: DYN IMPACT detected during RETREAT! '
-                                            f'(dv/dt={dvdt:+.3f}, avg1s={avg_base:.3f}, ratio={ratio:.1f}x >= '
-                                            f'{self._jerk_ratio_thresh:.1f}x, vb={prev_vb:.2f}->{vb:.2f}m/s, '
-                                            f'drop={speed_drop:.2f}m/s>={self._jerk_min_speed_drop:.2f}m/s, '
-                                            f'traveled={traveled:.2f}m)'
-                                        )
-                                        return False, True
+                                        if self._jerk_confirm_hold_s <= 0.0:
+                                            self._node._send_action_goal(
+                                                BasicMotion.Goal.STAY,
+                                                [0.0, 0.0, 0.0, 0.0],
+                                                timeout=2.0,
+                                                quiet=True,
+                                            )
+                                            self._node._cmd_x, self._node._cmd_y = cx, cy
+                                            self._logger.info(
+                                                f'FlareBumper[{self._flare_color}]: DYN IMPACT detected during RETREAT! '
+                                                f'(dv/dt={dvdt:+.3f}, avg1s={avg_base:.3f}, ratio={ratio:.1f}x >= '
+                                                f'{self._jerk_ratio_thresh:.1f}x, vb={prev_vb:.2f}->{vb:.2f}m/s, '
+                                                f'drop={speed_drop:.2f}m/s>={self._jerk_min_speed_drop:.2f}m/s, '
+                                                f'traveled={traveled:.2f}m)'
+                                            )
+                                            return False, True
+                                        jerk_pending = {
+                                            't0': tick,
+                                            'prev_vb': prev_vb,
+                                            'dvdt': dvdt,
+                                            'avg_base': avg_base,
+                                            'ratio': ratio,
+                                            'speed_drop': speed_drop,
+                                        }
                         vel_hist.append((tick, vb))
 
             step = max(0.20, min(rem, self._advance_step))
@@ -1527,6 +1573,7 @@ class FlareBumper:
             contact_confirmed = False
             start_bump_x, start_bump_y = cur_x, cur_y
             prev_sample: tuple[float, float, float] | None = None
+            jerk_pending: dict | None = None
             while self._clock() < bump_deadline and not self._is_cancelled():
                 tick = self._clock()
                 cx, cy, _, _ = self._current_pose_xyzyaw()
@@ -1538,7 +1585,14 @@ class FlareBumper:
                     + (cy - start_bump_y) * math.sin(rad)
                 )
 
-                # 动力学撞击检测：比较前向速度导数 |dv/dt| 与过去 1s 的平均导数
+                # 动力学撞击检测：需同时满足 (1) 靠近立标 (2) 无违背物理的巨幅反向 DVL 跳变
+                # (3) 持续确认 hold_s 内原始速度未恢复（过滤 0.25~0.45s DVL false-lock 尖峰）
+                jerk_near_limit = (
+                    max(1.20, self._contact_detect_dist + 0.30)
+                    if est_xy is not None
+                    else max(0.85, self._contact_detect_dist)
+                )
+                near_flare_jerk = dist_flare <= jerk_near_limit
                 if self._jerk_confirm_enabled:
                     if prev_sample is None:
                         prev_sample = (tick, cx, cy)
@@ -1552,6 +1606,28 @@ class FlareBumper:
                             prev_sample = (tick, cx, cy)
                             # 轻度 2 点平滑，降低 DVL 瞬时噪声
                             vf = 0.5 * (vf_raw + vel_hist[-1][1]) if vel_hist else vf_raw
+                            if jerk_pending is not None:
+                                recover_thresh = jerk_pending['prev_vf'] - 0.5 * self._jerk_min_speed_drop
+                                if vf_raw > recover_thresh:
+                                    self._logger.warn(
+                                        f'FlareBumper[{self._flare_color}]: DYN IMPACT candidate cancelled '
+                                        f'(vf_raw={vf_raw:.2f}>{recover_thresh:.2f}m/s after '
+                                        f'{tick - jerk_pending["t0"]:.2f}s -> likely DVL spike)'
+                                    )
+                                    jerk_pending = None
+                                elif (tick - jerk_pending['t0']) >= self._jerk_confirm_hold_s:
+                                    bumped_ok = True
+                                    contact_confirmed = True
+                                    self._logger.info(
+                                        f'FlareBumper[{self._flare_color}]: DYN IMPACT detected on attempt {attempt}! '
+                                        f'(dv/dt={jerk_pending["dvdt"]:+.3f}, avg1s={jerk_pending["avg_base"]:.3f}, '
+                                        f'ratio={jerk_pending["ratio"]:.1f}x >= {self._jerk_ratio_thresh:.1f}x, '
+                                        f'vf={jerk_pending["prev_vf"]:.2f}->{vf:.2f}m/s, '
+                                        f'drop={jerk_pending["speed_drop"]:.2f}m/s>={self._jerk_min_speed_drop:.2f}m/s, '
+                                        f'hold={tick - jerk_pending["t0"]:.2f}s, dist_flare={dist_flare:.2f}m, '
+                                        f'fwd={fwd_traveled:.2f}m)'
+                                    )
+                                    break
                             if vel_hist:
                                 dt_v = tick - vel_hist[-1][0]
                                 if dt_v >= 0.05:
@@ -1564,8 +1640,12 @@ class FlareBumper:
                                     ]
                                     dvdt_hist.append((tick, dvdt))
                                     speed_drop = prev_vf - vf
+                                    phys_ok = vf_raw >= -max(self._jerk_max_reverse_mps, 1.5 * prev_vf)
                                     if (
-                                        fwd_traveled >= self._stall_min_advance_m
+                                        jerk_pending is None
+                                        and near_flare_jerk
+                                        and phys_ok
+                                        and fwd_traveled >= self._stall_min_advance_m
                                         and prev_vf >= self._jerk_min_prev_speed
                                         and speed_drop >= self._jerk_min_speed_drop
                                         and dvdt <= -self._jerk_min_decel
@@ -1574,16 +1654,25 @@ class FlareBumper:
                                         avg_base = max(_JERK_MIN_BASELINE, sum(base_vals) / len(base_vals))
                                         ratio = abs(dvdt) / avg_base
                                         if ratio >= self._jerk_ratio_thresh:
-                                            bumped_ok = True
-                                            contact_confirmed = True
-                                            self._logger.info(
-                                                f'FlareBumper[{self._flare_color}]: DYN IMPACT detected on attempt {attempt}! '
-                                                f'(dv/dt={dvdt:+.3f}, avg1s={avg_base:.3f}, ratio={ratio:.1f}x >= '
-                                                f'{self._jerk_ratio_thresh:.1f}x, vf={prev_vf:.2f}->{vf:.2f}m/s, '
-                                                f'drop={speed_drop:.2f}m/s>={self._jerk_min_speed_drop:.2f}m/s, '
-                                                f'fwd={fwd_traveled:.2f}m)'
-                                            )
-                                            break
+                                            if self._jerk_confirm_hold_s <= 0.0:
+                                                bumped_ok = True
+                                                contact_confirmed = True
+                                                self._logger.info(
+                                                    f'FlareBumper[{self._flare_color}]: DYN IMPACT detected on attempt {attempt}! '
+                                                    f'(dv/dt={dvdt:+.3f}, avg1s={avg_base:.3f}, ratio={ratio:.1f}x >= '
+                                                    f'{self._jerk_ratio_thresh:.1f}x, vf={prev_vf:.2f}->{vf:.2f}m/s, '
+                                                    f'drop={speed_drop:.2f}m/s>={self._jerk_min_speed_drop:.2f}m/s, '
+                                                    f'dist_flare={dist_flare:.2f}m, fwd={fwd_traveled:.2f}m)'
+                                                )
+                                                break
+                                            jerk_pending = {
+                                                't0': tick,
+                                                'prev_vf': prev_vf,
+                                                'dvdt': dvdt,
+                                                'avg_base': avg_base,
+                                                'ratio': ratio,
+                                                'speed_drop': speed_drop,
+                                            }
                             vel_hist.append((tick, vf))
 
                 # 途中弱闭环锁中：仍能看到标杆时微调 yaw，避免死锁航向导致侧偏擦过

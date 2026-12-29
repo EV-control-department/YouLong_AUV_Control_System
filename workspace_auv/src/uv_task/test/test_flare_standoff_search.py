@@ -310,3 +310,142 @@ def test_out_of_pool_preset_is_clamped_before_transit():
         bumper.destroy()
     assert bumper._target_y <= 11.65 + 1e-6
     assert any('clamped preset target' in ln for ln in node._logger.lines)
+
+
+def _run_jerk_scenario(
+    *,
+    est_xy_present: bool,
+    flare_x: float,
+    start_x: float,
+    speed_fn,
+    max_t: float = 4.0,
+    dt: float = 0.1,
+):
+    clk = _Clock()
+    node = _FakeRunner(x=start_x, y=0.0, z=0.85, yaw=0.0)
+    bumper = FlareBumper(
+        node,
+        {
+            'flare_color': 'blue',
+            'flare_class_id': 1,
+            'target_x': flare_x,
+            'target_y': 0.0,
+            'transit_depth': 0.85,
+            'bump_depth': 1.15,
+            'align_trigger_dist': 5.0,
+            'look_hold_s': 0.05,
+            'look_min_hits': 1,
+            'align_observations': 2,
+            'align_interval': 0.05,
+            'align_pre_settle_s': 0.0,
+            'unseen_confirm_enabled': False,
+            'stall_confirm_enabled': False,
+            'jerk_confirm_enabled': True,
+            'jerk_confirm_hold_s': 0.65,
+            'jerk_max_reverse_mps': 0.25,
+            'jerk_ratio_thresh': 5.0,
+            'jerk_window_s': 1.0,
+            'jerk_min_decel': 0.18,
+            'jerk_min_prev_speed': 0.08,
+            'jerk_min_speed_drop': 0.09,
+            'stall_min_advance_m': 0.30,
+            'contact_detect_dist': 0.90,
+            'bump_overshoot': 1.5,
+            'bump_timeout': max_t + 1.0,
+            'step_period': dt,
+            'use_field_nav': False,
+            'spiral_fallback_enabled': False,
+            'retreat_distance': 0.0,
+            'max_bump_attempts': 1,
+        },
+        clock=clk.now,
+        sleep=clk.sleep,
+    )
+    orig_send = node._send_action_goal
+    t0 = [None]
+
+    def vel_send(cmd_type, target, axes='', **kw):
+        if kw.get('update_only') and cmd_type == BasicMotion.Goal.SET:
+            if t0[0] is None:
+                t0[0] = clk.now()
+            rel = clk.now() - t0[0]
+            if rel > max_t:
+                node._robot_pose[0] = target[0]
+                return True, 'ok'
+            v = speed_fn(rel)
+            node._robot_pose[0] += v * dt
+            return True, 'ok'
+        return orig_send(cmd_type, target, axes, **kw)
+
+    node._send_action_goal = vel_send
+    if est_xy_present:
+        bumper._det_cb('front_left', _det_arr(1, 640.0, 480.0))
+        bumper._det_cb('front_right', _det_arr(1, 640.0, 480.0))
+    try:
+        bumper.execute()
+    finally:
+        bumper.destroy()
+    return node._logger.lines
+
+
+def test_dyn_impact_rejects_dvl_false_lock_spike_and_unphysical_jump():
+    """091856 regression: 0.45s DVL reverse spike (then recovery) MUST NOT confirm DYN IMPACT."""
+    def spike_speed(rel: float) -> float:
+        if 2.2 <= rel < 2.65:
+            return -0.22  # mild reverse spike (passes phys_ok=-0.30) that recovers at 2.65s
+        return 0.20
+
+    logs = _run_jerk_scenario(
+        est_xy_present=True,
+        flare_x=15.0,
+        start_x=14.0,
+        speed_fn=spike_speed,
+        max_t=4.5,
+    )
+    assert not any('DYN IMPACT detected' in ln for ln in logs), logs
+    assert any('DYN IMPACT candidate cancelled' in ln for ln in logs), logs
+
+    # Unphysical huge reverse jump (like 091856 raw -0.62 m/s) even if held -> rejected by phys_ok
+    def huge_jump(rel: float) -> float:
+        if 2.2 <= rel < 3.7:
+            return -0.60
+        return 0.20
+
+    logs2 = _run_jerk_scenario(
+        est_xy_present=True,
+        flare_x=15.0,
+        start_x=14.0,
+        speed_fn=huge_jump,
+        max_t=4.5,
+    )
+    assert not any('DYN IMPACT detected' in ln for ln in logs2), logs2
+
+
+def test_dyn_impact_rejects_far_deceleration_even_if_sustained():
+    """Sustained deceleration far from flare (dist_flare > 1.2m) MUST NOT confirm DYN IMPACT."""
+    def stop_far(rel: float) -> float:
+        return 0.20 if rel < 2.2 else 0.0
+
+    logs = _run_jerk_scenario(
+        est_xy_present=True,
+        flare_x=18.0,
+        start_x=15.0,
+        speed_fn=stop_far,
+        max_t=4.5,
+    )
+    assert not any('DYN IMPACT detected' in ln for ln in logs), logs
+
+
+def test_dyn_impact_confirms_sustained_near_flare_decel():
+    """Genuine sustained slowdown near visually estimated flare confirms DYN IMPACT after hold_s."""
+    def real_hit(rel: float) -> float:
+        return 0.20 if rel < 2.2 else 0.0
+
+    logs = _run_jerk_scenario(
+        est_xy_present=True,
+        flare_x=15.0,
+        start_x=14.0,
+        speed_fn=real_hit,
+        max_t=4.5,
+    )
+    assert any('DYN IMPACT detected on attempt 1!' in ln for ln in logs), logs
