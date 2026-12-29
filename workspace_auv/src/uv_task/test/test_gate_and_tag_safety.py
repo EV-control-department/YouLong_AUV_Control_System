@@ -367,6 +367,78 @@ def test_surfacing_zone_skips_idle_depth_set_with_field_nav(monkeypatch):
     assert z_calls and abs(z_calls[0][1][2] - 0.1) < 1e-6
 
 
+def test_surfacing_zone_escapes_overhead_snag_and_retries(monkeypatch):
+    """211059 regression: if surface SET times out under overhead bar, back off/sidestep and retry."""
+    from uv_task import surfacing_zone as sz_mod
+    from uv_task.surfacing_zone import SurfacingZone
+
+    class _FakeNav:
+        def __init__(self, *_a, **_kw):
+            pass
+        def execute(self):
+            return True
+        def destroy(self):
+            pass
+
+    monkeypatch.setattr(sz_mod, 'FieldNavigator', _FakeNav)
+
+    calls = []
+    state = {'z_attempt': 0, 'pose': (6.98, -21.42, 0.85, 0.0, 0.0, 0.0)}
+
+    def spy_send(gt, tgt, ax, **_kw):
+        calls.append((gt, list(tgt), str(ax)))
+        if str(ax) == 'z':
+            state['z_attempt'] += 1
+            if state['z_attempt'] == 1:
+                state['pose'] = (6.98, -21.42, 0.85, 0.0, 0.0, 0.0)
+                return False, 'motion timeout'
+            state['pose'] = (tgt[0], tgt[1], tgt[2], 0.0, 0.0, 0.0)
+            return True, 'ok'
+        if str(ax) == 'xy':
+            state['pose'] = (tgt[0], tgt[1], state['pose'][2], 0.0, 0.0, 0.0)
+        return True, 'ok'
+
+    class _Node:
+        def __init__(self):
+            self._cmd_x, self._cmd_y, self._cmd_z, self._cmd_yaw = 6.98, -21.42, 0.85, 0.0
+            self.stopped = False
+        @property
+        def _robot_pose(self):
+            return state['pose']
+        def get_logger(self):
+            return _DummyLogger()
+        def _send_action_goal(self, gt, tgt, ax, **kw):
+            return spy_send(gt, tgt, ax, **kw)
+
+    sz = SurfacingZone(
+        _Node(),
+        {'target_x': 6.5, 'target_y': -21.3, 'transit_depth': 0.85, 'surface_depth': 0.1, 'use_field_nav': True, 'surface_hold_s': 0.0},
+        clock=(lambda t=[0.0]: (t.__setitem__(0, t[0] + 0.5) or t[0])),
+        sleep=lambda _dt: None,
+    )
+    assert sz.execute() is True
+    assert any(ax == 'xy' for _, _, ax in calls), calls
+    assert len([ax for _, _, ax in calls if ax == 'z']) == 2
+
+    # Persistent blockage must return False instead of claiming mission complete
+    calls.clear()
+    state['pose'] = (6.98, -21.42, 0.85, 0.0, 0.0, 0.0)
+    def always_blocked(gt, tgt, ax, **_kw):
+        calls.append((gt, list(tgt), str(ax)))
+        if str(ax) == 'z':
+            return False, 'motion timeout'
+        return True, 'ok'
+    sz2 = SurfacingZone(
+        _Node(),
+        {'target_x': 6.5, 'target_y': -21.3, 'transit_depth': 0.85, 'surface_depth': 0.1, 'use_field_nav': True, 'surface_hold_s': 0.0},
+        clock=(lambda t=[0.0]: (t.__setitem__(0, t[0] + 0.5) or t[0])),
+        sleep=lambda _dt: None,
+    )
+    sz2._node._send_action_goal = always_blocked
+    assert sz2.execute() is False
+    assert len([ax for _, _, ax in calls if ax == 'xy']) == 2
+
+
 def test_ball_reacquirer_passes_relaxed_tolerance_on_hover_depth_set(monkeypatch):
     from uv_task import ball_reacquirer as br_mod
     from uv_task.ball_reacquirer import BallReacquirer

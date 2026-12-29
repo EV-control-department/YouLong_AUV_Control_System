@@ -199,10 +199,10 @@ class SurfacingZone:
         if self._is_cancelled():
             return False
 
-        # 4. 垂直上浮至水面并在框内保持
+        # 4. 垂直上浮至水面并在框内保持；若被上方构件（如横杆/浮绳）挡住导致超时，则回退/横移脱钩并重试
         if callable(set_ind):
             set_ind('working')
-        cur_x, cur_y, _, cur_yaw = self._current_pose_xyzyaw()
+        cur_x, cur_y, cur_z, cur_yaw = self._current_pose_xyzyaw()
         self._logger.info(
             f'SurfacingZone: surfacing inside square at ({cur_x:.2f}, {cur_y:.2f}) '
             f'-> z={self._surface_depth:.2f}m'
@@ -213,8 +213,48 @@ class SurfacingZone:
             'z',
             timeout=self._depth_timeout,
         )
-        if not ok:
-            self._logger.warn(f'SurfacingZone: surface SET returned: {msg}')
+        if not ok and not self._is_cancelled():
+            _, _, cur_z, _ = self._current_pose_xyzyaw()
+            self._logger.warn(
+                f'SurfacingZone: surface SET returned: {msg} (z={cur_z:.2f}m vs target={self._surface_depth:.2f}m)'
+            )
+            if abs(cur_z - self._surface_depth) > 0.25:
+                for idx, offset_deg in enumerate((180.0, 90.0), 1):
+                    if self._is_cancelled():
+                        break
+                    ex_rad = math.radians(cur_yaw + offset_deg)
+                    ex_x = cur_x + 1.0 * math.cos(ex_rad)
+                    ex_y = cur_y + 1.0 * math.sin(ex_rad)
+                    self._logger.warn(
+                        f'SurfacingZone: blocked below surface at z={cur_z:.2f}m -> '
+                        f'escape {idx}/2 to ({ex_x:.2f}, {ex_y:.2f}) and retry surface SET'
+                    )
+                    self._node._send_action_goal(
+                        BasicMotion.Goal.SET,
+                        [ex_x, ex_y, cur_z, cur_yaw],
+                        'xy',
+                        timeout=15.0,
+                        quiet=True,
+                    )
+                    ex_cx, ex_cy, _, ex_yaw = self._current_pose_xyzyaw()
+                    ok, msg = self._node._send_action_goal(
+                        BasicMotion.Goal.SET,
+                        [ex_cx, ex_cy, self._surface_depth, ex_yaw],
+                        'z',
+                        timeout=self._depth_timeout,
+                    )
+                    _, _, cur_z, _ = self._current_pose_xyzyaw()
+                    if ok or abs(cur_z - self._surface_depth) <= 0.25:
+                        break
+        else:
+            _, _, cur_z, _ = self._current_pose_xyzyaw()
+
+        if not ok and abs(cur_z - self._surface_depth) > 0.25:
+            self._logger.warn(
+                f'SurfacingZone: surfacing incomplete (z={cur_z:.2f}m > target={self._surface_depth:.2f}m + 0.25m)'
+            )
+            return False
+
         self._node._cmd_z = self._surface_depth
 
         if self._surface_hold_s > 0.0 and not self._is_cancelled():
