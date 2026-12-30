@@ -1964,12 +1964,18 @@ class TaskRunnerNode(Node):
         theta = 0.5  # 从小半径起步
         while theta <= theta_max:
             r = b * theta
-            waypoints.append((ox + r * math.cos(theta), oy + r * math.sin(theta)))
+            wx_c, wy_c = self._clamp_xy_inside_pool(
+                ox + r * math.cos(theta), oy + r * math.sin(theta), margin=0.85
+            )
+            waypoints.append((wx_c, wy_c))
             # ds = sqrt(r^2 + b^2) dtheta
             dtheta = arc_step / max(0.25, math.hypot(r, b))
             theta += min(0.75, dtheta)
         if not waypoints or math.hypot(waypoints[-1][0] - ox, waypoints[-1][1] - oy) < radius - 0.15:
-            waypoints.append((ox + radius * math.cos(theta_max), oy + radius * math.sin(theta_max)))
+            wx_c, wy_c = self._clamp_xy_inside_pool(
+                ox + radius * math.cos(theta_max), oy + radius * math.sin(theta_max), margin=0.85
+            )
+            waypoints.append((wx_c, wy_c))
 
         self.get_logger().info(
             f'🔍 Fallback search [{label}]: tangent-yaw Archimedes spiral '
@@ -2235,6 +2241,7 @@ class TaskRunnerNode(Node):
         不传 ``align_class_id`` / ``drop_offset_*`` 时保持原有纯舵机触发行为。
         """
         align_cid = int(p.get('align_class_id', -1))
+        self._last_align_target_xy = None
         align_depth = p.get('align_depth', None)
         drop_depth = p.get('drop_depth', None)
         drop_offset_x = float(p.get('drop_offset_x', 0.0))
@@ -2372,6 +2379,13 @@ class TaskRunnerNode(Node):
                 )
                 if fb is not None:
                     fx, fy, _, fq = fb
+                    fx_c, fy_c = self._clamp_xy_inside_pool(fx, fy, margin=0.65)
+                    if fx_c != fx or fy_c != fy:
+                        self.get_logger().warn(
+                            f'drop_beacon: clamped fallback red drum ({fx:.2f},{fy:.2f}) -> '
+                            f'({fx_c:.2f},{fy_c:.2f}) inside pool wall margin'
+                        )
+                        fx, fy = fx_c, fy_c
                     cur = self._robot_pose
                     cx = float(cur[0]) if cur is not None else float(self._cmd_x)
                     cy = float(cur[1]) if cur is not None else float(self._cmd_y)
@@ -2506,7 +2520,8 @@ class TaskRunnerNode(Node):
                 self.set_servo(reset_angle, 'reset dropper servo', servo_id)
         drop_xy = getattr(self, '_last_align_target_xy', None)
         if drop_xy is None:
-            drop_xy = (float(self._cmd_x), float(self._cmd_y))
+            # 退回开仓瞬间实测位姿，避免沿用超时螺旋残留的 _cmd_x/_cmd_y（如 001657 写出墙外 -12.69）
+            drop_xy = (rx, ry)
         drop_color = (
             'blue' if actual_drop_cid == 0
             else ('red' if actual_drop_cid == 4 else f'cid_{actual_drop_cid}')

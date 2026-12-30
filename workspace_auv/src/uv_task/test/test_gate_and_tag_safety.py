@@ -554,3 +554,74 @@ def test_gate_passer_holds_x_before_gate_when_lateral_error_is_large():
     # After Y converges to -4.8 (lat_err == 0 <= 0.22), second SET advances forward
     t1, _, _ = node.set_calls[1]
     assert t1[0] > 9.5
+
+
+def test_drop_beacon_clamps_spiral_and_red_fallback_and_uses_measured_pose():
+    """001657 regression: spiral/red fallback clamp inside pool; dropped_drum_odom ignores stale _cmd_xy."""
+    from uv_msgs.action import BasicMotion
+    from uv_task.task_runner import TaskRunnerNode
+
+    sent = []
+    states = []
+
+    def fake_send(gt, tgt, ax, timeout=0.0, quiet=False, update_only=False, tolerance=None):
+        sent.append((gt, list(tgt), str(ax), bool(update_only)))
+        if gt == BasicMotion.Goal.WMOVE:  # fallback to red drum -> simulate timeout
+            return False, 'motion timeout'
+        return True, 'ok'
+
+    # Bind TaskRunnerNode methods onto a lightweight stub (no rclpy node/wait_for_server overhead)
+    stub = SimpleNamespace(
+        stopped=False,
+        _robot_pose=[23.96, -7.86, 0.50, 0.0, 0.0, 0.0],
+        _cmd_x=24.60,
+        _cmd_y=-12.69,
+        _cmd_z=0.50,
+        _cmd_yaw=0.0,
+        _last_align_target_xy=(99.0, -99.0),  # stale from an earlier task
+        ANGLE_DROP_BEACON=1.57,
+        ANGLE_INIT=0.0,
+        get_logger=lambda: _DummyLogger(),
+        _send_action_goal=fake_send,
+        _align_to_class=lambda *_a, **_kw: False,
+        _best_tracked_object_odom=lambda cid, **_kw: (23.59, -14.0, 1.5, 0.5) if cid == 4 else None,
+        _best_down_detection=lambda *_a, **_kw: None,
+        _clamp_xy_inside_pool=lambda x, y, margin=0.85: (
+            max(0.0 + margin, min(25.0 - margin, float(x))),
+            max(-12.5 + margin, min(12.5 - margin, float(y))),
+        ),
+        set_servo=lambda *_a, **_kw: None,
+        update_mission_state=lambda **kw: states.append(kw),
+    )
+    stub._downward_fallback_search = lambda *a, **kw: TaskRunnerNode._downward_fallback_search(stub, *a, **kw)
+    stub._drum_line_y_scan = lambda *a, **kw: False
+
+    # 1) Spiral waypoints near wall (y=-12.01, r=2.5) must all be clamped <= -12.5 + 0.85 = -11.65
+    stub._robot_pose = [23.58, -12.01, 0.50, 0.0, 0.0, 0.0]
+    stub._downward_fallback_search(0, 'drop target', radius=2.5, step=0.75, search_depth=0.5, timeout_s=0.05)
+    spiral_ys = [t[1] for (gt, t, ax, upd) in sent if upd and ax == 'xyzrz']
+    assert spiral_ys and all(y >= -11.65 - 1e-6 for y in spiral_ys), spiral_ys
+
+    # 2) drop_beacon resets stale _last_align_target_xy, clamps red fallback inside pool, saves measured pose
+    sent.clear()
+    stub._robot_pose = [23.96, -7.86, 0.50, 0.0, 0.0, 0.0]
+    stub._cmd_x, stub._cmd_y = 24.60, -12.69
+    ok = TaskRunnerNode._task_drop_beacon(
+        stub,
+        {
+            'align_class_id': 0,
+            'align_depth': 0.50,
+            'drop_depth': 0.50,
+            'down_search_enabled': False,
+            'drum_line_scan_enabled': False,
+            'fallback_align_class_id': 4,
+            'drop_post_open_wait_s': 0.0,
+            'servo_reset_delay': 0.0,
+        },
+    )
+    assert ok is True
+    wmoves = [t for (gt, t, ax, upd) in sent if gt == BasicMotion.Goal.WMOVE]
+    assert wmoves and wmoves[0][1] >= -11.85 - 1e-6, wmoves  # clamped with margin=0.65
+    assert states[-1]['dropped_drum_odom'] == [23.96, -7.86]
+    assert states[-1]['dropped_ball_odom'] == [23.96, -7.86]
+
