@@ -663,3 +663,56 @@ def test_apriltag_reader_widens_scan_to_45deg_when_votes_empty(monkeypatch):
     assert any(abs((y - 135.0 + 180.0) % 360.0 - 180.0) < 1.0 for y in scanned_yaws), scanned_yaws
 
 
+def test_task_runner_subscription_mux_reuses_and_skips_midflight_destroy(monkeypatch):
+    """021128 regression: sub-task create/destroy_subscription must fan out on one DDS subscription."""
+    import threading
+    from rclpy.node import Node
+    from rclpy.qos import ReliabilityPolicy, QoSProfile
+    from uv_task.task_runner import TaskRunnerNode
+
+    created = []
+    destroyed = []
+
+    def fake_create(self_n, msg_type, topic, cb, qos, **_kw):
+        created.append((msg_type, topic, cb))
+        return ('raw_sub', len(created))
+
+    def fake_destroy(self_n, sub):
+        destroyed.append(sub)
+        return True
+
+    monkeypatch.setattr(Node, 'create_subscription', fake_create)
+    monkeypatch.setattr(Node, 'destroy_subscription', fake_destroy)
+
+    stub = object.__new__(TaskRunnerNode)
+    stub._sub_mux_lock = threading.Lock()
+    stub._sub_mux_seq = 0
+    stub._sub_mux = {}
+    stub._sub_mux_active = True
+
+    seen_a, seen_b = [], []
+    h_a = stub.create_subscription(object, '/perception/objects', seen_a.append, 10)
+    h_b = stub.create_subscription(object, '/perception/objects', seen_b.append, 10)
+    assert len(created) == 1
+    assert destroyed == []
+
+    # Dispatch reaches both listeners
+    created[0][2]('msg1')
+    assert seen_a == ['msg1'] and seen_b == ['msg1']
+
+    # Destroying h_a does NOT call Node.destroy_subscription, only removes h_a's listener
+    assert stub.destroy_subscription(h_a) is True
+    assert destroyed == []
+    created[0][2]('msg2')
+    assert seen_a == ['msg1'] and seen_b == ['msg1', 'msg2']
+
+    # Different reliability policy gets its own underlying subscription
+    be_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+    h_c = stub.create_subscription(object, '/perception/objects', lambda _m: None, be_qos)
+    assert len(created) == 2
+    assert stub.destroy_subscription(h_b) is True
+    assert stub.destroy_subscription(h_c) is True
+    assert destroyed == []
+
+
+

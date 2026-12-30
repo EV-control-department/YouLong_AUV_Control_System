@@ -16,6 +16,7 @@ import signal
 import sys
 import threading
 import time
+import traceback
 from collections import deque
 
 import rclpy
@@ -195,8 +196,79 @@ class TaskRunnerNode(Node):
     ANGLE_RELEASE_SAMPLER = 0   #   释放取水器
     ANGLE_INIT = 0.0
 
+    class _MuxSubHandle:
+        """Lightweight token handle returned by TaskRunnerNode's subscription mux."""
+
+        __slots__ = ('_key', '_token')
+
+        def __init__(self, key: tuple, token: int) -> None:
+            self._key = key
+            self._token = token
+
+    @staticmethod
+    def _qos_rel_key(qos_profile) -> str:
+        rel = getattr(qos_profile, 'reliability', None)
+        if rel == ReliabilityPolicy.BEST_EFFORT:
+            return 'best_effort'
+        return 'reliable'
+
+    def _mux_dispatch(self, key: tuple, msg) -> None:
+        with self._sub_mux_lock:
+            entry = self._sub_mux.get(key)
+            cbs = tuple(entry['listeners'].values()) if entry is not None else ()
+        for cb in cbs:
+            cb(msg)
+
+    def create_subscription(
+        self, msg_type, topic, callback, qos_profile, *, callback_group=None, **kwargs
+    ):
+        # Foxy MultiThreadedExecutor races with mid-flight create/destroy_subscription from worker
+        # threads (021128 SIGABRT: pthread_mutex_lock ESRCH). Multiplex on permanent subscriptions.
+        if not getattr(self, '_sub_mux_active', False) or callback_group is not None or kwargs:
+            return super().create_subscription(
+                msg_type, topic, callback, qos_profile,
+                callback_group=callback_group, **kwargs
+            )
+        key = (msg_type, str(topic), self._qos_rel_key(qos_profile))
+        with self._sub_mux_lock:
+            entry = self._sub_mux.get(key)
+            if entry is not None:
+                self._sub_mux_seq += 1
+                token = self._sub_mux_seq
+                entry['listeners'][token] = callback
+                return self._MuxSubHandle(key, token)
+        real_sub = super().create_subscription(
+            msg_type,
+            topic,
+            lambda msg, k=key: self._mux_dispatch(k, msg),
+            qos_profile,
+        )
+        with self._sub_mux_lock:
+            entry = self._sub_mux.get(key)
+            if entry is None:
+                entry = {'sub': real_sub, 'listeners': {}}
+                self._sub_mux[key] = entry
+            self._sub_mux_seq += 1
+            token = self._sub_mux_seq
+            entry['listeners'][token] = callback
+            return self._MuxSubHandle(key, token)
+
+    def destroy_subscription(self, subscription) -> bool:
+        if isinstance(subscription, self._MuxSubHandle):
+            with self._sub_mux_lock:
+                entry = self._sub_mux.get(subscription._key)
+                if entry is not None and subscription._token in entry['listeners']:
+                    entry['listeners'].pop(subscription._token, None)
+                    return True
+            return False
+        return super().destroy_subscription(subscription)
+
     def __init__(self):
         super().__init__('task_runner')
+        self._sub_mux_lock = threading.Lock()
+        self._sub_mux_seq = 0
+        self._sub_mux: dict[tuple, dict] = {}
+        self._sub_mux_active = False
 
         # Commanded position tracker (updated after every motion command).
         # Starts at (0,0,0,0) after START, which matches basic_motion's odom origin.
@@ -332,13 +404,19 @@ class TaskRunnerNode(Node):
         if not self._action_client.wait_for_server(timeout_sec=5.0):
             self.get_logger().error('BasicMotion action server not available!')
 
-        # Subscribers
+        # Subscribers (pre-registered on the fan-out mux before MultiThreadedExecutor spins so
+        # sub-tasks like FlareBumper/FieldNavigator never create/destroy DDS handles mid-flight)
+        self._sub_mux_active = True
         for cam in ('down_left', 'down_right'):
             self.create_subscription(
                 DetectionArray, f'/perception/detection/{cam}',
                 lambda msg, c=cam: self._det_cb(c, msg), 10)
+        for cam in ('front_left', 'front_right'):
+            self.create_subscription(
+                DetectionArray, f'/perception/detection/{cam}',
+                lambda _msg: None, 10)
         self.create_subscription(
-            PoseInfo, '/basic_motion/pose_info', self._pose_cb, 10)
+            PoseInfo, '/basic_motion/pose_info', self._pose_cb, 50)
         self._tracked_objects_lock = threading.Lock()
         self._tracked_objects: tuple[float, list] | None = None
         self.create_subscription(
@@ -3126,6 +3204,8 @@ def main(args=None):
         executor.spin()
     except KeyboardInterrupt:
         node.get_logger().info('收到中断信号，开始收尾')
+    except Exception:
+        node.get_logger().error(f'executor.spin() 异常:\n{traceback.format_exc()}')
     finally:
         # 顺序与 basic_motion 一致：先让正在执行的命令让位（否则
         # executor.shutdown() 要等任务 handler 跑完），再关执行器。
