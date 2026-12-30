@@ -1579,6 +1579,7 @@ class FlareBumper:
             contact_confirmed = False
             consecutive_bump_set_failures = 0
             start_bump_x, start_bump_y = cur_x, cur_y
+            initial_bump_yaw = aligned_yaw
             prev_sample: tuple[float, float, float] | None = None
             jerk_pending: dict | None = None
             while self._clock() < bump_deadline and not self._is_cancelled():
@@ -1695,7 +1696,12 @@ class FlareBumper:
                         if meas_now is not None:
                             delta_y = _angle_diff_deg(meas_now[0], aligned_yaw)
                             delta_y = max(-self._max_yaw_step_deg, min(self._max_yaw_step_deg, delta_y))
-                            aligned_yaw = _wrap_deg(aligned_yaw + self._bump_servo_gain * delta_y)
+                            cand_yaw = _wrap_deg(aligned_yaw + self._bump_servo_gain * delta_y)
+                            # 限制途中伺服累计偏转 <= ±20°，防误锁隔壁立标/门杆把船拖离目标（如 004022 拖走 11.3m）
+                            total_drift = _angle_diff_deg(cand_yaw, initial_bump_yaw)
+                            if abs(total_drift) > 20.0:
+                                cand_yaw = _wrap_deg(initial_bump_yaw + math.copysign(20.0, total_drift))
+                            aligned_yaw = cand_yaw
                             rad = math.radians(aligned_yaw)
                 elif self._unseen_confirm_enabled and saw_flare_in_bump:
                     if unseen_anchor is None:
@@ -1750,15 +1756,24 @@ class FlareBumper:
                             break
 
                 # 若撞前已对准且仍能看到标杆，允许受限延长前推（禁止盲撞或误检拖船横穿 9m 泳池）
+                # 用欧氏位移与投影距离最大值计数，防止 yaw 旋转导致 fwd_traveled 缩水或偏航绕过 bump_goal 无限前冲
+                ext_traveled = max(fwd_traveled, math.hypot(cx - start_bump_x, cy - start_bump_y))
                 max_ext_dist = min(self._max_bump_dist, max(bump_dist + 1.0, raw_dist + 2.5))
+                if ext_traveled >= max_ext_dist:
+                    bumped_ok = True
+                    self._logger.info(
+                        f'FlareBumper[{self._flare_color}]: attempt {attempt} reached max bump distance '
+                        f'(traveled={ext_traveled:.2f}m >= {max_ext_dist:.2f}m, dist_flare={dist_flare:.2f}m)'
+                    )
+                    break
                 if rem_goal <= self._arrive_tol:
                     if (
                         self._unseen_confirm_enabled
                         and aligned_ok
                         and vis_norm_x is not None
-                        and fwd_traveled < max_ext_dist
+                        and ext_traveled < max_ext_dist
                     ):
-                        ext = min(self._advance_step, max_ext_dist - max(0.0, fwd_traveled))
+                        ext = min(self._advance_step, max_ext_dist - max(0.0, ext_traveled))
                         bump_goal_x, bump_goal_y = self._clamp_inside_pool(
                             cx + ext * math.cos(rad), cy + ext * math.sin(rad), margin=0.85
                         )

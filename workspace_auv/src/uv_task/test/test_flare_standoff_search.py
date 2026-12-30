@@ -842,3 +842,76 @@ def test_blind_bump_does_not_extend_goal_across_pool():
     # raw=2.0m + eff_overshoot=1.15m => bump_goal~16.15m; MUST NOT extend to 22m (9m)!
     assert max_x[0] < 17.0, f'blind bump dragged too far: max_x={max_x[0]:.2f}m'
     assert any('passed through flare target' in ln for ln in node._logger.lines), node._logger.lines
+
+
+def test_bump_servo_caps_cumulative_yaw_drift_and_extension_distance():
+    """004022 regression: bump_servo MUST NOT hijack heading >20 deg or extend infinitely."""
+    clk = _Clock()
+    node = _FakeRunner(x=13.0, y=0.0, z=0.85, yaw=0.0)
+    bumper = FlareBumper(
+        node,
+        {
+            'flare_color': 'red',
+            'flare_class_id': 5,
+            'target_x': 15.0,
+            'target_y': 0.0,
+            'transit_depth': 0.85,
+            'bump_depth': 1.15,
+            'align_trigger_dist': 5.0,
+            'look_hold_s': 0.05,
+            'look_min_hits': 1,
+            'align_observations': 2,
+            'align_interval': 0.05,
+            'align_pre_settle_s': 0.0,
+            'unseen_confirm_enabled': True,
+            'stall_confirm_enabled': False,
+            'jerk_confirm_enabled': False,
+            'bump_servo_enabled': True,
+            'bump_servo_gain': 1.0,
+            'max_yaw_step_deg': 15.0,
+            'bump_overshoot': 0.45,
+            'max_bump_distance': 9.0,
+            'bump_timeout': 15.0,
+            'step_period': 0.1,
+            'use_field_nav': False,
+            'spiral_fallback_enabled': False,
+            'retreat_distance': 0.0,
+            'max_bump_attempts': 1,
+            'field_bounds_xy': [0.0, 25.0, -12.5, 12.5],
+        },
+        clock=clk.now,
+        sleep=clk.sleep,
+    )
+    orig_send = node._send_action_goal
+    seen_yaws = []
+    max_disp = [0.0]
+
+    def hijack_send(cmd_type, target, axes='', **kw):
+        if kw.get('update_only') and cmd_type == BasicMotion.Goal.SET:
+            if any('bumping flare' in ln for ln in node._logger.lines):
+                seen_yaws.append(float(target[3]))
+                # Force _measure_flare_bearing_and_pos to report a distracting pole at +75 deg
+                rad = math.radians(float(target[3]))
+                node._robot_pose[0] += 0.35 * math.cos(rad)
+                node._robot_pose[1] += 0.35 * math.sin(rad)
+                disp = math.hypot(node._robot_pose[0] - 13.0, node._robot_pose[1])
+                max_disp[0] = max(max_disp[0], disp)
+                w = float(bumper._front_size[0])
+                bumper._det_cb('front_left', _det_arr(5, w / 2.0, 480.0))
+                bumper._det_cb('front_right', _det_arr(5, w / 2.0, 480.0))
+            return True, 'ok'
+        return orig_send(cmd_type, target, axes, **kw)
+
+    bumper._measure_flare_bearing_and_pos = lambda: (75.0, (13.0, 8.0, 1.15)) if any('bumping flare' in ln for ln in node._logger.lines) else (0.0, (15.0, 0.0, 1.15))
+    node._send_action_goal = hijack_send
+    bumper._det_cb('front_left', _det_arr(5, float(bumper._front_size[0]) / 2.0, 480.0))
+    bumper._det_cb('front_right', _det_arr(5, float(bumper._front_size[0]) / 2.0, 480.0))
+    try:
+        bumper.execute()
+    finally:
+        bumper.destroy()
+    assert seen_yaws, 'expected bump SET commands'
+    assert max(abs(y) for y in seen_yaws) <= 20.0 + 1e-6, f'servo hijacked yaw: {seen_yaws}'
+    # raw=2.0m -> max_ext_dist = raw + 2.5 = 4.5m (+ at most one 0.35m step)
+    assert max_disp[0] <= 5.0, f'bump extended too far: {max_disp[0]:.2f}m'
+
