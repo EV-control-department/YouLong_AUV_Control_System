@@ -1993,7 +1993,8 @@ class FlareBumper:
         )
 
         for _ in range(max(1, max_steps)):
-            if self._is_cancelled() or self._clock() >= deadline:
+            rem_budget = deadline - self._clock()
+            if self._is_cancelled() or rem_budget < 4.0:
                 break
             rad = math.radians(angle_deg)
             wx, wy = self._clamp_inside_pool(
@@ -2006,11 +2007,12 @@ class FlareBumper:
             # 朝向切线方向推进（船头向前，既提高撞击截面积也保持前视相机视野）
             tangent_yaw = _wrap_deg(angle_deg + 90.0)
             wp_timeout = max(self._spiral_wp_timeout, min(28.0, wp_dist / 0.09 + 8.0))
+            wp_budget = min(wp_timeout, rem_budget)
             ok, msg = self._node._send_action_goal(
                 BasicMotion.Goal.WMOVE,
                 [wx, wy, depth, tangent_yaw],
                 'xyzrz',
-                timeout=min(wp_timeout, max(1.0, deadline - self._clock())),
+                timeout=wp_budget,
                 quiet=True,
             )
             now = self._clock()
@@ -2019,7 +2021,8 @@ class FlareBumper:
             dist_center = math.hypot(cx - center_x, cy - center_y)
             if not ok and 'waiting for valid odom' not in str(msg).lower():
                 min_progress = max(0.12, self._contact_stall_move * 2.4)
-                if moved < min_progress and dist_center <= max(1.50, self._spiral_max_radius + 0.30):
+                # 若剩余全局预算不足以跑完本段航点，超时来自 deadline 截断而非物理阻挡（060140）
+                if wp_budget >= 4.0 and moved < min_progress and dist_center <= max(1.50, self._spiral_max_radius + 0.30):
                     self._logger.info(
                         f'FlareBumper[{self._flare_color}]: spiral contact/blocked at '
                         f'({cx:.2f}, {cy:.2f}) r={radius:.2f}m moved={moved:.2f}m ({msg})'

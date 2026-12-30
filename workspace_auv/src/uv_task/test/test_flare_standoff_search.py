@@ -915,3 +915,47 @@ def test_bump_servo_caps_cumulative_yaw_drift_and_extension_distance():
     # raw=2.0m -> max_ext_dist = raw + 2.5 = 4.5m (+ at most one 0.35m step)
     assert max_disp[0] <= 5.0, f'bump extended too far: {max_disp[0]:.2f}m'
 
+
+def test_spiral_sweep_does_not_declare_contact_on_truncated_deadline():
+    """060140 regression: 1.0s remaining on spiral_timeout MUST NOT issue doomed WMOVE or report contact."""
+    clk = _Clock()
+    node = _FakeRunner(x=15.5, y=3.9, z=1.15, yaw=0.0)
+    bumper = FlareBumper(
+        node,
+        {
+            'flare_color': 'red',
+            'flare_class_id': 5,
+            'target_x': 15.75,
+            'target_y': 3.43,
+            'spiral_start_radius': 0.3,
+            'spiral_max_radius': 1.2,
+            'spiral_radius_step': 0.35,
+            'spiral_angle_step_deg': 45.0,
+            'spiral_waypoint_timeout': 8.0,
+            'spiral_timeout': 45.0,
+            'field_bounds_xy': [0.0, 25.0, -12.5, 12.5],
+        },
+        clock=clk.now,
+        sleep=clk.sleep,
+    )
+    wmove_calls = []
+
+    def spy_send(cmd_type, target, axes='', timeout=10.0, **kw):
+        if cmd_type == BasicMotion.Goal.STAY:
+            return True, 'ok'
+        wmove_calls.append(timeout)
+        # First wp moves 0.40m in open water and consumes 43.9s (only 1.1s left on 45s budget!)
+        node._robot_pose[0] += 0.40
+        clk.sleep(43.9)
+        return False, 'motion timeout'
+
+    node._send_action_goal = spy_send
+    try:
+        assert bumper._spiral_sweep_bump(15.75, 3.43, 1.15) is False
+    finally:
+        bumper.destroy()
+    assert len(wmove_calls) == 1
+    assert not any('spiral contact/blocked' in ln for ln in node._logger.lines), node._logger.lines
+    assert any('without stall' in ln for ln in node._logger.lines), node._logger.lines
+
+
