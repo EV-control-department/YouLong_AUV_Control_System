@@ -490,9 +490,16 @@ class AprilTagOrderReader:
         scan_x = max(cx, self._tag_x + 1.35)
         scan_y = self._tag_y
         base_yaw = _wrap_deg(math.degrees(math.atan2(self._tag_y - scan_y, self._tag_x - scan_x)))
-        for delta in (0.0, -self._scan_angle, self._scan_angle):
+        # 先小角正扫 (0, ±scan_angle)；若里程计漂移大且仍无票、deadline 富裕，再补一轮 ±45° 宽角扫牌
+        scan_deltas = (0.0, -self._scan_angle, self._scan_angle)
+        if self._scan_angle < 40.0:
+            scan_deltas = scan_deltas + (-45.0, 45.0)
+        for delta in scan_deltas:
             if self._is_cancelled() or time.monotonic() >= deadline:
                 break
+            if abs(delta) > self._scan_angle and self._votes:
+                # 已有候选票时不再宽角大甩头，避免扫出误检；仅在完全零票时补扫
+                continue
             syaw = _wrap_deg(base_yaw + delta)
             try:
                 self._node._send_action_goal(

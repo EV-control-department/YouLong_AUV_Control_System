@@ -625,3 +625,41 @@ def test_drop_beacon_clamps_spiral_and_red_fallback_and_uses_measured_pose():
     assert states[-1]['dropped_drum_odom'] == [23.96, -7.86]
     assert states[-1]['dropped_ball_odom'] == [23.96, -7.86]
 
+
+def test_apriltag_reader_widens_scan_to_45deg_when_votes_empty(monkeypatch):
+    """001657 regression: with votes={} and time left, scan adds -45/+45 deg after 0/+-22."""
+    node = _FakeAprilTagNode(pose=(1.86, 0.20, 0.85, -180.0))
+    scanned_yaws = []
+
+    def fake_get_tag():
+        yaw = node._robot_pose[3]
+        # Tag sits ~34 deg off-axis (drifted 1.24m like 001657), only visible near -180 - 45 = +135 deg
+        if abs((yaw - 135.0 + 180.0) % 360.0 - 180.0) <= 12.0:
+            return (len(scanned_yaws) + 1, [2])
+        return (len(scanned_yaws) + 1, [])
+
+    node.get_latest_apriltag = fake_get_tag
+    orig_send = node._send_action_goal
+
+    def spy_send(gt, tgt, ax, timeout=0.0, quiet=False, update_only=False, tolerance=None):
+        res = orig_send(gt, tgt, ax, timeout=timeout, quiet=quiet, update_only=update_only, tolerance=tolerance)
+        if not update_only and ax == 'xyzrz':
+            scanned_yaws.append(round(float(tgt[3]), 1))
+        return res
+
+    node._send_action_goal = spy_send
+    monkeypatch.setattr(aor_mod.time, 'sleep', lambda _dt: None)
+
+    reader = AprilTagOrderReader(node, {
+        'pre_wait_s': 0.0,
+        'in_place_wait_s': 0.0,
+        'scan_angle_deg': 22.0,
+        'min_hits': 1,
+        'return_mode': 'direct',
+        'timeout_s': 30.0,
+    })
+    assert reader.execute() is True
+    assert node.mission_updates[-1]['apriltag_id'] == 2
+    assert any(abs((y - 135.0 + 180.0) % 360.0 - 180.0) < 1.0 for y in scanned_yaws), scanned_yaws
+
+
